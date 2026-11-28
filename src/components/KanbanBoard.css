@@ -192,7 +192,8 @@
 .kanban-note {
   min-height: calc(var(--control-h) * 2);
   resize: vertical;
-  font: inherit;
+  font-family: inherit;
+  line-height: inherit;
 }
 
 .kanban-select {
@@ -204,8 +205,8 @@
   max-width: 100%;
 }
 
-/* The composer's mobile-safe floor also covers tablets, regardless of viewport width. */
-@media (pointer: coarse) {
+/* Keep fields at 16px on touch devices above 640px (iPad / landscape), where .input steps down. */
+@media (min-width: 641px) and (pointer: coarse) {
   .kanban-board :is(input, textarea, select) {
     font-size: var(--fs-input);
   }
