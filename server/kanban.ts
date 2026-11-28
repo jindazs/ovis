@@ -310,6 +310,20 @@ function agentBusy(card: KanbanCard, snapshot: Awaited<ReturnType<KanbanDeps["se
   return workspace?.agent_status === "working" || pane?.agent_status === "working" || pane?.background_wait === true;
 }
 
+/**
+ * Removes a card's worktree with git, for when its workspace is gone. git refuses any worktree whose
+ * submodules were checked out, clean or not, so that one alone is forced, and only once its status,
+ * submodules' changes and untracked files included, shows nothing to lose.
+ */
+async function removeWorktree(deps: KanbanDeps, repoRoot: string, worktreePath: string): Promise<GitResult> {
+  const removed = await deps.git(repoRoot, ["worktree", "remove", worktreePath]);
+  if (removed.code === 0 || !/containing submodules/.test(removed.stderr)) return removed;
+  const status = await deps.git(worktreePath, ["status", "--porcelain", "--ignore-submodules=none"]);
+  if (status.code !== 0) return status;
+  if (status.stdout.trim() !== "") return { ...removed, stderr: `the worktree has changes git would lose: ${status.stdout.trim().split("\n").slice(0, 3).join(", ")}` };
+  return deps.git(repoRoot, ["worktree", "remove", "--force", worktreePath]);
+}
+
 /** The commit message for a card's leftover changes: its title on one line. */
 const commitMessage = (card: KanbanCard): string => card.title.replace(/\s+/g, " ").trim() || card.branch || "kanban card";
 
@@ -367,7 +381,7 @@ export async function closeCard(store: KanbanStore, deps: KanbanDeps, id: string
     await deps.worktreeRemove(workspace.workspace_id, false);
     deps.sessionChanged();
   } else if (checkoutThere) {
-    const removed = await deps.git(repoRoot, ["worktree", "remove", worktreePath]);
+    const removed = await removeWorktree(deps, repoRoot, worktreePath);
     if (removed.code !== 0) throw new KanbanConflict("worktree_remove_failed", said(removed));
   }
 
@@ -423,7 +437,7 @@ export async function sweepCards(store: KanbanStore, deps: KanbanDeps): Promise<
         await deps.worktreeRemove(workspace.workspace_id, false);
         deps.sessionChanged();
       } else if (checkoutThere) {
-        const removed = await deps.git(repoRoot, ["worktree", "remove", worktreePath]);
+        const removed = await removeWorktree(deps, repoRoot, worktreePath);
         if (removed.code !== 0) { console.error(`kanban: cannot remove the worktree of ${branch}: ${said(removed)}`); continue; }
       }
       const baseHead = await deps.git(repoRoot, ["rev-parse", `refs/heads/${base}`]);

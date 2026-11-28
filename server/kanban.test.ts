@@ -135,6 +135,33 @@ describe("start and close", () => {
     expect(existsSync(started.card.worktree_path!)).toBe(true);
   });
 
+  it("closes a card whose workspace is gone though its worktree has a checked-out submodule, once nothing would be lost", async () => {
+    const { root, repo, store, deps, workspaces } = await fixture();
+    const lib = join(root, "lib");
+    await runGit(root, ["init", "-q", "-b", "main", lib]);
+    await git(lib, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "--allow-empty", "-m", "lib");
+    await git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", lib, "lib");
+    await git(repo, "commit", "-q", "-m", "add lib");
+    const card = store.add("With a submodule", "", "w-main");
+    const started = await startCard(store, deps, card.id, { sourceWorkspaceId: "w-main", branch: "kanban/test", requester: null });
+    const wt = started.card.worktree_path!;
+    await git(wt, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q");
+    // the card's workspace was closed in herdr, its worktree left behind
+    workspaces.splice(1, 1);
+
+    // a file the submodule does not track would go with the worktree
+    writeFileSync(join(wt, "lib", "scratch.txt"), "x\n");
+    await expect(closeCard(store, deps, card.id)).rejects.toMatchObject({ code: "commit_failed" });
+    expect(existsSync(join(wt, "lib", "scratch.txt"))).toBe(true);
+    expect(store.get(card.id)?.column).toBe("active");
+
+    rmSync(join(wt, "lib", "scratch.txt"));
+    const closed = await closeCard(store, deps, card.id);
+    expect(closed.column).toBe("closed");
+    expect(existsSync(wt)).toBe(false);
+    expect((await runGit(repo, ["rev-parse", "--verify", "--quiet", "refs/heads/kanban/test"])).code).not.toBe(0);
+  });
+
   it("copies a card's images into the worktree's ignored .ovis folder and mentions them after the card's text", async () => {
     const { store, deps, calls, workspaces } = await fixture();
     const card = store.add("Fix the header", "", null);
