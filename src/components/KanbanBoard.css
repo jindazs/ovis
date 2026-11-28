@@ -199,6 +199,18 @@
   width: 100%;
 }
 
+.kanban-board :is(input, textarea, select) {
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* The composer's mobile-safe floor also covers tablets, regardless of viewport width. */
+@media (pointer: coarse) {
+  .kanban-board :is(input, textarea, select) {
+    font-size: var(--fs-input);
+  }
+}
+
 .kanban-image-field {
   display: flex;
   flex-direction: column;
@@ -257,6 +269,7 @@
 
 .kanban-error {
   color: var(--danger-text);
+  overflow-wrap: anywhere;
 }
 
 .kanban-empty {
