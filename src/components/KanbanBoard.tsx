@@ -17,7 +17,7 @@ import type { KanbanCard, KanbanColumn, KanbanImage, KanbanStarted } from "../..
 import { MAX_CARD_IMAGES, MAX_CARD_NOTE_CHARS, MAX_CARD_TITLE_CHARS } from "../../shared/kanban.ts";
 import type { AgentKind, SessionSnapshot } from "../../shared/protocol.ts";
 import { ApiError, kanbanAction, kanbanImageUrl, uploadKanbanImage } from "../lib/api.ts";
-import { cardAttention, cardProject, cardPrompt, needsUser, projectWorkspaces, suggestCardBranch, type CardAttention } from "../lib/kanban.ts";
+import { agentLabel, cardAttention, cardProject, cardPrompt, needsUser, projectWorkspaces, suggestCardBranch, type CardAttention } from "../lib/kanban.ts";
 import { firstMessageOf, newSessionLaunch } from "../lib/newSession.ts";
 import { useMachineApi } from "../lib/machineContext.tsx";
 import { useMachineSessions } from "../lib/machineSessionContext.tsx";
@@ -52,7 +52,30 @@ const ATTENTION_LABEL: Record<CardAttention, string> = {
   review: "Finished · check it",
   idle: "Checked · waiting",
   gone: "Workspace closed",
+  limit: "Usage limit · waiting",
+  stuck: "Usage limit · check it",
 };
+
+const clock = (at: number): string => new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+/** Who works on a started card, and what the board did on its own past a usage limit. */
+function CardAgents({ card }: { card: KanbanCard }) {
+  const t = useT();
+  if (!card.agent) return null;
+  const limit = card.limit;
+  const continued = card.continued;
+  return (
+    <p className="kanban-card-agents">
+      {card.implementer_agent
+        ? t("{lead} leads · {implementer} implements", { lead: agentLabel(card.agent), implementer: agentLabel(card.implementer_agent) })
+        : agentLabel(card.agent)}
+      {limit?.state === "waiting" && limit.resume_at !== null && ` · ${t("{agent} resumes at {time}", { agent: agentLabel(limit.agent), time: clock(limit.resume_at) })}`}
+      {limit?.state === "stuck" && ` · ${t("{agent} stopped at its usage limit", { agent: agentLabel(limit.agent) })}`}
+      {!limit && continued?.how === "resumed" && ` · ${t("Resumed after the usage limit at {time}", { time: clock(continued.at) })}`}
+      {!limit && continued?.how === "handed_off" && ` · ${t("Handed from {from} to {to} at {time}", { from: agentLabel(continued.from_agent ?? ""), to: agentLabel(continued.agent), time: clock(continued.at) })}`}
+    </p>
+  );
+}
 
 export function KanbanBoard({ cards, error, snapshot, onReload, onOpenPane, onClose }: Props) {
   const t = useT();
@@ -229,6 +252,7 @@ function Card({ card, snapshot, projects, onReload, onOpenPane, onConfirm }: Car
           ))}
         </ul>
       )}
+      <CardAgents card={card} />
       <p className="kanban-card-meta">
         <span className="kanban-card-project">{project ?? t("No project yet")}</span>
         {card.branch && ` · ${card.branch} → ${card.base_branch ?? ""}`}
@@ -266,6 +290,18 @@ function Card({ card, snapshot, projects, onReload, onOpenPane, onConfirm }: Car
       {error && <p className="field-hint kanban-error" role="alert">{error}</p>}
     </article>
   );
+}
+
+const IMPLEMENTER_KEY = "ovis:kanban-implementer";
+const FALLBACK_KEY = "ovis:kanban-fallback";
+const AUTO_CONTINUE_KEY = "ovis:kanban-auto-continue";
+
+function remembered(key: string, otherwise: string): string {
+  try { return window.localStorage.getItem(key) ?? otherwise; } catch { return otherwise; }
+}
+
+function remember(key: string, value: string): void {
+  try { window.localStorage.setItem(key, value); } catch { /* private mode: the choice simply is not remembered */ }
 }
 
 /** the types the server stores; a phone's photo picker turns its HEIC into JPEG when HEIC is not among them */
@@ -399,6 +435,9 @@ function StartCard({ card, projects, onCancel, onStarted }: { card: KanbanCard; 
   const [branch, setBranch] = useState(() => suggestCardBranch(card));
   const [agents, setAgents] = useState<AgentKind[]>([]);
   const [agentKind, setAgentKind] = useState(rememberedAgent);
+  const [implementer, setImplementer] = useState(() => remembered(IMPLEMENTER_KEY, ""));
+  const [fallback, setFallback] = useState(() => remembered(FALLBACK_KEY, ""));
+  const [autoContinue, setAutoContinue] = useState(() => remembered(AUTO_CONTINUE_KEY, "1") === "1");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
@@ -406,10 +445,19 @@ function StartCard({ card, projects, onCancel, onStarted }: { card: KanbanCard; 
     fetchAgentKinds().then((next) => {
       if (cancelled) return;
       setAgents(next);
-      setAgentKind((kind) => (kind && !next.some((agent) => agent.kind === kind) ? "" : kind));
+      const known = (kind: string) => (kind && !next.some((agent) => agent.kind === kind) ? "" : kind);
+      setAgentKind(known);
+      setImplementer(known);
+      setFallback(known);
     }, (reason: unknown) => { if (!cancelled) setError(said(reason)); });
     return () => { cancelled = true; };
   }, [fetchAgentKinds]);
+  /** an agent the board starts with no prompt of its own: its launch arguments alone */
+  const launchOnly = (kind: string) => {
+    if (!kind) return null;
+    const launch = newSessionLaunch({ agent: kind, model: "", effort: "", prompt: "" }, settings);
+    return "fault" in launch ? null : launch.agent;
+  };
 
   const submit = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
     event.preventDefault();
@@ -421,12 +469,20 @@ function StartCard({ card, projects, onCancel, onStarted }: { card: KanbanCard; 
     setPending(true);
     setError(null);
     try {
+      const lead = agentKind !== "";
       const started = await kanbanAction<KanbanStarted>("start", {
         id: card.id, source_workspace_id: project, branch: branch.trim(), agent: launch.agent,
         ...(message === null ? {} : { first_message: message, ...(connection === null ? {} : { first_message_connection: connection }) }),
+        ...(lead ? { implementer: implementer === agentKind ? null : launchOnly(implementer), fallback: launchOnly(fallback), auto_continue: autoContinue } : {}),
       });
       if (!agentKind || started.agent_started) rememberAgent(agentKind);
+      if (lead) {
+        remember(IMPLEMENTER_KEY, implementer);
+        remember(FALLBACK_KEY, fallback);
+        remember(AUTO_CONTINUE_KEY, autoContinue ? "1" : "0");
+      }
       if (started.error) setError(started.error.message);
+      else if (started.implementer_error) setError(t("The implementer did not start: {reason}", { reason: started.implementer_error.message }));
       await onStarted(started.card.pane_id);
     } catch (reason) {
       setError(said(reason));
@@ -449,6 +505,32 @@ function StartCard({ card, projects, onCancel, onStarted }: { card: KanbanCard; 
         <span className="field-label" id={`${id}-agent`}>{t("Agent to start")}</span>
         <AgentPicker agents={agents} value={agentKind} disabled={pending} labelledBy={`${id}-agent`} onChange={setAgentKind} />
       </div>
+      {agentKind !== "" && (
+        <>
+          <label className="field">
+            <span className="field-label">{t("Implementer")}</span>
+            <select className="input kanban-select" value={implementer === agentKind ? "" : implementer} disabled={pending} onChange={(event) => setImplementer(event.target.value)}>
+              <option value="">{t("The agent above implements too")}</option>
+              {agents.filter((agent) => agent.kind !== agentKind).map((agent) => <option key={agent.kind} value={agent.kind}>{agent.label}</option>)}
+            </select>
+            <span className="field-hint">{t("Started in a pane beside it: the agent above plans, gives it the work, reviews and commits")}</span>
+          </label>
+          <label className="kanban-check">
+            <input type="checkbox" checked={autoContinue} disabled={pending} onChange={(event) => setAutoContinue(event.target.checked)} />
+            {t("Keep going past a usage limit")}
+          </label>
+          {autoContinue && (
+            <label className="field">
+              <span className="field-label">{t("Hand over to")}</span>
+              <select className="input kanban-select" value={fallback} disabled={pending} onChange={(event) => setFallback(event.target.value)}>
+                <option value="">{t("No one: wait for the reset")}</option>
+                {agents.map((agent) => <option key={agent.kind} value={agent.kind}>{agent.label}</option>)}
+              </select>
+              <span className="field-hint">{t("A limit that resets within an hour is waited for, then the same agent goes on. A later one hands the work to this agent in a new pane.")}</span>
+            </label>
+          )}
+        </>
+      )}
       <div className="kanban-actions">
         <button type="button" className="btn btn-ghost" disabled={pending} onClick={onCancel}>{t("Cancel")}</button>
         <button type="submit" className="btn btn-primary" disabled={pending || !project || !branch.trim()}><Play aria-hidden="true" />{pending ? t("Starting…") : t("Start work")}</button>

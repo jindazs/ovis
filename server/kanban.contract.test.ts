@@ -36,7 +36,7 @@ describe("kanban on herdr", () => {
 
     const store = new KanbanStore(join(root, "state"));
     const deps = {
-      ...kanbanDeps({ queueFirstMessage: async () => { throw new Error("no agent in this test"); }, sessionChanged: () => undefined }),
+      ...kanbanDeps({ queueFirstMessage: async () => { throw new Error("no agent in this test"); }, sessionChanged: () => undefined, usageReport: async () => ({ providers: [] }) }),
       worktreeCreate: (options: Parameters<typeof worktreeCreate>[0]) => worktreeCreate({ ...options, path: join(root, "checkout") }),
     };
     const timeout = { timeout: () => undefined };

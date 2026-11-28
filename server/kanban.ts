@@ -10,12 +10,14 @@ import { randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { firstMessageFault } from "../shared/launch-rules.ts";
-import { KANBAN_COLUMNS, MAX_CARD_IMAGES, MAX_CARD_NOTE_CHARS, MAX_CARD_TITLE_CHARS, type KanbanCard, type KanbanColumn, type KanbanImage, type KanbanStarted } from "../shared/kanban.ts";
-import type { PendingMessage, SessionSnapshot } from "../shared/protocol.ts";
+import { KANBAN_COLUMNS, MAX_CARD_IMAGES, MAX_CARD_NOTE_CHARS, MAX_CARD_TITLE_CHARS, type KanbanCard, type KanbanColumn, type KanbanContinued, type KanbanImage, type KanbanLimit, type KanbanStarted } from "../shared/kanban.ts";
+import type { SplitPaneDirection } from "../shared/pane-layout.ts";
+import type { PendingMessage, SessionSnapshot, UsageReport } from "../shared/protocol.ts";
 import { MAX_LABEL_CHARS } from "../shared/labels.ts";
 import { agentFault, agentLaunch, type AgentPayload } from "./agent-launch.ts";
 import { imageType } from "./codex-images.ts";
-import { sessionSnapshot, worktreeCreate, worktreeList, worktreeRemove } from "./herdr/client.ts";
+import { agentPrompt, paneRead, paneSendKeys, paneSplit, sessionSnapshot, worktreeCreate, worktreeList, worktreeRemove } from "./herdr/client.ts";
+import { leadInstructions } from "./kanban-continue.ts";
 import { badRequest, conflictResponse, errorResponse, isJsonObject, jsonResponse, readJsonObject, setRequestRoute } from "./http.ts";
 import { MAX_IMAGE_BYTES, PasteImageError, preparePasteDirectory, readImageBody } from "./paste.ts";
 import type { ShellAgentLocator } from "./shell-agent.ts";
@@ -37,6 +39,28 @@ const IMAGE_EXTENSIONS: Record<string, string> = { "image/png": "png", "image/jp
 function imageOf(value: unknown): KanbanImage | null {
   if (!isJsonObject(value) || typeof value["name"] !== "string" || !IMAGE_NAME.test(value["name"]) || typeof value["content_type"] !== "string") return null;
   return { name: value["name"], content_type: value["content_type"], size: numberOrNull(value["size"]) ?? 0 };
+}
+
+function limitOf(value: unknown): KanbanLimit | null {
+  if (!isJsonObject(value) || typeof value["pane_id"] !== "string" || typeof value["agent"] !== "string") return null;
+  return {
+    pane_id: value["pane_id"], agent: value["agent"], role: value["role"] === "implementer" ? "implementer" : "lead",
+    state: value["state"] === "waiting" ? "waiting" : "stuck", since: numberOrNull(value["since"]) ?? 0,
+    resets_at: numberOrNull(value["resets_at"]), resume_at: numberOrNull(value["resume_at"]),
+  };
+}
+
+function continuedOf(value: unknown): KanbanContinued | null {
+  if (!isJsonObject(value) || typeof value["pane_id"] !== "string" || typeof value["agent"] !== "string") return null;
+  return {
+    at: numberOrNull(value["at"]) ?? 0, how: value["how"] === "handed_off" ? "handed_off" : "resumed", role: value["role"] === "implementer" ? "implementer" : "lead",
+    agent: value["agent"], pane_id: value["pane_id"], from_agent: textOrNull(value["from_agent"]),
+  };
+}
+
+function launchArgsOf(value: unknown): Record<string, string[]> {
+  if (!isJsonObject(value)) return {};
+  return Object.fromEntries(Object.entries(value).filter((entry): entry is [string, string[]] => Array.isArray(entry[1]) && entry[1].every((arg) => typeof arg === "string")));
 }
 
 /** A card as stored, or null when the entry is not one. */
@@ -62,6 +86,13 @@ function cardOf(value: unknown): KanbanCard | null {
     branch_head: textOrNull(value["branch_head"]),
     closed_outside: value["closed_outside"] === true,
     images: Array.isArray(value["images"]) ? value["images"].map(imageOf).filter((image): image is KanbanImage => image !== null) : [],
+    implementer_agent: textOrNull(value["implementer_agent"]),
+    implementer_pane_id: textOrNull(value["implementer_pane_id"]),
+    fallback_agent: textOrNull(value["fallback_agent"]),
+    auto_continue: value["auto_continue"] === true,
+    launch_args: launchArgsOf(value["launch_args"]),
+    limit: limitOf(value["limit"]),
+    continued: continuedOf(value["continued"]),
   };
 }
 
@@ -117,6 +148,7 @@ export class KanbanStore {
       id: randomUUID(), title, note, column: "parking", created_at: at, updated_at: at, source_workspace_id: sourceWorkspaceId,
       repo_root: null, base_branch: null, branch: null, worktree_path: null, workspace_id: null, pane_id: null, agent: null, closed_at: null, merge_commit: null,
       branch_head: null, closed_outside: false, images: [],
+      implementer_agent: null, implementer_pane_id: null, fallback_agent: null, auto_continue: false, launch_args: {}, limit: null, continued: null,
     };
     this.cards = [...this.cards, card];
     this.save();
@@ -235,6 +267,16 @@ export interface KanbanDeps {
   queueFirstMessage: (paneId: string, text: string, kind: string, requester: string | null, launchedPid: number | null) => Promise<PendingMessage>;
   /** tell every page that workspaces changed (a worktree went) */
   sessionChanged: () => void;
+  paneSplit: (paneId: string, direction: SplitPaneDirection) => Promise<{ pane_id: string }>;
+  /** herdr's agent.prompt: refused while the agent asks something or is not up */
+  agentPrompt: (paneId: string, text: string) => Promise<void>;
+  paneSendKeys: (paneId: string, keys: string[]) => Promise<void>;
+  /** the last lines of a pane's terminal, as text */
+  paneTail: (paneId: string) => Promise<string>;
+  /** the plan limits of the CLIs this PC is signed in to (server/usage.ts) */
+  usageReport: (refresh: boolean) => Promise<UsageReport>;
+  now: () => number;
+  sleep: (ms: number) => Promise<void>;
 }
 
 export interface StartRequest {
@@ -243,6 +285,11 @@ export interface StartRequest {
   agent?: AgentPayload;
   firstMessage?: string;
   requester: string | null;
+  /** an agent started beside the lead to implement on its instructions (no prompt of its own) */
+  implementer?: AgentPayload;
+  /** the agent a stopped agent's work goes to (its launch only: no prompt) */
+  fallback?: AgentPayload;
+  autoContinue?: boolean;
 }
 
 /** The card's branch must be one git takes as a new branch name. */
@@ -253,11 +300,27 @@ async function checkBranch(deps: KanbanDeps, cwd: string, branch: string): Promi
   if (exists.code === 0) throw new KanbanConflict("branch_exists", `the branch ${branch} already exists`);
 }
 
-/** An agent whose prompt rides in its arguments (`-- <prompt>`, last) with the images' mentions after that prompt. */
-function withMentions(agent: AgentPayload, mentions: string): AgentPayload {
+/** An agent whose prompt rides in its arguments (`-- <prompt>`, last) with `text` (the images' mentions, the lead's instructions) after that prompt. */
+function withMentions(agent: AgentPayload, text: string): AgentPayload {
   const args = Array.isArray(agent.args) ? agent.args as string[] : [];
-  if (args.length < 2 || args[args.length - 2] !== "--") return agent;
-  return { ...agent, args: [...args.slice(0, -1), `${args[args.length - 1]}\n\n${mentions}`] };
+  if (text === "" || args.length < 2 || args[args.length - 2] !== "--") return agent;
+  return { ...agent, args: [...args.slice(0, -1), `${args[args.length - 1]}\n\n${text}`] };
+}
+
+/** An agent's launch arguments without the prompt riding in them: what the board starts that kind with later. */
+function launchArgsWithoutPrompt(agent: AgentPayload): string[] {
+  const args = Array.isArray(agent.args) ? agent.args as string[] : [];
+  const end = args.indexOf("--");
+  return end === -1 ? [...args] : args.slice(0, end);
+}
+
+/** The launch arguments of each kind the card starts or may start later, the lead's first. */
+function launchArgsByKind(request: StartRequest): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const agent of [request.fallback, request.implementer, request.agent]) {
+    if (agent && typeof agent.kind === "string") out[agent.kind] = launchArgsWithoutPrompt(agent);
+  }
+  return out;
 }
 
 /** A parked card becomes a worktree of its project on a new branch, with the agent started there and the card as its first message. */
@@ -284,30 +347,54 @@ export async function startCard(store: KanbanStore, deps: KanbanDeps, id: string
   deps.sessionChanged();
   const mentions = store.copyImagesTo(id, opened.worktree.path).map((path) => `@${path}`).join(" ");
   if (!request.agent) return { card: started, agent_started: false };
-  const agent = mentions === "" ? request.agent : withMentions(request.agent, mentions);
+  const autoContinue = request.autoContinue === true;
+  started = store.change(id, {
+    auto_continue: autoContinue, launch_args: launchArgsByKind(request),
+    fallback_agent: typeof request.fallback?.kind === "string" ? request.fallback.kind : null,
+  });
+  // the implementer first, beside the lead's pane: the lead is told which pane it is in
+  let implementerError: { code: string; message: string } | undefined;
+  let implementer: { agent: string; pane_id: string } | null = null;
+  if (request.implementer) {
+    try {
+      const split = await deps.paneSplit(opened.root_pane.pane_id, "right");
+      deps.sessionChanged();
+      const launchedImplementer = await deps.agentLaunch(split.pane_id, request.implementer, () => undefined);
+      if (launchedImplementer.agent_started) {
+        implementer = { agent: request.implementer.kind as string, pane_id: split.pane_id };
+        started = store.change(id, { implementer_agent: implementer.agent, implementer_pane_id: implementer.pane_id });
+      } else implementerError = launchedImplementer.error;
+    } catch (error) {
+      implementerError = { code: "implementer_not_started", message: error instanceof Error ? error.message : String(error) };
+    }
+  }
+  const extra = implementerError ? { implementer_error: implementerError } : {};
+  const instructions = leadInstructions({ implementer, autoContinue });
+  const after = [mentions, instructions].filter((part) => part !== "").join("\n\n");
+  const agent = withMentions(request.agent, after);
   let launchedPid: number | null = null;
   const launched = await deps.agentLaunch(opened.root_pane.pane_id, agent, (pid) => { launchedPid = pid; });
-  if (!launched.agent_started) return { card: started, agent_started: false, error: launched.error };
+  if (!launched.agent_started) return { card: started, agent_started: false, error: launched.error, ...extra };
   started = store.change(id, { agent: request.agent.kind as string });
-  if (request.firstMessage === undefined) return { card: started, agent_started: true };
-  const text = mentions === "" ? request.firstMessage : `${request.firstMessage}\n\n${mentions}`;
+  if (request.firstMessage === undefined) return { card: started, agent_started: true, ...extra };
+  const text = after === "" ? request.firstMessage : `${request.firstMessage}\n\n${after}`;
   const firstMessage = await deps.queueFirstMessage(opened.root_pane.pane_id, text, request.agent.kind as string, request.requester, launchedPid)
     .then((message) => ({ id: message.id }), (error: unknown) => ({ error: {
       code: typeof (error as { code?: unknown } | null)?.code === "string" ? (error as { code: string }).code : "first_message_not_queued",
       message: error instanceof Error ? error.message : String(error),
     } }));
-  return { card: started, agent_started: true, first_message: firstMessage };
+  return { card: started, agent_started: true, first_message: firstMessage, ...extra };
 }
 
 /**
- * Whether the card's agent is still at it: its workspace or pane working, or its pane at rest while
- * subagents or background commands its turn started still run (server/background-wait.ts), which
- * herdr reads as done.
+ * Whether the card's agents are still at it: its workspace or a pane of the lead or the implementer
+ * working, or at rest while subagents or background commands its turn started still run
+ * (server/background-wait.ts), which herdr reads as done.
  */
 function agentBusy(card: KanbanCard, snapshot: Awaited<ReturnType<KanbanDeps["sessionSnapshot"]>>): boolean {
   const workspace = card.workspace_id ? snapshot.workspaces.find((item) => item.workspace_id === card.workspace_id) : undefined;
-  const pane = card.pane_id ? snapshot.panes?.find((item) => item.pane_id === card.pane_id) : undefined;
-  return workspace?.agent_status === "working" || pane?.agent_status === "working" || pane?.background_wait === true;
+  const panes = [card.pane_id, card.implementer_pane_id].map((id) => id ? snapshot.panes?.find((item) => item.pane_id === id) : undefined);
+  return workspace?.agent_status === "working" || panes.some((pane) => pane?.agent_status === "working" || pane?.background_wait === true);
 }
 
 /**
@@ -392,7 +479,7 @@ export async function closeCard(store: KanbanStore, deps: KanbanDeps, id: string
   }
 
   const head = await deps.git(repoRoot, ["rev-parse", `refs/heads/${base}`]);
-  return store.change(id, { column: "closed", closed_at: Date.now(), merge_commit: head.code === 0 ? head.stdout.trim() : null, workspace_id: null, pane_id: null });
+  return store.change(id, { column: "closed", closed_at: Date.now(), merge_commit: head.code === 0 ? head.stdout.trim() : null, workspace_id: null, pane_id: null, implementer_pane_id: null, limit: null });
 }
 
 /**
@@ -441,7 +528,7 @@ export async function sweepCards(store: KanbanStore, deps: KanbanDeps): Promise<
         if (removed.code !== 0) { console.error(`kanban: cannot remove the worktree of ${branch}: ${said(removed)}`); continue; }
       }
       const baseHead = await deps.git(repoRoot, ["rev-parse", `refs/heads/${base}`]);
-      store.change(card.id, { column: "closed", closed_at: Date.now(), closed_outside: true, merge_commit: baseHead.code === 0 ? baseHead.stdout.trim() : null, workspace_id: null, pane_id: null });
+      store.change(card.id, { column: "closed", closed_at: Date.now(), closed_outside: true, merge_commit: baseHead.code === 0 ? baseHead.stdout.trim() : null, workspace_id: null, pane_id: null, implementer_pane_id: null, limit: null });
       changed = true;
     } catch (error) {
       console.error(`kanban: cannot check ${branch}: ${error instanceof Error ? error.message : String(error)}`);
@@ -573,13 +660,31 @@ export async function handleKanbanRequest(request: Request, pathname: string, st
       const firstMessage = payload["first_message"] === null ? undefined : payload["first_message"];
       const messageFault = firstMessageFault(firstMessage, agent);
       if (messageFault !== null) return badRequest("invalid_first_message", messageFault);
+      const launchOnly = (name: "implementer" | "fallback"): AgentPayload | undefined | Response => {
+        const value = payload[name] === null ? undefined : payload[name] as AgentPayload | undefined;
+        const fault = agentFault(value);
+        if (fault !== null) return badRequest(`invalid_${name}`, fault);
+        // started with no prompt of its own: the lead or the hand-over prompts it
+        if (value && Array.isArray(value.args) && value.args.includes("--")) return badRequest(`invalid_${name}`, `${name}.args must not carry a prompt`);
+        return value;
+      };
+      const implementer = launchOnly("implementer");
+      if (implementer instanceof Response) return implementer;
+      const fallback = launchOnly("fallback");
+      if (fallback instanceof Response) return fallback;
+      if ((implementer || fallback) && !agent) return badRequest("invalid_agent", "an implementer or a fallback needs an agent to lead");
+      if (payload["auto_continue"] !== undefined && typeof payload["auto_continue"] !== "boolean") return badRequest("invalid_auto_continue", "auto_continue must be a boolean");
+      const autoContinue = payload["auto_continue"] === true;
       const requester = payload["first_message_connection"] ?? null;
       if (requester !== null && (typeof requester !== "string" || requester.length === 0 || requester.length > 128)) {
         return badRequest("invalid_first_message", "first_message_connection must be the id of this page's connection");
       }
       // git's checkout, then agent.start: up to a minute each
       bunServer.timeout(request, 150);
-      const started = await store.exclusive(() => startCard(store, deps, id, { sourceWorkspaceId: source, branch, ...(agent ? { agent } : {}), ...(typeof firstMessage === "string" ? { firstMessage } : {}), requester: requester as string | null }));
+      const started = await store.exclusive(() => startCard(store, deps, id, {
+        sourceWorkspaceId: source, branch, ...(agent ? { agent } : {}), ...(typeof firstMessage === "string" ? { firstMessage } : {}), requester: requester as string | null,
+        ...(implementer ? { implementer } : {}), ...(fallback ? { fallback } : {}), autoContinue,
+      }));
       return jsonResponse(started);
     }
     if (pathname === "/api/kanban/close") {
@@ -593,7 +698,7 @@ export async function handleKanbanRequest(request: Request, pathname: string, st
 }
 
 /** The board's dependencies on this PC's herdr and git. */
-export function kanbanDeps(options: { queueFirstMessage: KanbanDeps["queueFirstMessage"]; sessionChanged: () => void; shellAgents?: ShellAgentLocator; sessionSnapshot?: KanbanDeps["sessionSnapshot"] }): KanbanDeps {
+export function kanbanDeps(options: { queueFirstMessage: KanbanDeps["queueFirstMessage"]; sessionChanged: () => void; shellAgents?: ShellAgentLocator; sessionSnapshot?: KanbanDeps["sessionSnapshot"]; usageReport: KanbanDeps["usageReport"] }): KanbanDeps {
   return {
     git: runGit,
     worktreeCreate,
@@ -603,5 +708,13 @@ export function kanbanDeps(options: { queueFirstMessage: KanbanDeps["queueFirstM
     agentLaunch: (paneId, agent, launched) => agentLaunch(paneId, agent, launched, options.shellAgents),
     queueFirstMessage: options.queueFirstMessage,
     sessionChanged: options.sessionChanged,
+    paneSplit: (paneId, direction) => paneSplit(paneId, direction, false),
+    agentPrompt: (paneId, text) => agentPrompt(paneId, text),
+    paneSendKeys: (paneId, keys) => paneSendKeys(paneId, keys),
+    paneTail: async (paneId) => (await paneRead({ paneId, source: "recent", lines: 40 })).text,
+    usageReport: options.usageReport,
+    now: Date.now,
+    // fixed wait: the gap between polls of an agent coming up (bounded by READY_DEADLINE_MS), and after leaving a menu
+    sleep: (ms) => Bun.sleep(ms),
   };
 }

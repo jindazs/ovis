@@ -8,7 +8,7 @@
  *  POST /api/kanban/cards  { title, note?, source_workspace_id? }           -> { card }
  *  POST /api/kanban/update { id, title?, note?, source_workspace_id?, column? } -> { card }
  *  POST /api/kanban/delete { id }                                           -> { ok }
- *  POST /api/kanban/start  { id, source_workspace_id, branch, agent?, first_message?, first_message_connection? } -> KanbanStarted
+ *  POST /api/kanban/start  { id, source_workspace_id, branch, agent?, first_message?, first_message_connection?, implementer?, fallback?, auto_continue? } -> KanbanStarted
  *  POST /api/kanban/close  { id }                                           -> { card }
  *  POST /api/kanban/image  { id, data_base64 }                              -> { card }  (a parked card only)
  *  POST /api/kanban/image/delete { id, name }                               -> { card }  (a parked card only)
@@ -16,6 +16,12 @@
  *
  * A card's images are kept with the board and copied into the worktree's `.ovis/` when it starts, their
  * paths given to the agent as `@path` mentions after the card's text, as a pasted image is.
+ *
+ * A card can split the work between two agents (server/kanban-continue.ts): the one started in the
+ * worktree's root pane leads (plans, reviews, commits), and an implementer started in a pane beside
+ * it writes the code on the lead's instructions. With `auto_continue`, an agent that stops at its
+ * plan's usage limit is prompted again once the limit resets, when that is soon, and its work is
+ * otherwise handed to the fallback agent in a new pane of the same worktree.
  */
 
 /** parking: an idea; active: a worktree with an agent at work; done: waiting to be closed; closed: merged and cleaned up */
@@ -32,6 +38,36 @@ export interface KanbanImage {
   name: string;
   content_type: string;
   size: number;
+}
+
+/**
+ * An agent of a started card stopped at its plan's usage limit. `waiting`: it is prompted again at
+ * `resume_at`; `stuck`: nothing more is done on its own (no reset time and no agent to hand over to,
+ * or the limit came back right after a resume) and the user decides.
+ */
+export interface KanbanLimit {
+  pane_id: string;
+  agent: string;
+  role: "lead" | "implementer";
+  state: "waiting" | "stuck";
+  /** when it was seen stopped; epoch ms */
+  since: number;
+  /** when the provider says the limit starts over; null when it does not say */
+  resets_at: number | null;
+  /** when it is prompted again; null while stuck */
+  resume_at: number | null;
+}
+
+/** What the board last did on its own to keep a card's work going. */
+export interface KanbanContinued {
+  at: number;
+  how: "resumed" | "handed_off";
+  role: "lead" | "implementer";
+  /** the agent working on after it: the same one resumed, or the one handed the work */
+  agent: string;
+  pane_id: string;
+  /** after a hand-over: the agent that stopped */
+  from_agent: string | null;
 }
 
 export interface KanbanCard {
@@ -60,6 +96,17 @@ export interface KanbanCard {
   /** closed by the board on finding its branch merged and deleted outside it, not by the close action */
   closed_outside: boolean;
   images: KanbanImage[];
+  /** set once started with an implementer: its kind and the pane beside the lead's it runs in */
+  implementer_agent: string | null;
+  implementer_pane_id: string | null;
+  /** the agent a stopped agent's work goes to when its limit is not soon to reset; null: wait for the reset */
+  fallback_agent: string | null;
+  /** whether the board resumes or hands over an agent that stopped at its usage limit */
+  auto_continue: boolean;
+  /** the launch arguments (permission mode, ...) of each agent kind the board may start later, as the page chose them */
+  launch_args: Record<string, string[]>;
+  limit: KanbanLimit | null;
+  continued: KanbanContinued | null;
 }
 
 export interface KanbanBoard {
@@ -71,4 +118,6 @@ export interface KanbanStarted {
   agent_started: boolean;
   error?: { code: string; message: string };
   first_message?: { id: string } | { error: { code: string; message: string } };
+  /** the implementer's start, when one was asked for and did not start */
+  implementer_error?: { code: string; message: string };
 }

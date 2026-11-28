@@ -3,7 +3,9 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { KanbanCard } from "../shared/kanban.ts";
+import type { UsageReport } from "../shared/protocol.ts";
 import { closeCard, handleKanbanRequest, KanbanConflict, KanbanStore, runGit, startCard, sweepCards, type KanbanDeps } from "./kanban.ts";
+import { continueCards, resumePrompt, saysLimit } from "./kanban-continue.ts";
 
 // Real git in a temporary repository; herdr's worktree calls are stood in for by git itself, so the
 // user's herdr session is never touched.
@@ -32,6 +34,9 @@ async function fixture() {
   const workspaces: { workspace_id: string; agent_status: string }[] = [{ workspace_id: "w-main", agent_status: "idle" }];
   const panes: { pane_id: string; agent_status: string; background_wait?: true }[] = [];
   const calls: string[] = [];
+  const tails = new Map<string, string>();
+  const usage: { report: UsageReport } = { report: { providers: [] } };
+  const clock = { now: 1_000_000 };
   const deps: KanbanDeps = {
     git: runGit,
     worktreeList: async () => ({ source: { repo_key: "k", repo_name: "repo", repo_root: repo, source_checkout_path: repo, source_workspace_id: "w-main" }, worktrees: [] }),
@@ -52,8 +57,15 @@ async function fixture() {
     agentLaunch: async (paneId, agent) => { calls.push(`launch ${paneId} ${agent.kind as string}`); return { agent_started: true }; },
     queueFirstMessage: async (paneId, text) => { calls.push(`message ${paneId} ${text}`); return { id: "m1" } as never; },
     sessionChanged: () => calls.push("changed"),
+    paneSplit: async (paneId, direction) => { calls.push(`split ${paneId} ${direction}`); return { pane_id: `${paneId}-${direction}` }; },
+    agentPrompt: async (paneId, text) => { calls.push(`prompt ${paneId} ${text}`); },
+    paneSendKeys: async (paneId, keys) => { calls.push(`keys ${paneId} ${keys.join(" ")}`); },
+    paneTail: async (paneId) => tails.get(paneId) ?? "",
+    usageReport: async () => usage.report,
+    now: () => clock.now,
+    sleep: async () => undefined,
   };
-  return { root, repo, state, store: new KanbanStore(state), deps, workspaces, panes, calls };
+  return { root, repo, state, store: new KanbanStore(state), deps, workspaces, panes, calls, tails, usage, clock };
 }
 
 describe("kanban store", () => {
@@ -324,8 +336,200 @@ describe("routes", () => {
     expect(existsSync(join(state, "kanban-images", card.id))).toBe(false);
   });
 
+  it("refuses an implementer or a fallback that carries a prompt, or one without an agent to lead", async () => {
+    const { store, deps } = await fixture();
+    const card = store.add("Idea", "", "w-main");
+    const start = async (body: Record<string, unknown>) => {
+      const response = await handleKanbanRequest(new Request("http://localhost/api/kanban/start", { method: "POST", body: JSON.stringify({ id: card.id, source_workspace_id: "w-main", branch: "kanban/test", ...body }) }), "/api/kanban/start", store, deps, timeout);
+      return [response!.status, ((await response!.json()) as { error?: { code: string } }).error?.code];
+    };
+    expect(await start({ agent: { kind: "claude" }, implementer: { kind: "codex", args: ["--", "do it"] } })).toEqual([400, "invalid_implementer"]);
+    expect(await start({ agent: { kind: "claude" }, fallback: { kind: "" } })).toEqual([400, "invalid_fallback"]);
+    expect(await start({ implementer: { kind: "codex" } })).toEqual([400, "invalid_agent"]);
+    expect(await start({ agent: { kind: "claude" }, auto_continue: "yes" })).toEqual([400, "invalid_auto_continue"]);
+    expect(store.get(card.id)?.column).toBe("parking");
+  });
+
   it("answers no other path", async () => {
     const { store, deps } = await fixture();
     expect(await handleKanbanRequest(new Request("http://localhost/api/session"), "/api/session", store, deps, timeout)).toBeNull();
+  });
+});
+
+describe("an implementer beside the lead", () => {
+  it("starts the implementer in a pane beside the lead's and tells the lead which pane it is", async () => {
+    const { store, deps, workspaces, panes, calls } = await fixture();
+    const card = store.add("Add a greeting", "", "w-main");
+    const started = await startCard(store, deps, card.id, {
+      sourceWorkspaceId: "w-main", branch: "kanban/test", requester: null,
+      agent: { kind: "claude", args: ["--permission-mode", "acceptEdits"] }, firstMessage: "Add a greeting",
+      implementer: { kind: "codex", args: ["--full-auto"] }, fallback: { kind: "codex", args: ["--full-auto"] }, autoContinue: true,
+    });
+    expect(calls.filter((call) => call.startsWith("split") || call.startsWith("launch"))).toEqual(["split p-card right", "launch p-card-right codex", "launch p-card claude"]);
+    expect(started.card).toMatchObject({ agent: "claude", implementer_agent: "codex", implementer_pane_id: "p-card-right", fallback_agent: "codex", auto_continue: true });
+    expect(started.card.launch_args).toEqual({ claude: ["--permission-mode", "acceptEdits"], codex: ["--full-auto"] });
+    const message = calls.find((call) => call.startsWith("message p-card "))!;
+    expect(message).toContain("Add a greeting\n\n--- From the work board ---");
+    expect(message).toContain("herdr agent prompt p-card-right");
+    expect(message).toContain(".ovis/progress.md");
+
+    // the implementer still at work keeps the card from closing
+    workspaces[1]!.agent_status = "idle";
+    panes.push({ pane_id: "p-card", agent_status: "idle" }, { pane_id: "p-card-right", agent_status: "working" });
+    await expect(closeCard(store, deps, card.id)).rejects.toMatchObject({ code: "agent_working" });
+  });
+
+  it("puts the instructions after a prompt that rides in the lead's arguments, and keeps the launch arguments without it", async () => {
+    const { store, deps } = await fixture();
+    const launched: unknown[] = [];
+    deps.agentLaunch = async (_paneId, agent) => { launched.push(agent); return { agent_started: true }; };
+    const card = store.add("Fix", "", "w-main");
+    const started = await startCard(store, deps, card.id, { sourceWorkspaceId: "w-main", branch: "kanban/test", requester: null, agent: { kind: "codex", args: ["--full-auto", "--", "Fix"] }, autoContinue: true });
+    expect((launched[0] as { args: string[] }).args.slice(0, 2)).toEqual(["--full-auto", "--"]);
+    expect((launched[0] as { args: string[] }).args[2]).toStartWith("Fix\n\n--- From the work board ---");
+    expect(started.card.launch_args).toEqual({ codex: ["--full-auto"] });
+  });
+
+  it("starts the lead without instructions when nothing was asked of the board", async () => {
+    const { store, deps, calls } = await fixture();
+    const card = store.add("Fix", "", "w-main");
+    await startCard(store, deps, card.id, { sourceWorkspaceId: "w-main", branch: "kanban/test", requester: null, agent: { kind: "claude" }, firstMessage: "Fix" });
+    expect(calls).toContain("message p-card Fix");
+    expect(calls.some((call) => call.startsWith("split"))).toBe(false);
+  });
+});
+
+describe("keeping the work going past a usage limit", () => {
+  const LIMIT = "Done some work\n\n  ⎿  You've hit your limit · resets 3pm (Europe/Berlin)\n";
+  const spent = (resetsAt: number) => ({ providers: [{ id: "claude", key: "claude:a", account: null, plan: "max", problem: null, checked_at: null,
+    windows: [{ kind: "session", scope: null, used_percent: 100, resets_at: new Date(resetsAt).toISOString(), starts_at: null }] }] }) as UsageReport;
+
+  async function startedCard(options: { implementer?: boolean; fallback?: string | null } = {}) {
+    const setup = await fixture();
+    const { store, deps, workspaces, panes } = setup;
+    const card = store.add("Add a greeting", "Write hello.txt", "w-main");
+    const fallback = options.fallback === undefined ? "codex" : options.fallback;
+    await startCard(store, deps, card.id, {
+      sourceWorkspaceId: "w-main", branch: "kanban/test", requester: null, agent: { kind: "claude" }, firstMessage: "Add a greeting", autoContinue: true,
+      ...(options.implementer ? { implementer: { kind: "codex" } } : {}), ...(fallback ? { fallback: { kind: fallback, args: ["--full-auto"] } } : {}),
+    });
+    workspaces[1]!.agent_status = "done";
+    panes.push({ pane_id: "p-card", agent_status: "done" });
+    if (options.implementer) panes.push({ pane_id: "p-card-right", agent_status: "done" });
+    setup.calls.length = 0;
+    return { ...setup, id: card.id };
+  }
+
+  it("waits for a reset that is soon, then prompts the same agent to go on", async () => {
+    const { store, deps, calls, tails, usage, clock, id } = await startedCard();
+    tails.set("p-card", LIMIT);
+    usage.report = spent(clock.now + 30 * 60_000);
+    await continueCards(store, deps);
+    expect(store.get(id)?.limit).toMatchObject({ pane_id: "p-card", role: "lead", state: "waiting", resume_at: clock.now + 32 * 60_000 });
+    expect(calls).toEqual([]);
+
+    clock.now += 31 * 60_000;
+    await continueCards(store, deps);
+    expect(calls).toEqual([]);
+    clock.now += 60_000;
+    await continueCards(store, deps);
+    expect(calls).toEqual([`prompt p-card ${resumePrompt()}`]);
+    expect(store.get(id)).toMatchObject({ limit: null, continued: { how: "resumed", pane_id: "p-card", agent: "claude" } });
+  });
+
+  it("leaves an agent alone whose provider's limits show room left, whatever its terminal says", async () => {
+    const { store, deps, calls, tails, usage, clock, id } = await startedCard();
+    tails.set("p-card", LIMIT);
+    usage.report = { providers: [{ ...spent(clock.now).providers[0]!, windows: [{ kind: "session", scope: null, used_percent: 40, resets_at: null, starts_at: null }] }] };
+    await continueCards(store, deps);
+    expect(store.get(id)?.limit).toBeNull();
+    expect(calls).toEqual([]);
+  });
+
+  it("hands the work to the fallback agent in a new pane when the reset is far", async () => {
+    const { store, deps, calls, tails, usage, clock, id } = await startedCard();
+    tails.set("p-card", LIMIT);
+    usage.report = spent(clock.now + 4 * 60 * 60_000);
+    const { deliveries } = await continueCards(store, deps);
+    await Promise.all(deliveries);
+    expect(calls.filter((call) => call.startsWith("split") || call.startsWith("launch"))).toEqual(["split p-card down", "launch p-card-down codex"]);
+    expect(store.get(id)).toMatchObject({ pane_id: "p-card-down", agent: "codex", limit: null, continued: { how: "handed_off", role: "lead", agent: "codex", from_agent: "claude" } });
+    const prompt = calls.find((call) => call.startsWith("prompt p-card-down "))!;
+    expect(prompt).toContain("stopped at its usage limit");
+    expect(prompt).toContain("Write hello.txt");
+    expect(prompt).toContain("git log --oneline main..HEAD");
+  });
+
+  it("hands a stopped implementer's work over and tells the lead", async () => {
+    const { store, deps, calls, tails, usage, clock, id } = await startedCard({ implementer: true, fallback: null });
+    tails.set("p-card-right", LIMIT);
+    // Codex's limits are spent; the other role's agent, Claude, has room
+    usage.report = { providers: [{ ...spent(clock.now + 5 * 60 * 60_000).providers[0]!, id: "codex", key: "codex:a" }] };
+    const { deliveries } = await continueCards(store, deps);
+    await Promise.all(deliveries);
+    expect(store.get(id)).toMatchObject({ implementer_pane_id: "p-card-right-down", implementer_agent: "claude", pane_id: "p-card" });
+    expect(calls.find((call) => call.startsWith("prompt p-card-right-down "))).toContain("take over as the implementer");
+    expect(calls.find((call) => call.startsWith("prompt p-card "))).toContain("herdr agent wait p-card-right-down");
+  });
+
+  it("waits out a far reset when no agent can take over, and is stuck without one", async () => {
+    const { store, deps, tails, usage, clock, id } = await startedCard({ fallback: null });
+    tails.set("p-card", LIMIT);
+    usage.report = spent(clock.now + 4 * 60 * 60_000);
+    await continueCards(store, deps);
+    expect(store.get(id)?.limit).toMatchObject({ state: "waiting", resume_at: clock.now + 4 * 60 * 60_000 + 2 * 60_000 });
+
+    store.change(id, { limit: null });
+    usage.report = { providers: [] };
+    await continueCards(store, deps);
+    expect(store.get(id)?.limit).toMatchObject({ state: "stuck", resume_at: null, resets_at: null });
+  });
+
+  it("hands over instead of waiting again when the limit is back right after a resume", async () => {
+    const { store, deps, calls, tails, usage, clock, id } = await startedCard();
+    store.change(id, { continued: { at: clock.now - 60_000, how: "resumed", role: "lead", agent: "claude", pane_id: "p-card", from_agent: null } });
+    tails.set("p-card", LIMIT);
+    usage.report = spent(clock.now + 10 * 60_000);
+    await Promise.all((await continueCards(store, deps)).deliveries);
+    expect(calls[0]).toBe("split p-card down");
+    expect(store.get(id)?.agent).toBe("codex");
+  });
+
+  it("leaves a usage-limit menu with one Escape before the resume prompt, and forgets a limit once the agent works again", async () => {
+    const { store, deps, calls, panes, tails, usage, clock, id } = await startedCard();
+    panes[0]!.agent_status = "blocked";
+    tails.set("p-card", "What do you want to do?\n❯ 1. Stop and wait for limit to reset\n  2. Upgrade your plan\n");
+    usage.report = spent(clock.now + 5 * 60_000);
+    await continueCards(store, deps);
+    clock.now += 8 * 60_000;
+    await continueCards(store, deps);
+    expect(calls).toEqual(["keys p-card esc", `prompt p-card ${resumePrompt()}`]);
+
+    // a second limit, then the user prompts the agent themselves before the reset
+    tails.set("p-card", LIMIT);
+    clock.now += 20 * 60_000;
+    usage.report = spent(clock.now + 5 * 60_000);
+    await continueCards(store, deps);
+    expect(store.get(id)?.limit?.state).toBe("waiting");
+    panes[0]!.agent_status = "working";
+    await continueCards(store, deps);
+    expect(store.get(id)?.limit).toBeNull();
+  });
+
+  it("does nothing for a card started without it", async () => {
+    const { store, deps, calls, tails, usage, clock, id } = await startedCard();
+    store.change(id, { auto_continue: false });
+    tails.set("p-card", LIMIT);
+    usage.report = spent(clock.now + 5 * 60_000);
+    await continueCards(store, deps);
+    expect(store.get(id)?.limit).toBeNull();
+    expect(calls).toEqual([]);
+  });
+
+  it("reads a limit only from the last lines of a terminal", () => {
+    expect(saysLimit(LIMIT)).toBe(true);
+    expect(saysLimit("Codex\n■ You've hit your usage limit. Upgrade to Pro or try again in 2 hours 5 minutes.\n")).toBe(true);
+    expect(saysLimit(`${LIMIT}${"more output\n".repeat(30)}`)).toBe(false);
+    expect(saysLimit("All tests pass.\n")).toBe(false);
   });
 });

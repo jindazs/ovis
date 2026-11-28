@@ -1,6 +1,7 @@
 import "./adopt-legacy-env.ts";
 import { handleWorkspaceRequest } from "./workspace-routes.ts";
 import { handleKanbanRequest, kanbanDeps, KanbanStore, sweepCards } from "./kanban.ts";
+import { continueCards } from "./kanban-continue.ts";
 import { connectionData, createCore, type SocketData } from "./core/index.ts";
 import { ClientConnectionLog } from "./client-connection-log.ts";
 import { RequestLog } from "./request-log.ts";
@@ -241,9 +242,14 @@ export function createServer(
   draftTimer.unref();
   const core = createCore({ options: { ...options, stateDir, openCodeState, orderSequence }, devices, preferences, usage, usageLogin, TYPED_SETTLE_MS, KEY_SETTLE_MS, SUBMIT_DEADLINE_MS, SUBMIT_DELAY_MS, DRAFT_CLEAR_WAIT_MS, DRAFT_CLEAR_POLL_MS });
   const { sidecar, serialize, push, logPushError, omo, claudeAgents, plans, clientSnapshot, machines, broadcastAll, collector, queueFirstMessage } = core;
-  const kanbanBoard = kanbanDeps({ queueFirstMessage, sessionChanged: () => broadcastAll({ type: "session-changed" }), shellAgents, sessionSnapshot: clientSnapshot });
-  // a card merged and its branch deleted outside the board closes without the board open
-  const kanbanTimer = setInterval(() => void kanban.exclusive(() => sweepCards(kanban, kanbanBoard)).catch(() => undefined), 30_000);
+  const kanbanBoard = kanbanDeps({ queueFirstMessage, sessionChanged: () => broadcastAll({ type: "session-changed" }), shellAgents, sessionSnapshot: clientSnapshot, usageReport: (refresh) => usage.report(refresh) });
+  // a card merged and its branch deleted outside the board closes without the board open, and an agent
+  // stopped at its usage limit is resumed or handed over (server/kanban-continue.ts); the prompts to agents
+  // just started wait for them outside the board's queue
+  const kanbanTimer = setInterval(() => void kanban.exclusive(async () => {
+    await sweepCards(kanban, kanbanBoard);
+    await continueCards(kanban, kanbanBoard);
+  }).catch(() => undefined), 30_000);
   kanbanTimer.unref();
   // started after createCore's Node probe (server/pty/sidecar.ts), which can hold the thread up to 3 s: that wait
   // would count against the read's own 2.5 s limit, and a read cut short leaves the owner unknown for 5 minutes

@@ -11,9 +11,11 @@ import type { HerdrPane, SessionSnapshot } from "../../shared/protocol.ts";
  * (at rest while subagents or background commands its turn started still run: their end starts
  * the next turn by itself, lib/status.ts `paneStatus`); `input` (blocked) and `review` (done, not
  * yet seen) need the user; `idle` has been seen and waits; `gone` has no workspace any more
- * (closed outside the board).
+ * (closed outside the board). An agent of the card stopped at its usage limit reads `limit` while the
+ * board waits for the reset to prompt it again (server/kanban-continue.ts), and `stuck` when the board
+ * can do nothing more on its own, which needs the user.
  */
-export type CardAttention = "working" | "waiting" | "input" | "review" | "idle" | "gone";
+export type CardAttention = "working" | "waiting" | "input" | "review" | "idle" | "gone" | "limit" | "stuck";
 
 export function cardAttention(card: KanbanCard, snapshot: { panes: Pick<HerdrPane, "pane_id" | "agent_status" | "background_wait">[]; workspaces: Pick<SessionSnapshot["workspaces"][number], "workspace_id" | "agent_status">[] } | null): CardAttention | null {
   if (card.column !== "active" && card.column !== "done") return null;
@@ -21,6 +23,7 @@ export function cardAttention(card: KanbanCard, snapshot: { panes: Pick<HerdrPan
   const pane = card.pane_id ? snapshot.panes.find((item) => item.pane_id === card.pane_id) : undefined;
   const workspace = card.workspace_id ? snapshot.workspaces.find((item) => item.workspace_id === card.workspace_id) : undefined;
   if (!pane && !workspace) return "gone";
+  if (card.limit) return card.limit.state === "waiting" ? "limit" : "stuck";
   const status = pane?.agent_status ?? workspace?.agent_status;
   if (status === "working") return "working";
   if (status === "blocked") return "input";
@@ -30,7 +33,7 @@ export function cardAttention(card: KanbanCard, snapshot: { panes: Pick<HerdrPan
 }
 
 /** whether the card is waiting on the user: an agent asking, or one that finished and was not looked at */
-export const needsUser = (attention: CardAttention | null): boolean => attention === "input" || attention === "review";
+export const needsUser = (attention: CardAttention | null): boolean => attention === "input" || attention === "review" || attention === "stuck";
 
 /** `kanban/<words of the title>`, or `kanban/card-<id>` when the title has no ASCII words (Japanese, say). */
 export function suggestCardBranch(card: Pick<KanbanCard, "id" | "title">): string {
@@ -62,3 +65,6 @@ export function cardProject(card: Pick<KanbanCard, "source_workspace_id" | "repo
 export function projectWorkspaces(snapshot: Pick<SessionSnapshot, "workspaces"> | null): SessionSnapshot["workspaces"] {
   return (snapshot?.workspaces ?? []).filter((workspace) => workspace.worktree?.is_linked_worktree !== true);
 }
+
+/** An agent kind as a card names it. */
+export const agentLabel = (kind: string): string => ({ claude: "Claude", codex: "Codex", opencode: "OpenCode", hermes: "Hermes" } as Record<string, string>)[kind] ?? kind;

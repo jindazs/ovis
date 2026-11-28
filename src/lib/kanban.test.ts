@@ -5,6 +5,7 @@ import { cardAttention, cardProject, cardPrompt, needsUser, projectWorkspaces, s
 const card = (patch: Partial<KanbanCard> = {}): KanbanCard => ({
   id: "0123456789abcdef", title: "Add dark mode", note: "", column: "active", created_at: 0, updated_at: 0, source_workspace_id: "w1",
   repo_root: "/r", base_branch: "main", branch: "kanban/x", worktree_path: "/r-x", workspace_id: "w2", pane_id: "p2", agent: "claude", closed_at: null, merge_commit: null, branch_head: null, closed_outside: false, images: [],
+  implementer_agent: null, implementer_pane_id: null, fallback_agent: null, auto_continue: false, launch_args: {}, limit: null, continued: null,
   ...patch,
 });
 
@@ -28,6 +29,14 @@ describe("cardAttention", () => {
     expect(cardAttention(card(), waiting("idle"))).toBe("waiting");
     expect(cardAttention(card(), waiting("blocked"))).toBe("input");
     expect(cardAttention(card(), waiting("working"))).toBe("working");
+  });
+
+  it("reads an agent stopped at its usage limit as waiting for the board, or as needing the user once the board can do no more", () => {
+    const limit = { pane_id: "p2", agent: "claude", role: "lead", since: 0, resets_at: null } as const;
+    expect(cardAttention(card({ limit: { ...limit, state: "waiting", resume_at: 1 } }), snapshot("done"))).toBe("limit");
+    expect(cardAttention(card({ limit: { ...limit, state: "stuck", resume_at: null } }), snapshot("blocked"))).toBe("stuck");
+    expect(needsUser("limit")).toBe(false);
+    expect(needsUser("stuck")).toBe(true);
   });
 
   it("says nothing for a parked or closed card, or before the session is read", () => {
