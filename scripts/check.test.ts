@@ -1103,8 +1103,14 @@ describe("teardown", () => {
     } finally {
       await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
     }
-    // A file with no listener gives the same ECONNREFUSED as a socket left after SIGKILL.
-    writeFileSync(socket, "");
+    // A socket left behind by a SIGKILLed listener refuses connections. A plain file is no stand-in:
+    // Linux refuses it too, but macOS answers ENOTSOCK.
+    const holder = spawn(process.execPath, ["-e", `require("node:net").createServer().listen(${JSON.stringify(socket)}, () => console.log("ready"))`], { stdio: ["ignore", "pipe", "inherit"] });
+    await new Promise<void>((resolve, reject) => { holder.once("error", reject); holder.stdout!.once("data", () => resolve()); });
+    const ended = new Promise((resolve) => holder.once("exit", resolve));
+    holder.kill("SIGKILL");
+    await ended;
+    expect(existsSync(socket)).toBe(true);
     await stopSessions(sessions, () => ({ status: 1, signal: null }));
     await stopSessions(sessions, () => { rmSync(socket); return { status: 1, signal: null }; });
   });

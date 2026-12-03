@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
-import { Database } from "bun:sqlite";
+import { Database, constants as sqliteConstants } from "bun:sqlite";
 import { copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, opendirSync, readdirSync, type BigIntStats, type Dir, type Dirent, type Stats, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
@@ -471,6 +471,15 @@ describe("listSessions", () => {
   });
 
   const sideFiles = (dir: string) => readdirSync(dir).filter((name) => /-(wal|shm)$/.test(name)).sort();
+  /**
+   * A writer whose last close removes its -wal and -shm, as SQLite does by default. Bun on macOS
+   * uses the system SQLite, which keeps them (persistent WAL) unless the connection asks otherwise.
+   */
+  const departingWriter = (db: string) => {
+    const writer = new Database(db);
+    writer.fileControl(sqliteConstants.SQLITE_FCNTL_PERSIST_WAL, 0);
+    return writer;
+  };
 
   it("writes no -wal or -shm into a closed WAL store when no writer arrives", () => {
     const home = newHome();
@@ -541,7 +550,7 @@ describe("listSessions", () => {
       opened: (_path, immutable) => {
         reads++;
         if (!immutable || afterWriter) return;
-        const writer = new Database(db);
+        const writer = departingWriter(db);
         writer.exec("UPDATE messages SET content = 'rewritten prompt' WHERE role = 'user'");
         writer.exec("PRAGMA wal_checkpoint(TRUNCATE)");
         writer.close();
@@ -569,7 +578,7 @@ describe("listSessions", () => {
       home, env: {},
       opened: (_path, immutable) => {
         modes.push(immutable);
-        const writer = new Database(db);
+        const writer = departingWriter(db);
         try {
           writer.query("UPDATE messages SET content = ? WHERE role = 'user'").run(`rewritten prompt ${modes.length}`);
           writer.exec("PRAGMA wal_checkpoint(TRUNCATE)");

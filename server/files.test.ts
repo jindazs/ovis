@@ -353,7 +353,9 @@ describe("git inventories", () => {
 
   it("ends an inventory whose descendant holds stdout", async () => {
     const root = fixture();
-    const deadlineMs = 300;
+    // long enough for the stand-in git to exit by itself on a loaded PC (a whole unit run on macOS
+    // passed 300 ms and saw it killed, 137): only the holder it leaves should meet the deadline
+    const deadlineMs = 1_000;
     const walk = ["README.md", "src/api.ts", "src/components/PromptCard.tsx"];
 
     const asyncHolder = heldGit();

@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { BRIDGE_PROTOCOL, REMOTE_BUNDLE_VERSION, type BridgeIdentity } from "../shared/machines.ts";
 import { HerdrError, herdrSocketPath, ping } from "./herdr/client.ts";
 import { OwnerGuardUnavailable, withOwnerGuard } from "./owner-guard.ts";
@@ -13,7 +13,10 @@ export interface BridgeDescriptor { managed_remote?: boolean; port: number; toke
 export function bridgeRegistry(): string { return join(homedir(), ".config/herdr-web-ui/bridges"); }
 export function socketPath(): string {
   const path = resolve(herdrSocketPath());
-  try { return realpathSync(path); } catch { return path; }
+  try { return realpathSync(path); } catch { /* below */ }
+  // Bun's realpath of a unix socket fails on macOS (EOPNOTSUPP): resolve its directory instead, as
+  // the app's own inspection does (`cd -P`, remote-host.ts).
+  try { return join(realpathSync(dirname(path)), basename(path)); } catch { return path; }
 }
 export function descriptorPath(socket = socketPath()): string { return join(bridgeRegistry(), createHash("sha256").update(socket).digest("hex") + ".json"); }
 /** `sidecar`: whether this bridge can run the PTY sidecar; the PC list reads its terminal lens from the herdr told here. */

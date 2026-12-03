@@ -113,7 +113,8 @@ describe("remote entry startup lock", () => {
         },
       },
     });
-    return { socket: realpathSync(socket), stop: () => listener.stop(true) };
+    // realpath of the socket itself fails on macOS: socketPath() in bridge.ts resolves its directory
+    return { socket: join(realpathSync(dirname(socket)), "herdr.sock"), stop: () => listener.stop(true) };
   }
 
   it("reclaims a startup lock whose PID another process now holds", async () => {

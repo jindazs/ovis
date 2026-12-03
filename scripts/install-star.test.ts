@@ -95,8 +95,11 @@ esac`,
 class Pc {
   readonly scratch = mkdtempSync(join(tmpdir(), "herdr-install-star-"));
 
-  /** `perl: false`: a PC without perl, which the question needs to empty the typed-ahead input */
-  constructor(gh?: Gh, options: { perl?: boolean } = {}) {
+  /**
+   * `perl: false`: a PC without perl, which the question needs to empty the typed-ahead input.
+   * `os`: the system `uname -s` names, whatever this PC runs, for a step that differs on macOS.
+   */
+  constructor(gh?: Gh, options: { perl?: boolean; os?: "Linux" | "Darwin" } = {}) {
     pcs.push(this.scratch);
     const bin = join(this.scratch, "bin");
     mkdirSync(bin);
@@ -106,6 +109,11 @@ class Pc {
       if (tool === "perl" && options.perl === false) continue;
       const real = Bun.which(tool);
       if (!real) continue;
+      if (tool === "uname" && options.os) {
+        writeFileSync(join(bin, "uname"), `#!/bin/sh\n[ "$1" = -s ] && { echo ${options.os}; exit 0; }\nexec '${real}' "$@"\n`);
+        chmodSync(join(bin, "uname"), 0o755);
+        continue;
+      }
       if (tool !== "bash") { symlinkSync(real, join(bin, tool)); continue; }
       // bash as the PC has it, which also leaves how the question's read ended for answerRead()
       writeFileSync(join(bin, "bash"), `#!/bin/sh\ncase "$*" in\n  *"${QUESTION_READ}"*) '${real}' "$@"; status=$?; echo "$status" > "$SCRATCH/read.status"; exit "$status" ;;\nesac\nexec '${real}' "$@"\n`);
@@ -447,12 +455,20 @@ describe.skipIf(platform() === "win32")("install.sh and the browser", () => {
     });
   }
 
-  it.concurrent("opens nothing on a PC with no display and no BROWSER", async () => {
-    const pc = new Pc().running();
+  it.concurrent("opens nothing on a Linux PC with no display and no BROWSER", async () => {
+    const pc = new Pc(undefined, { os: "Linux" }).running();
     const { out, exitCode } = await pc.unattended();
     expect(exitCode).toBe(0);
     expect(out).toContain("open http://127.0.0.1:7317 in your browser");
     expect(await pc.opened(false)).toBeNull();
+  });
+
+  it.concurrent("opens the app on a Mac, which sets no DISPLAY", async () => {
+    const pc = new Pc(undefined, { os: "Darwin" }).running();
+    const { out, exitCode } = await pc.unattended();
+    expect(exitCode).toBe(0);
+    expect(out).toContain("opened http://127.0.0.1:7317 in your browser");
+    expect(await pc.opened(true)).toBe("http://127.0.0.1:7317");
   });
 
   it.concurrent("opens nothing, and says nothing of it, when the app is not running", async () => {

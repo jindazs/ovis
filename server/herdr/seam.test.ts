@@ -4,7 +4,7 @@ import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  agentGet, HerdrError, herdrRpc, LARGE_REPLY_BYTES, LINE_BYTES, makeLineReader, paneProcessInfo, paneRead, sessionSnapshot,
+  agentGet, HerdrError, herdrRpc, LARGE_REPLY_BYTES, LINE_BYTES, makeLineReader, makeLineWriter, paneProcessInfo, paneRead, sessionSnapshot,
   subscribeEvents, type EventFrame,
 } from "./client.ts";
 import type { AgentInfo, PaneInfo, PaneLayoutRect, PaneLayoutSnapshot, SessionSnapshot, TabInfo, WorkspaceInfo } from "../../shared/herdr-api.generated.ts";
@@ -448,6 +448,32 @@ it("delivers the rest of a read when a callback throws", async () => {
   await within(bad[0]!.closed, 5_000, "the peer seeing the close");
   expect(badCloses).toBe(1);
 }, 30_000);
+
+it("writes a request line whole when the socket takes part of it at a time", () => {
+  // a macOS unix socket takes 8 KiB at once: Bun's write sends that much and drops the rest
+  const sent: number[] = [];
+  let room = 0;
+  const sock = {
+    write(data: Uint8Array) {
+      const taken = Math.min(room, data.byteLength);
+      room -= taken;
+      sent.push(...data.subarray(0, taken));
+      return taken;
+    },
+  };
+  const line = `${JSON.stringify({ id: "1", method: "pane.send_text", params: { text: "é".repeat(10) } })}\n`;
+  const writer = makeLineWriter();
+  room = 5;
+  writer.write(sock, line);
+  expect(sent).toHaveLength(5);
+  // nothing more until the socket drains, then as much as it takes each time
+  writer.drain(sock);
+  expect(sent).toHaveLength(5);
+  while (sent.length < Buffer.byteLength(line)) { room = 7; writer.drain(sock); }
+  expect(Buffer.from(sent).toString()).toBe(line);
+  // a closed socket (-1) leaves the rest unsent, without a loop
+  writer.write({ write: () => -1 }, "more\n");
+});
 
 it("accepts largest supported pane and snapshot replies", async () => {
   // escaped and multibyte text with ANSI colour, padded so each reply line is exactly the ceiling

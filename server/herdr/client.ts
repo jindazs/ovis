@@ -79,6 +79,32 @@ export const LINE_BYTES = 16 * 1024 * 1024;
 const LARGE_REPLY_METHODS = new Set(["pane.read", "pane.selection.read", "session.snapshot"]);
 
 /**
+ * A request line written whole. Bun's socket write sends only what the socket takes at once and
+ * returns how many bytes that was: a macOS unix socket takes 8 KiB, so a longer line (a long
+ * pane.send_text) went out cut short and herdr never answered. The rest goes out on each drain.
+ * Exported for server/herdr/seam.test.ts.
+ */
+type Writable = { write(data: Uint8Array): number };
+export function makeLineWriter(): { write(sock: Writable, line: string): void; drain(sock: Writable): void } {
+  let pending = Buffer.alloc(0);
+  const drain = (sock: Writable) => {
+    while (pending.byteLength > 0) {
+      const sent = sock.write(pending);
+      // 0: the socket is full until its next drain; below 0: it closed, which its close reports
+      if (sent <= 0) return;
+      pending = pending.subarray(sent);
+    }
+  };
+  return {
+    write(sock, line) {
+      pending = Buffer.concat([pending, Buffer.from(line)]);
+      drain(sock);
+    },
+    drain,
+  };
+}
+
+/**
  * Splits incoming bytes into newline-terminated lines of at most `limit` bytes each.
  * herdr frames arrive split across reads, so a partial tail is kept as bytes and decoded only
  * once its line is complete, which keeps a UTF-8 character split between reads whole. A line
@@ -273,12 +299,16 @@ export async function herdrRpc(
 
       const limit = LARGE_REPLY_METHODS.has(method) ? LARGE_REPLY_BYTES : LINE_BYTES;
       const onData = makeLineReader(limit, handleLine, (bytes) => invalid(`over the ${limit}-byte line limit`, bytes));
+      const request = makeLineWriter();
 
       Bun.connect({
         unix: socketAddress(socketPath),
         socket: {
           data(_sock, chunk) {
             onData(chunk);
+          },
+          drain(sock) {
+            request.drain(sock);
           },
           error(_sock, err) {
             finish(() => reject(new HerdrError("socket_error", err?.message ?? "herdr socket error")));
@@ -303,7 +333,7 @@ export async function herdrRpc(
             finish(() => reject(new HerdrError("cancelled", `herdr ${method} was not sent: the sender may no longer send`)));
             return;
           }
-          sock.write(`${JSON.stringify({ id, method, params })}\n`);
+          request.write(sock, `${JSON.stringify({ id, method, params })}\n`);
         })
         .catch((err: Error) => {
           finish(() =>
@@ -889,12 +919,16 @@ export function subscribeEvents(
     }
     handlers.onEvent(frame as EventFrame);
   }, (bytes) => invalid(`over the ${LINE_BYTES}-byte line limit`, bytes));
+  const request = makeLineWriter();
 
   Bun.connect({
     unix: socketAddress(socketPath),
     socket: {
       data(_sock, chunk) {
         onData(chunk);
+      },
+      drain(sock) {
+        request.drain(sock);
       },
       error(_sock, err) {
         if (!closed) handlers.onError?.(new HerdrError("socket_error", err?.message ?? "herdr socket error"));
@@ -917,7 +951,7 @@ export function subscribeEvents(
         }
         return;
       }
-      sock.write(`${JSON.stringify({ id, method: "events.subscribe", params: { subscriptions } })}\n`);
+      request.write(sock, `${JSON.stringify({ id, method: "events.subscribe", params: { subscriptions } })}\n`);
     })
     .catch((err: Error) => {
       handlers.onError?.(new HerdrError("connect_failed", err.message));

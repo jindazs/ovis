@@ -66,7 +66,8 @@ export function agyCatalog(path: string, beforeOpen?: () => void): Set<number> {
       // under 1 MiB; larger payload-heavy stores should fall back, not be copied per poll.
       if (snapshotFiles.reduce((bytes, file) => bytes + file.stat.size, 0n) > BigInt(SCAN_BYTES)) throw new AgyUnavailable();
       snapshot = mkdtempSync(join(tmpdir(), "ovis-agy-catalog-"));
-      name = join(snapshot, "catalog.db");
+      // resolved: macOS's tmpdir is under /var, a link, which SQLITE_OPEN_NOFOLLOW refuses anywhere in the path
+      name = join(realpathSync(snapshot), "catalog.db");
       for (const [index, file] of snapshotFiles.entries()) {
         const target = openSync(index === 0 ? name : `${name}-wal`, "wx", 0o600);
         try {

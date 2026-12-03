@@ -47,15 +47,16 @@ if [ "$((10#$RESERVED))" -gt "$((10#$COUNT))" ]; then echo "--reserved must not 
 # so a missing file stops the launcher instead of every container failing to start.
 ENV_ARGS=()
 if [ -n "$ENV_FILE" ]; then
-  # a path starting with - (even "-" itself, which grep reads as stdin after --) is the file of that name
+  # a path starting with - (even "-" itself) is the file of that name, never an option or stdin
   case "$ENV_FILE" in -*) ENV_FILE="./$ENV_FILE" ;; esac
   [ -f "$ENV_FILE" ] && [ -r "$ENV_FILE" ] || { echo "--env-file: cannot read $ENV_FILE" >&2; exit 2; }
   # Only CHECK_HOST_* numbers: docker copies a bare NAME line from this launcher's own environment
   # (GH_TOKEN, say) into every container, where any job could read it. A refused line is named by its
   # number only: its value may be a credential, and stderr ends up in the journal.
   status=0
-  # -a: a NUL byte would make grep call the file binary and name no line; -- : a path may start with -
-  bad="$(grep -anvE -e '^[[:space:]]*(#.*)?$|^CHECK_HOST_(MAX_RUNS|TEST_SHARDS|BROWSER_WORKERS|UNIT_WORKERS)=[0-9]+$' -- "$ENV_FILE")" || status=$?
+  # tr: BSD grep (macOS) stops matching a line at a NUL byte, so "N=6<NUL>" would pass as "N=6";
+  # as \001 it is refused everywhere. -a: grep would call the input binary and name no line.
+  bad="$(set -o pipefail; tr '\000' '\001' < "$ENV_FILE" | grep -anvE -e '^[[:space:]]*(#.*)?$|^CHECK_HOST_(MAX_RUNS|TEST_SHARDS|BROWSER_WORKERS|UNIT_WORKERS)=[0-9]+$')" || status=$?
   case "$status" in
     0) echo "--env-file: $ENV_FILE may hold only CHECK_HOST_*=<number> lines; refused line(s): $(printf '%s\n' "$bad" | cut -d: -f1 | paste -sd, -)" >&2
        exit 2 ;;
