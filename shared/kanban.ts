@@ -5,7 +5,8 @@
  * checkout and deleting the branch. The project's own workspace stays open throughout.
  *
  *  GET  /api/kanban                                                         -> KanbanBoard
- *  POST /api/kanban/cards  { title, note?, source_workspace_id? }           -> { card }
+ *  GET  /api/kanban/dashboard                                               -> KanbanDashboard
+ *  POST /api/kanban/cards  { title, note?, source_workspace_id?, origin? }  -> { card }
  *  POST /api/kanban/update { id, title?, note?, source_workspace_id?, column? } -> { card }
  *  POST /api/kanban/delete { id }                                           -> { ok }
  *  POST /api/kanban/start  { id, source_workspace_id, branch, agent?, first_message?, first_message_connection?, implementer?, fallback?, auto_continue? } -> KanbanStarted
@@ -13,6 +14,9 @@
  *  POST /api/kanban/image  { id, data_base64 }                              -> { card }  (a parked card only)
  *  POST /api/kanban/image/delete { id, name }                               -> { card }  (a parked card only)
  *  GET  /api/kanban/image?id=&name=                                         -> the image's bytes
+ *
+ * The dashboard has its own route: the header polls GET /api/kanban even while the board is
+ * closed; git and file reads run only while the dashboard is open.
  *
  * A card's images are kept with the board and copied into the worktree's `.ovis/` when it starts, their
  * paths given to the agent as `@path` mentions after the card's text, as a pasted image is.
@@ -32,6 +36,8 @@ export const KANBAN_COLUMNS: readonly KanbanColumn[] = ["parking", "active", "do
 export const MAX_CARD_TITLE_CHARS = 200;
 export const MAX_CARD_NOTE_CHARS = 10_000;
 export const MAX_CARD_IMAGES = 10;
+export const MAX_CARD_ORIGIN_CHARS = 64;
+export const MAX_PROGRESS_BYTES = 16 * 1024;
 
 /** One image of a card: its file name in the board's image folder, which is also its id in the routes. */
 export interface KanbanImage {
@@ -75,6 +81,10 @@ export interface KanbanCard {
   title: string;
   note: string;
   column: KanbanColumn;
+  /** who requested the card; null for page-created cards and old cards */
+  origin: string | null;
+  /** when its worktree was started; null for old cards and parked ideas */
+  started_at: number | null;
   created_at: number;
   updated_at: number;
   /** the project's workspace on its repository's main checkout: where the worktree starts from */
@@ -121,3 +131,43 @@ export interface KanbanStarted {
   /** the implementer's start, when one was asked for and did not start */
   implementer_error?: { code: string; message: string };
 }
+
+export type KanbanDashboardState = "working" | "review" | "needs_input" | "limit" | "stuck" | "done" | "closed";
+
+export interface KanbanAgentState {
+  agent: string;
+  pane_id: string | null;
+  /** herdr's agent_status, waiting while its turn's background work runs, null when the pane is gone */
+  status: string | null;
+}
+
+export interface KanbanProgressFile {
+  text: string;
+  /** the file was longer than MAX_PROGRESS_BYTES: text is its tail */
+  truncated: boolean;
+  size: number;
+  modified_at: number;
+}
+
+export interface KanbanGitState {
+  commits: number;
+  last_commit_at: number | null;
+  last_commit_subject: string | null;
+  dirty: boolean;
+}
+
+export interface KanbanDashboardEntry {
+  card: KanbanCard;
+  state: KanbanDashboardState;
+  lead: KanbanAgentState | null;
+  implementer: KanbanAgentState | null;
+  progress: KanbanProgressFile | null;
+  git: KanbanGitState | null;
+  /** card.started_at, or created_at for old cards */
+  started_at: number;
+  elapsed_ms: number;
+  /** latest of the card, progress file and last commit */
+  updated_at: number;
+}
+
+export interface KanbanDashboard { entries: KanbanDashboardEntry[]; generated_at: number }

@@ -12,6 +12,8 @@ import { createPortal } from "react-dom";
 import { Check, CircleAlert, ExternalLink, ImagePlus, Pencil, Play, Plus, RotateCcw, Trash2, X } from "lucide-react";
 
 import "./KanbanBoard.css";
+import { KanbanDashboard } from "./KanbanDashboard.tsx";
+import { useKanbanDashboard } from "../lib/useKanbanDashboard.ts";
 
 import type { KanbanCard, KanbanColumn, KanbanImage, KanbanStarted } from "../../shared/kanban.ts";
 import { MAX_CARD_IMAGES, MAX_CARD_NOTE_CHARS, MAX_CARD_TITLE_CHARS } from "../../shared/kanban.ts";
@@ -77,9 +79,12 @@ function CardAgents({ card }: { card: KanbanCard }) {
   );
 }
 
-export function KanbanBoard({ cards, error, snapshot, onReload, onOpenPane, onClose }: Props) {
+export function KanbanBoard({ cards, error, snapshot, onReload: reloadBoard, onOpenPane, onClose }: Props) {
   const t = useT();
   const id = useId();
+  const [view, setView] = useState(() => remembered("ovis:kanban-view", "board") === "dashboard" ? "dashboard" : "board");
+  const dashboard = useKanbanDashboard(view === "dashboard");
+  const onReload = async (): Promise<void> => { await Promise.all([reloadBoard(), dashboard.reload()]); };
   const [column, setColumn] = useState<KanbanColumn>("parking");
   const [confirm, setConfirm] = useState<{ title: string; body: string; action: string; run: () => Promise<void> } | null>(null);
   // the confirm dialog over the board holds the history entry while it is up
@@ -115,6 +120,11 @@ export function KanbanBoard({ cards, error, snapshot, onReload, onOpenPane, onCl
           <h2 className="modal-title" id={`${id}-title`}>{t("Work board")}</h2>
           <button type="button" className="icon-button" aria-label={t("Close the board")} onClick={onClose}><X aria-hidden="true" /></button>
         </header>
+        <div className="kanban-tabs kanban-view-switch">
+          <button type="button" className={`kanban-tab${view === "board" ? " is-selected" : ""}`} aria-pressed={view === "board"} onClick={() => { setView("board"); remember("ovis:kanban-view", "board"); }}>{t("Board")}</button>
+          <button type="button" className={`kanban-tab${view === "dashboard" ? " is-selected" : ""}`} aria-pressed={view === "dashboard"} onClick={() => { setView("dashboard"); remember("ovis:kanban-view", "dashboard"); }}>{t("Dashboard")}</button>
+        </div>
+        {view === "dashboard" ? <div className="modal-body"><KanbanDashboard dashboard={dashboard.dashboard} error={dashboard.error} snapshot={snapshot} projects={projects} onOpenPane={onOpenPane} /></div> : <>
         <div className="kanban-tabs" role="tablist" aria-label={t("Columns")}>
           {(["parking", "active", "done", "closed"] as const).map((key) => (
             <button key={key} type="button" role="tab" aria-selected={column === key} className={`kanban-tab${column === key ? " is-selected" : ""}${key === "closed" ? " is-closed-tab" : ""}`} onClick={() => setColumn(key)}>
@@ -142,6 +152,7 @@ export function KanbanBoard({ cards, error, snapshot, onReload, onOpenPane, onCl
             </section>
           ))}
         </div>
+        </>}
       </div>
       {confirm && <ConfirmDialog title={confirm.title} body={confirm.body} confirmLabel={confirm.action} onConfirm={async () => { await confirm.run(); setConfirm(null); }} onClose={() => setConfirm(null)} />}
     </div>,

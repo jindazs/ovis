@@ -327,3 +327,14 @@
   border-color: var(--status-blocked);
   background: var(--status-blocked-tint);
 }
+
+/* The dashboard stays readable as a single column on a narrow phone. */
+.kanban-dashboard { display: grid; gap: var(--space-4); min-width: 0; }
+.kanban-dashboard section, .kanban-dashboard-row { min-width: 0; }
+.kanban-dashboard-row .kanban-card-head { flex-wrap: wrap; }
+.kanban-dashboard-row .kanban-card-title { min-width: 0; overflow-wrap: anywhere; }
+.kanban-dashboard-row .kanban-card-meta { display: flex; flex-wrap: wrap; gap: var(--space-2); overflow-wrap: anywhere; }
+.kanban-progress { min-width: 0; overflow-wrap: anywhere; }
+.kanban-progress summary, .kanban-progress pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.kanban-progress pre { max-width: 100%; font: inherit; }
+.kanban-dashboard-row .kanban-card-project { min-width: 0; max-width: 100%; height: auto; min-height: var(--chip-h); white-space: normal; overflow-wrap: anywhere; }

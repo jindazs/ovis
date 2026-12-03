@@ -2950,3 +2950,12 @@ The values are the ones in `src/styles.css`.
 | Terminal content accessibility relies on xterm defaults | `PaneTerminal.tsx` | Screen-reader mode changes terminal DOM and input behavior | Decide with herdr TUI owners |
 | Drawer has no focus trap | `.sidebar.is-open` | Closed state leaves the tab order, but open-state trapping is not implemented | Add a shared focus utility |
 | Modal focus is initialized, not fully trapped | Dialog components | Escape/scrim/close work; tab containment is not shared | Add the same focus utility |
+
+## Work board dashboard
+
+The Board / Dashboard switch keeps the existing board beside a progress view, grouped by attention,
+review, working, usage limit and recent completion. This follows [Conductor's status-grouped
+workspaces](https://www.conductor.build/changelog/0.95.0-agents-that-manage-your-local-workspaces),
+using Ovis's pane and background-work states. Each row keeps the project, agent roles, elapsed time,
+git changes and expandable progress together; it wraps into a single column on a phone. Dashboard
+polling runs only while that view is open, and the dispatcher filter falls back to all visible work.

@@ -1,5 +1,5 @@
 /**
- * Japanese for the keys only the work board uses: components/KanbanBoard.tsx.
+ * Japanese for the keys only the work board uses: components/KanbanBoard.tsx and KanbanDashboard.tsx.
  * Register and fixed terms follow ../i18n.ja.ts; a key another feature also uses goes there.
  */
 export const KANBAN_JA: Record<string, string> = {
@@ -58,4 +58,23 @@ export const KANBAN_JA: Record<string, string> = {
   "Hand over to": "引き継ぎ先",
   "No one: wait for the reset": "なし（リセットを待つ）",
   "A limit that resets within an hour is waited for, then the same agent goes on. A later one hands the work to this agent in a new pane.": "1時間以内にリセットされる上限はリセットを待って同じエージェントが続けます。それより先なら、新しいペインでこのエージェントに引き継ぎます。",
+  "Board": "ボード",
+  "Dashboard": "ダッシュボード",
+  "Dispatcher requests only": "ディスパッチャーからの依頼のみ",
+  "No dispatcher requests: showing all": "ディスパッチャーからの依頼がないため、すべて表示しています",
+  "Reading the dashboard…": "ダッシュボードを読み込み中…",
+  "Needs attention": "要対応",
+  "Ready for review": "レビュー待ち",
+  "Usage limit": "使用量の上限",
+  "Waiting for usage limit": "利用上限で待機",
+  "Done or closed (last 7 days)": "最近の完了・クローズ（直近7日）",
+  "Stopped": "停止中",
+  "Idle": "待機中",
+  "Lead: {agent} · {status}": "主担当: {agent} · {status}",
+  "Implementer: {agent} · {status}": "実装担当: {agent} · {status}",
+  "Commits: {n}": "コミット: {n}",
+  "uncommitted changes": "未コミットの変更",
+  "Progress": "進捗",
+  "Open workspace": "ワークスペースを開く",
+  "Showing the end of the progress file": "進捗ファイルの末尾を表示しています",
 };

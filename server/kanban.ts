@@ -10,13 +10,14 @@ import { randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { firstMessageFault } from "../shared/launch-rules.ts";
-import { KANBAN_COLUMNS, MAX_CARD_IMAGES, MAX_CARD_NOTE_CHARS, MAX_CARD_TITLE_CHARS, type KanbanCard, type KanbanColumn, type KanbanContinued, type KanbanImage, type KanbanLimit, type KanbanStarted } from "../shared/kanban.ts";
+import { KANBAN_COLUMNS, MAX_CARD_IMAGES, MAX_CARD_NOTE_CHARS, MAX_CARD_ORIGIN_CHARS, MAX_CARD_TITLE_CHARS, type KanbanCard, type KanbanColumn, type KanbanContinued, type KanbanImage, type KanbanLimit, type KanbanStarted } from "../shared/kanban.ts";
 import type { SplitPaneDirection } from "../shared/pane-layout.ts";
 import type { PendingMessage, SessionSnapshot, UsageReport } from "../shared/protocol.ts";
 import { MAX_LABEL_CHARS } from "../shared/labels.ts";
 import { agentFault, agentLaunch, type AgentPayload } from "./agent-launch.ts";
 import { imageType } from "./codex-images.ts";
 import { agentPrompt, paneRead, paneSendKeys, paneSplit, sessionSnapshot, worktreeCreate, worktreeList, worktreeRemove } from "./herdr/client.ts";
+import { kanbanDashboard } from "./kanban-dashboard.ts";
 import { leadInstructions } from "./kanban-continue.ts";
 import { badRequest, conflictResponse, errorResponse, isJsonObject, jsonResponse, readJsonObject, setRequestRoute } from "./http.ts";
 import { MAX_IMAGE_BYTES, PasteImageError, preparePasteDirectory, readImageBody } from "./paste.ts";
@@ -71,6 +72,8 @@ function cardOf(value: unknown): KanbanCard | null {
     title: value["title"],
     note: typeof value["note"] === "string" ? value["note"] : "",
     column: value["column"],
+    origin: textOrNull(value["origin"]),
+    started_at: numberOrNull(value["started_at"]),
     created_at: numberOrNull(value["created_at"]) ?? 0,
     updated_at: numberOrNull(value["updated_at"]) ?? 0,
     source_workspace_id: textOrNull(value["source_workspace_id"]),
@@ -142,10 +145,10 @@ export class KanbanStore {
     this.damaged = false;
   }
 
-  add(title: string, note: string, sourceWorkspaceId: string | null): KanbanCard {
+  add(title: string, note: string, sourceWorkspaceId: string | null, origin: string | null = null): KanbanCard {
     const at = this.now();
     const card: KanbanCard = {
-      id: randomUUID(), title, note, column: "parking", created_at: at, updated_at: at, source_workspace_id: sourceWorkspaceId,
+      id: randomUUID(), title, note, origin, started_at: null, column: "parking", created_at: at, updated_at: at, source_workspace_id: sourceWorkspaceId,
       repo_root: null, base_branch: null, branch: null, worktree_path: null, workspace_id: null, pane_id: null, agent: null, closed_at: null, merge_commit: null,
       branch_head: null, closed_outside: false, images: [],
       implementer_agent: null, implementer_pane_id: null, fallback_agent: null, auto_continue: false, launch_args: {}, limit: null, continued: null,
@@ -340,6 +343,7 @@ export async function startCard(store: KanbanStore, deps: KanbanDeps, id: string
   const startHead = await deps.git(repoRoot, ["rev-parse", "--verify", "--quiet", `refs/heads/${opened.worktree.branch ?? request.branch}`]);
   // kept before the agent starts: the worktree is there whatever the agent does
   let started = store.change(id, {
+    started_at: deps.now(),
     branch_head: startHead.code === 0 ? startHead.stdout.trim() : null,
     column: "active", source_workspace_id: sourceWorkspace, repo_root: repoRoot, base_branch: base, branch: opened.worktree.branch ?? request.branch,
     worktree_path: opened.worktree.path, workspace_id: opened.workspace.workspace_id, pane_id: opened.root_pane.pane_id, agent: null,
@@ -391,7 +395,7 @@ export async function startCard(store: KanbanStore, deps: KanbanDeps, id: string
  * working, or at rest while subagents or background commands its turn started still run
  * (server/background-wait.ts), which herdr reads as done.
  */
-function agentBusy(card: KanbanCard, snapshot: Awaited<ReturnType<KanbanDeps["sessionSnapshot"]>>): boolean {
+export function agentBusy(card: KanbanCard, snapshot: Awaited<ReturnType<KanbanDeps["sessionSnapshot"]>>): boolean {
   const workspace = card.workspace_id ? snapshot.workspaces.find((item) => item.workspace_id === card.workspace_id) : undefined;
   const panes = [card.pane_id, card.implementer_pane_id].map((id) => id ? snapshot.panes?.find((item) => item.pane_id === id) : undefined);
   return workspace?.agent_status === "working" || panes.some((pane) => pane?.agent_status === "working" || pane?.background_wait === true);
@@ -564,6 +568,10 @@ const kanbanError = (error: unknown): Response => error instanceof KanbanConflic
 export async function handleKanbanRequest(request: Request, pathname: string, store: KanbanStore, deps: KanbanDeps, bunServer: { timeout: (request: Request, seconds: number) => void }): Promise<Response | null> {
   if (pathname !== "/api/kanban" && !pathname.startsWith("/api/kanban/")) return null;
   setRequestRoute(pathname);
+  if (pathname === "/api/kanban/dashboard") {
+    if (request.method !== "GET") return badRequest("method_not_allowed", "use GET");
+    try { return jsonResponse(await kanbanDashboard(store.list(), deps)); } catch (error) { return errorResponse(error); }
+  }
   if (pathname === "/api/kanban/image" && request.method === "GET") {
     const query = new URL(request.url).searchParams;
     const card = store.get(query.get("id") ?? "");
@@ -609,7 +617,11 @@ export async function handleKanbanRequest(request: Request, pathname: string, st
     if (text instanceof Response) return text;
     const source = workspaceIdOf(payload["source_workspace_id"]);
     if (source instanceof Response) return source;
-    return jsonResponse({ card: store.add(text.title as string, text.note ?? "", source) }, 201);
+    const rawOrigin = payload["origin"];
+    if (rawOrigin !== undefined && rawOrigin !== null && typeof rawOrigin !== "string") return badRequest("invalid_origin", "origin must be a string");
+    const origin = typeof rawOrigin === "string" ? rawOrigin.trim() : "";
+    if ((rawOrigin !== undefined && rawOrigin !== null && rawOrigin !== "" && origin === "") || origin.length > MAX_CARD_ORIGIN_CHARS || (origin !== "" && !/^[A-Za-z0-9._:-]+$/.test(origin))) return badRequest("invalid_origin", "origin must contain at most 64 letters, digits, dots, underscores, colons or hyphens");
+    return jsonResponse({ card: store.add(text.title as string, text.note ?? "", source, origin || null) }, 201);
   }
 
   const id = payload["id"];

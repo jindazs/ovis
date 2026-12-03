@@ -1,5 +1,5 @@
 /**
- * Korean for the keys only the work board uses: components/KanbanBoard.tsx.
+ * Korean for the keys only the work board uses: components/KanbanBoard.tsx and KanbanDashboard.tsx.
  * Register and fixed terms follow ../i18n.ko.ts; a key another feature also uses goes there.
  */
 export const KANBAN_KO: Record<string, string> = {
@@ -58,4 +58,23 @@ export const KANBAN_KO: Record<string, string> = {
   "Hand over to": "인계 대상",
   "No one: wait for the reset": "없음 (재설정 대기)",
   "A limit that resets within an hour is waited for, then the same agent goes on. A later one hands the work to this agent in a new pane.": "1시간 안에 재설정되는 한도는 기다렸다가 같은 에이전트가 계속합니다. 그보다 늦으면 새 창에서 이 에이전트에게 인계합니다.",
+  "Board": "보드",
+  "Dashboard": "대시보드",
+  "Dispatcher requests only": "디스패처 요청만",
+  "No dispatcher requests: showing all": "디스패처 요청이 없어 모두 표시합니다",
+  "Reading the dashboard…": "대시보드 읽는 중…",
+  "Needs attention": "확인 필요",
+  "Ready for review": "검토 대기",
+  "Usage limit": "사용량 한도",
+  "Waiting for usage limit": "사용량 한도로 대기 중",
+  "Done or closed (last 7 days)": "완료 또는 종료 (최근 7일)",
+  "Stopped": "중지됨",
+  "Idle": "대기 중",
+  "Lead: {agent} · {status}": "리드: {agent} · {status}",
+  "Implementer: {agent} · {status}": "구현 담당: {agent} · {status}",
+  "Commits: {n}": "커밋: {n}",
+  "uncommitted changes": "커밋하지 않은 변경 사항",
+  "Progress": "진행 상황",
+  "Open workspace": "워크스페이스 열기",
+  "Showing the end of the progress file": "진행 파일의 끝부분을 표시합니다",
 };

@@ -1,7 +1,7 @@
 import { apiFetch as fetch } from "./api-request-id.ts";
 import type { PreferencesChange, SharedPreferences } from "../../shared/preferences.ts";
 import type { SeenFinish } from "../../shared/seen.ts";
-import type { KanbanBoard, KanbanCard } from "../../shared/kanban.ts";
+import type { KanbanBoard, KanbanCard, KanbanDashboard } from "../../shared/kanban.ts";
 import { resumeConnectionTraces } from "./connectionTrace.ts";
 import { machinePath, type BridgeHealth, type HerdrIdentity, type Machine, type MachineRoster, type SetupAction, type SetupJob, type SetupRequest } from "../../shared/machines.ts";
 import type {
@@ -971,3 +971,8 @@ export async function uploadKanbanImage(cardId: string, image: Blob): Promise<Ka
 
 /** GET /api/kanban/image: where a card's image is shown from. */
 export const kanbanImageUrl = (cardId: string, name: string): string => `/api/kanban/image?${new URLSearchParams({ id: cardId, name })}`;
+
+/** GET /api/kanban/dashboard: agent, file and git progress while the dashboard is open. */
+export function fetchKanbanDashboard(): Promise<KanbanDashboard> {
+  return getJson<KanbanDashboard>("/api/kanban/dashboard");
+}

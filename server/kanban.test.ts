@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { KanbanCard } from "../shared/kanban.ts";
+import { MAX_PROGRESS_BYTES, type KanbanDashboard, type KanbanCard } from "../shared/kanban.ts";
 import type { UsageReport } from "../shared/protocol.ts";
 import { closeCard, handleKanbanRequest, KanbanConflict, KanbanStore, runGit, startCard, sweepCards, type KanbanDeps } from "./kanban.ts";
+import { kanbanDashboard } from "./kanban-dashboard.ts";
 import { continueCards, resumePrompt, saysLimit } from "./kanban-continue.ts";
 
 // Real git in a temporary repository; herdr's worktree calls are stood in for by git itself, so the
@@ -96,6 +97,7 @@ describe("start and close", () => {
     const card = store.add("Add a greeting", "Write hello.txt", "w-main");
     const started = await startCard(store, deps, card.id, { sourceWorkspaceId: "w-main", branch: "kanban/test", agent: { kind: "claude" }, firstMessage: "Add a greeting", requester: null });
     expect(started.card.column).toBe("active");
+    expect(started.card.started_at).toBe(1_000_000);
     expect(started.card.base_branch).toBe("main");
     expect(started.first_message).toEqual({ id: "m1" });
     expect(calls).toContain("launch p-card claude");
@@ -531,5 +533,202 @@ describe("keeping the work going past a usage limit", () => {
     expect(saysLimit("Codex\n■ You've hit your usage limit. Upgrade to Pro or try again in 2 hours 5 minutes.\n")).toBe(true);
     expect(saysLimit(`${LIMIT}${"more output\n".repeat(30)}`)).toBe(false);
     expect(saysLimit("All tests pass.\n")).toBe(false);
+  });
+});
+
+
+describe("kanban dashboard", () => {
+  it("stores and returns an optional validated origin, with null for old cards", async () => {
+    const { state, store, deps } = await fixture();
+    const create = (origin: unknown) => handleKanbanRequest(new Request("http://localhost/api/kanban/cards", { method: "POST", body: JSON.stringify({ title: "Task", origin }) }), "/api/kanban/cards", store, deps, { timeout: () => {} });
+    for (const origin of [undefined, null, ""]) {
+      const response = (await create(origin))!;
+      expect(response.status).toBe(201);
+      expect((await response.json() as { card: KanbanCard }).card.origin).toBeNull();
+    }
+    const response = (await create(" dispatcher "))!;
+    const card = (await response.json() as { card: KanbanCard }).card;
+    expect(card.origin).toBe("dispatcher");
+    expect(new KanbanStore(state).get(card.id)?.origin).toBe("dispatcher");
+    expect((await create("A.z_1:-"))!.status).toBe(201);
+    expect((await create("a".repeat(64)))!.status).toBe(201);
+    for (const origin of [" ", "a b", "a/b", "日本語", "a".repeat(65), 1, {}, []]) {
+      const invalid = (await create(origin))!;
+      expect(invalid.status).toBe(400);
+      expect((await invalid.json() as { error: { code: string } }).error.code).toBe("invalid_origin");
+    }
+    const old = { ...card } as Partial<KanbanCard>;
+    delete old.origin;
+    delete old.started_at;
+    writeFileSync(join(state, "kanban.json"), JSON.stringify({ cards: [old] }));
+    expect(new KanbanStore(state).get(card.id)).toMatchObject({ origin: null, started_at: null });
+  });
+
+  it("derives every state with precedence, roles and background waiting from one snapshot", async () => {
+    const { store, deps, panes, workspaces, clock } = await fixture();
+    const card = store.add("Task", "", null);
+    store.change(card.id, { column: "active", workspace_id: "w-main", pane_id: "lead", agent: "claude", implementer_pane_id: "impl", implementer_agent: "codex", started_at: clock.now - 100 });
+    panes.push({ pane_id: "lead", agent_status: "idle" }, { pane_id: "impl", agent_status: "idle" });
+    let snapshots = 0;
+    const snapshot = deps.sessionSnapshot;
+    deps.sessionSnapshot = async () => { snapshots++; return snapshot(); };
+    const read = async () => (await kanbanDashboard(store.list(), deps)).entries[0]!;
+    expect(await read()).toMatchObject({ state: "review", started_at: clock.now - 100, elapsed_ms: 100, lead: { agent: "claude", pane_id: "lead", status: "idle" }, implementer: { agent: "codex", pane_id: "impl", status: "idle" } });
+    expect(snapshots).toBe(1);
+    panes[1]!.agent_status = "working";
+    expect((await read()).state).toBe("working");
+    panes[0]!.agent_status = "blocked";
+    expect((await read()).state).toBe("needs_input");
+    panes[0]!.agent_status = "idle";
+    panes[1]!.agent_status = "blocked";
+    expect((await read()).state).toBe("needs_input");
+    panes[1]!.agent_status = "done";
+    panes[1]!.background_wait = true;
+    expect(await read()).toMatchObject({ state: "working", implementer: { status: "waiting" } });
+    const limit = { pane_id: "lead", agent: "claude", role: "lead", since: 0, resets_at: null, resume_at: null } as const;
+    store.change(card.id, { limit: { ...limit, state: "waiting" } });
+    expect((await read()).state).toBe("limit");
+    store.change(card.id, { limit: { ...limit, state: "stuck" } });
+    expect((await read()).state).toBe("stuck");
+    store.change(card.id, { column: "done" });
+    expect((await read()).state).toBe("done");
+    store.change(card.id, { column: "closed", closed_at: clock.now - 50 });
+    expect(await read()).toMatchObject({ state: "closed", elapsed_ms: 50 });
+    store.change(card.id, { column: "active", limit: null, closed_at: null });
+    panes.splice(0);
+    workspaces.splice(0);
+    expect(await read()).toMatchObject({ state: "stuck", lead: { status: null }, implementer: { status: null } });
+    panes.push({ pane_id: "impl", agent_status: "idle" });
+    expect((await read()).state).toBe("review");
+    panes.splice(0);
+    workspaces.push({ workspace_id: "w-main", agent_status: "working" });
+    expect((await read()).state).toBe("working");
+    store.change(card.id, { agent: null, implementer_agent: null, started_at: null });
+    expect(await read()).toMatchObject({ lead: null, implementer: null, started_at: card.created_at });
+  });
+
+  it("omits parking and old closed cards, reads without sweeping or locking and handles GET only", async () => {
+    const { store, deps, clock } = await fixture();
+    store.add("Parking", "", null);
+    const recent = store.add("Closed", "", null);
+    const old = store.add("Old", "", null);
+    store.change(recent.id, { column: "closed", closed_at: clock.now });
+    store.change(old.id, { column: "closed", closed_at: clock.now - 30 * 86_400_000 - 1 });
+    store.exclusive = () => { throw new Error("must not lock"); };
+    const path = "/api/kanban/dashboard";
+    const request = (method: string) => handleKanbanRequest(new Request(`http://localhost${path}`, { method }), path, store, deps, { timeout: () => {} });
+    const response = (await request("GET"))!;
+    expect(response.status).toBe(200);
+    const body = await response.json() as KanbanDashboard;
+    expect(body.generated_at).toBe(clock.now);
+    expect(body.entries.map((entry) => entry.card.id)).toEqual([recent.id]);
+    expect((await request("POST"))!.status).toBe(400);
+    deps.sessionSnapshot = async () => { throw new Error("snapshot unavailable"); };
+    expect((await request("GET"))!.status).toBe(500);
+  });
+
+  it("reads bounded progress tails and refuses files or .ovis links outside the worktree", async () => {
+    const { store, repo, root, deps } = await fixture();
+    const card = store.add("Task", "", null);
+    store.change(card.id, { column: "active", worktree_path: repo });
+    const read = async () => (await kanbanDashboard(store.list(), deps)).entries[0]!;
+    expect((await read()).progress).toBeNull();
+    mkdirSync(join(repo, ".ovis"));
+    const path = join(repo, ".ovis", "progress.md");
+    writeFileSync(path, "# Progress\nReady\n");
+    expect((await read()).progress).toMatchObject({ text: "# Progress\nReady\n", truncated: false, size: 17 });
+    const long = "進捗の行です\n".repeat(2000);
+    writeFileSync(path, long);
+    const entry = await read();
+    expect(entry.progress?.truncated).toBeTrue();
+    expect(entry.progress!.size).toBeGreaterThan(MAX_PROGRESS_BYTES);
+    expect(Buffer.byteLength(entry.progress!.text)).toBeLessThanOrEqual(MAX_PROGRESS_BYTES);
+    expect(entry.progress!.text.startsWith("進捗の行です\n")).toBeTrue();
+    expect(entry.progress!.text).not.toContain("�");
+    expect(entry.updated_at).toBeGreaterThanOrEqual(entry.progress!.modified_at);
+    writeFileSync(path, "x".repeat(MAX_PROGRESS_BYTES + 1));
+    expect((await read()).progress?.text).toBe("");
+    rmSync(path);
+    const outside = join(root, "outside.md");
+    writeFileSync(outside, "outside");
+    symlinkSync(outside, path);
+    expect((await read()).progress).toBeNull();
+    rmSync(join(repo, ".ovis"), { recursive: true });
+    const outsideDir = join(root, "outside");
+    mkdirSync(outsideDir);
+    writeFileSync(join(outsideDir, "progress.md"), "outside");
+    symlinkSync(outsideDir, join(repo, ".ovis"), "dir");
+    expect((await read()).progress).toBeNull();
+    rmSync(join(repo, ".ovis"));
+    mkdirSync(path, { recursive: true });
+    expect((await read()).progress).toBeNull();
+    store.change(card.id, { column: "closed", closed_at: deps.now() });
+    expect((await read()).progress).toBeNull();
+  });
+
+  it.skipIf(process.platform === "win32")("answers with no progress for a FIFO with no writer", async () => {
+    const { store, deps, repo } = await fixture();
+    const card = store.add("Task", "", null);
+    store.change(card.id, { column: "active", worktree_path: repo });
+    mkdirSync(join(repo, ".ovis"));
+    const fifo = Bun.spawn(["mkfifo", join(repo, ".ovis", "progress.md")], { stdout: "ignore", stderr: "pipe" });
+    expect(await fifo.exited).toBe(0);
+    const path = "/api/kanban/dashboard";
+    const response = (await handleKanbanRequest(new Request(`http://localhost${path}`), path, store, deps, { timeout: () => {} }))!;
+    expect(response.status).toBe(200);
+    const dashboard = await response.json() as KanbanDashboard;
+    expect(dashboard.entries).toHaveLength(1);
+    expect(dashboard.entries[0]!.progress).toBeNull();
+  });
+
+  it("reads at most four cards concurrently, preserving order and isolating a failed card", async () => {
+    const { store, deps, repo } = await fixture();
+    const cards = Array.from({ length: 9 }, (_, index) => {
+      const card = store.add(`Task ${index}`, "", null);
+      return store.change(card.id, { column: "active", worktree_path: repo, branch: `task-${index}`, base_branch: index === 0 ? "broken" : "main" });
+    });
+    let active = 0;
+    let maximum = 0;
+    deps.git = async (_cwd, args) => {
+      active++;
+      maximum = Math.max(maximum, active);
+      await Promise.resolve();
+      active--;
+      if (args.some((arg) => arg.includes("broken"))) throw new Error("one card failed");
+      return { code: 0, stdout: args[0] === "rev-list" ? "0" : "", stderr: "" };
+    };
+    const dashboard = await kanbanDashboard(store.list(), deps);
+    expect(maximum).toBe(4);
+    expect(dashboard.entries.map((entry) => entry.card.id)).toEqual(cards.map((card) => card.id));
+    expect(dashboard.entries[0]!.git).toBeNull();
+    expect(dashboard.entries.slice(1).every((entry) => entry.git?.commits === 0)).toBeTrue();
+  });
+
+  it("counts branch commits, last commit and dirty work, tolerating git failures per card", async () => {
+    const { store, deps, repo } = await fixture();
+    const card = store.add("Task", "", "w-main");
+    const started = await startCard(store, deps, card.id, { sourceWorkspaceId: "w-main", branch: "kanban/test", requester: null });
+    const worktree = started.card.worktree_path!;
+    const read = async () => (await kanbanDashboard(store.list(), deps)).entries[0]!;
+    expect((await read()).git).toEqual({ commits: 0, last_commit_at: null, last_commit_subject: null, dirty: false });
+    writeFileSync(join(worktree, "new.txt"), "new");
+    expect((await read()).git?.dirty).toBeTrue();
+    await git(worktree, "add", "-A");
+    await git(worktree, "commit", "-q", "-m", "Add new file");
+    const at = Number(await git(repo, "log", "-1", "--format=%ct", "kanban/test")) * 1000;
+    const entry = await read();
+    expect(entry.git).toEqual({ commits: 1, last_commit_at: at, last_commit_subject: "Add new file", dirty: false });
+    expect(entry.updated_at).toBeGreaterThanOrEqual(at);
+    const another = store.add("Another", "", null);
+    store.change(another.id, { column: "active" });
+    for (const gitFailure of [async () => ({ code: 128, stdout: "", stderr: "failed" }), async () => { throw new Error("git unavailable"); }]) {
+      deps.git = gitFailure;
+      const path = "/api/kanban/dashboard";
+      const response = (await handleKanbanRequest(new Request(`http://localhost${path}`), path, store, deps, { timeout: () => {} }))!;
+      expect(response.status).toBe(200);
+      const body = await response.json() as KanbanDashboard;
+      expect(body.entries).toHaveLength(2);
+      expect(body.entries[0]).toMatchObject({ git: null, state: "working" });
+    }
   });
 });

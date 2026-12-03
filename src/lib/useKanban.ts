@@ -7,7 +7,7 @@ import { useCallback, useEffect, useState } from "react";
 import type { KanbanCard } from "../../shared/kanban.ts";
 import { ApiError, fetchKanban } from "./api.ts";
 
-const REFRESH_MS = 30_000;
+export const REFRESH_MS = 30_000;
 
 export function useKanban(enabled: boolean): { cards: KanbanCard[] | null; error: string | null; reload: () => Promise<void>; open: boolean; setOpen: (open: boolean) => void } {
   const [open, setOpen] = useState(false);

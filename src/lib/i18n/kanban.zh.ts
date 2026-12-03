@@ -1,5 +1,5 @@
 /**
- * Chinese for the keys only the work board uses: components/KanbanBoard.tsx.
+ * Chinese for the keys only the work board uses: components/KanbanBoard.tsx and KanbanDashboard.tsx.
  * Register and fixed terms follow ../i18n.zh.ts; a key another feature also uses goes there.
  */
 export const KANBAN_ZH: Record<string, string> = {
@@ -58,4 +58,23 @@ export const KANBAN_ZH: Record<string, string> = {
   "Hand over to": "交接给",
   "No one: wait for the reset": "无（等待重置）",
   "A limit that resets within an hour is waited for, then the same agent goes on. A later one hands the work to this agent in a new pane.": "一小时内重置的上限会等待重置后由同一代理继续；更晚的则在新窗格中交接给此代理。",
+  "Board": "看板",
+  "Dashboard": "仪表盘",
+  "Dispatcher requests only": "仅显示调度器请求",
+  "No dispatcher requests: showing all": "没有调度器请求，显示全部",
+  "Reading the dashboard…": "正在读取仪表盘…",
+  "Needs attention": "需要关注",
+  "Ready for review": "等待审核",
+  "Usage limit": "用量限制",
+  "Waiting for usage limit": "因用量上限等待",
+  "Done or closed (last 7 days)": "已完成或已关闭（最近7天）",
+  "Stopped": "已停止",
+  "Idle": "空闲",
+  "Lead: {agent} · {status}": "负责人：{agent} · {status}",
+  "Implementer: {agent} · {status}": "实现者：{agent} · {status}",
+  "Commits: {n}": "提交数：{n}",
+  "uncommitted changes": "未提交的更改",
+  "Progress": "进度",
+  "Open workspace": "打开工作区",
+  "Showing the end of the progress file": "显示进度文件的末尾",
 };
