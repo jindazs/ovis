@@ -133,7 +133,7 @@ export interface KanbanStarted {
   implementer_error?: { code: string; message: string };
 }
 
-export type KanbanDashboardState = "working" | "review" | "needs_input" | "limit" | "stuck" | "done" | "closed";
+export type KanbanDashboardState = "parking" | "working" | "review" | "needs_input" | "limit" | "stuck" | "done" | "closed";
 
 export interface KanbanAgentState {
   agent: string;

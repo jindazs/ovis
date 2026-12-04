@@ -4,11 +4,12 @@ import { cardProject } from "./kanban.ts";
 
 export const DASHBOARD_GROUPS = ["attention", "review", "working", "limit", "recent"] as const;
 export type DashboardGroup = typeof DASHBOARD_GROUPS[number];
-const GROUP: Record<KanbanDashboardState, DashboardGroup> = { needs_input: "attention", stuck: "attention", review: "review", working: "working", limit: "limit", done: "recent", closed: "recent" };
+const GROUP: Record<Exclude<KanbanDashboardState, "parking">, DashboardGroup> = { needs_input: "attention", stuck: "attention", review: "review", working: "working", limit: "limit", done: "recent", closed: "recent" };
 
 export function groupEntries(entries: KanbanDashboardEntry[], now: number): Record<DashboardGroup, KanbanDashboardEntry[]> {
   const groups: Record<DashboardGroup, KanbanDashboardEntry[]> = { attention: [], review: [], working: [], limit: [], recent: [] };
   for (const entry of entries) {
+    if (entry.state === "parking") continue;
     if (entry.state === "closed" && (entry.card.closed_at === null || entry.card.closed_at < now - 7 * 86_400_000)) continue;
     groups[GROUP[entry.state]].push(entry);
   }
@@ -38,6 +39,18 @@ export const isActiveState = (state: KanbanDashboardState): boolean => ACTIVE_ST
 export const isAttentionState = (state: KanbanDashboardState): boolean => state === "needs_input" || state === "stuck";
 export const resumeTime = (card: KanbanCard): number | null => card.limit?.resume_at ?? card.limit?.resets_at ?? null;
 
+export type ProjectRowTier = "attention" | "inProgress" | "waitingClose" | "notStarted";
+/** Closed cards have no project row. */
+export function projectRowTier(state: KanbanDashboardState): ProjectRowTier | null {
+  if (state === "closed") return null;
+  if (isAttentionState(state)) return "attention";
+  if (state === "done") return "waitingClose";
+  if (state === "parking") return "notStarted";
+  return "inProgress";
+}
+const TIER_ORDER: Record<ProjectRowTier, number> = { attention: 0, inProgress: 1, waitingClose: 2, notStarted: 3 };
+const rowPriority = (state: KanbanDashboardState): number => ACTIVE_STATES.findIndex((active) => active === state);
+
 export interface ActiveRow {
   entry: KanbanDashboardEntry;
   title: string;
@@ -49,6 +62,9 @@ export interface ActiveProject {
   project: KanbanProjectStatus;
   rows: ActiveRow[];
   attention: number;
+  inProgress: number;
+  waitingClose: number;
+  notStarted: number;
 }
 
 export function splitProjects(projects: KanbanProjectStatus[], entries: KanbanDashboardEntry[]): { active: ActiveProject[]; idle: KanbanProjectStatus[] } {
@@ -56,15 +72,19 @@ export function splitProjects(projects: KanbanProjectStatus[], entries: KanbanDa
   const idle: KanbanProjectStatus[] = [];
   for (const project of projects) {
     const ids = new Set(project.card_ids);
-    const rows = entries.filter((entry) => ids.has(entry.card.id) && isActiveState(entry.state))
-      .sort((a, b) => ACTIVE_STATES.findIndex((state) => state === a.state) - ACTIVE_STATES.findIndex((state) => state === b.state) || b.updated_at - a.updated_at)
+    const rows = entries.filter((entry) => ids.has(entry.card.id) && entry.state !== "closed")
+      .sort((a, b) => TIER_ORDER[projectRowTier(a.state)!] - TIER_ORDER[projectRowTier(b.state)!] || rowPriority(a.state) - rowPriority(b.state) || b.updated_at - a.updated_at)
       .map((entry): ActiveRow => ({ entry, title: titleWithoutProject(entry.card.title), state: entry.state,
         resumeAt: entry.state === "limit" ? resumeTime(entry.card) : null,
         summary: entry.progress ? progressSummary(entry.progress.text, 1) || null : null }));
-    if (rows.length) active.push({ project, rows, attention: rows.filter((row) => isAttentionState(row.state)).length });
+    if (rows.length) {
+      const counts: Record<ProjectRowTier, number> = { attention: 0, inProgress: 0, waitingClose: 0, notStarted: 0 };
+      for (const row of rows) counts[projectRowTier(row.state)!]++;
+      active.push({ project, rows, ...counts });
+    }
     else idle.push(project);
   }
-  active.sort((a, b) => b.attention - a.attention || b.rows.length - a.rows.length || a.project.name.localeCompare(b.project.name));
+  active.sort((a, b) => b.attention - a.attention || b.inProgress - a.inProgress || b.waitingClose - a.waitingClose || b.notStarted - a.notStarted || a.project.name.localeCompare(b.project.name));
   idle.sort((a, b) => a.name.localeCompare(b.name));
   return { active, idle };
 }

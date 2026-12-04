@@ -2960,15 +2960,26 @@ using Ovis's pane and background-work states. Each row keeps the project, agent 
 git changes and expandable progress together; it wraps into a single column on a phone. Dashboard
 polling runs only while that view is open, and the dispatcher filter falls back to all visible work.
 
-The dashboard defaults to Projects, with a remembered Projects / Work switch. Projects with
-active work come first in their own section, each listing its active cards one per row, ordered by
-attention count, active row count and name. Visible rows show title, icon and state label, start time, usage-limit
+The dashboard defaults to Projects, with a remembered Projects / Work switch. Projects keeps every project with an open card (parking, active or done) in Active projects;
+only-closed projects stay in Other projects. Rows sort by attention (needs input, stopped),
+in progress (review, working, usage limit), waiting to close (done), then not started (parking).
+The first two tiers preserve the listed state order; same-state rows sort by updated time,
+newest first. Panels sort by descending attention, in-progress, waiting-to-close and not-started
+counts, then name. This broadens Projects to include planned work and work awaiting closure,
+while Work keeps its existing status sections, Done label and dispatcher filter. Parking enters
+none of Work's groups, counts, filter, fallback or empty-state calculation.
+
+Visible project rows show title, icon and state label, start time (Added for parking), usage-limit
 resume time, the first progress line and an Open workspace action when its pane exists. Attention
-uses the strongest badge and panel accent. Compact git marks and service totals stay visible;
-Project details holds branch, merge and service information. Other projects collapse into compact
-rows with last merge, git marks, service totals and a safe Open action; they expand initially when
-no projects have active work. Panels wrap into one column on phones. Work keeps its existing
-status sections and dispatcher filter.
+uses the strongest badge and panel accent. Waiting to close uses a circle-check icon, done text
+and a light tint; Not started uses an empty-circle icon, dim text and an unfilled thin border.
+Panels without attention or in-progress rows use a medium accent when waiting to close, or a
+subdued accent when all rows are not started. Existing theme tokens supply all colors. Parking
+cards receive no progress or git probes; project counts and representative-card selection still
+exclude parking and done. Compact git marks and service totals stay visible; Project details
+holds branch, merge and service information. Other projects collapse into compact rows with last
+merge, git marks, service totals and a safe Open action; they expand initially when no projects
+have open cards, including when only closed cards exist. Panels wrap into one column on phones.
 
 Optional [project declarations](docs/work-board-projects.md) add service names, display-only commands,
 ports, health URLs and UI URLs. Read-only listener discovery adds services from a repository or its

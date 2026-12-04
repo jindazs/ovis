@@ -87,7 +87,7 @@ it("defaults to active project rows with facts, details and safe Open actions", 
   expect(html).toContain('class="kanban-tab is-selected" aria-pressed="true">Projects</button>');
   expect(html).toContain('class="kanban-tab" aria-pressed="false">Work</button>');
   const idle = render([], null, [project], null);
-  for (const text of ['Other projects (1)', 'No projects with active work', 'class="kanban-idle-row"', '1/2 running', '2 unpushed', 'href="https://dev.example.test/ui"', 'target="_blank"', 'rel="noopener noreferrer"', '<time', 'open=""']) expect(idle).toContain(text);
+  for (const text of ['Other projects (1)', 'No projects with open cards', 'class="kanban-idle-row"', '1/2 running', '2 unpushed', 'href="https://dev.example.test/ui"', 'target="_blank"', 'rel="noopener noreferrer"', '<time', 'open=""']) expect(idle).toContain(text);
   const mergeDate = new Date(project.git!.last_merge_at!).toLocaleDateString(undefined, { month: "short", day: "numeric" });
   expect(idle).toContain(`<time dateTime="${new Date(project.git!.last_merge_at!).toISOString()}">Merged ${mergeDate}</time>`);
   expect(idle).not.toContain('Project details');
@@ -107,4 +107,30 @@ it("defaults to active project rows with facts, details and safe Open actions", 
   const limited = entry({ state: "limit", card: { ...entry().card, limit: { resume_at: 1000 } as NonNullable<KanbanCard["limit"]> } });
   expect(render([limited], null, [project], null)).toContain('Resumes ');
   expect(render([entry({ state: "needs_input" })], null, [project], null)).toContain('kanban-project-panel is-attention');
+});
+
+
+it("shows open-card badges and panel accents only in Projects, keeping Work unchanged", () => {
+  const project = { key: "P", name: "Project", card_ids: ["c"], services: [] } as unknown as KanbanProjectStatus;
+  const parking = entry({ state: "parking", progress: null, git: null, card: { ...entry().card, title: "Unstarted task", column: "parking", pane_id: null, origin: "dispatcher" } });
+  const parked = render([parking], null, [project], "projects");
+  for (const text of ["Not started", "Added 45m ago", "kanban-state is-parking", "kanban-project-panel is-not-started"]) expect(parked).toContain(text);
+  expect(parked).not.toContain("Started");
+  expect(parked).not.toContain("Open workspace");
+  const done = entry({ state: "done" });
+  const waiting = render([done], null, [project], "projects");
+  expect(waiting).toContain("Waiting to close");
+  expect(waiting).toContain("kanban-project-panel is-waiting-close");
+  expect(render([done])).toContain(">Done</span>");
+  const emptyWork = render([parking]);
+  expect(emptyWork).toContain("Nothing here.");
+  expect(emptyWork).not.toContain("Unstarted task");
+  expect(emptyWork).not.toContain("No dispatcher requests:");
+  const fallback = render([parking, entry()]);
+  expect(fallback).toContain("Ship dashboard");
+  expect(fallback).toContain("No dispatcher requests: showing all");
+  expect(fallback).not.toContain("Unstarted task");
+  const closed = render([entry({ state: "closed" })], null, [project], "projects");
+  expect(closed).toContain("No projects with open cards");
+  expect(closed).toContain('class="kanban-idle-projects" open=""');
 });

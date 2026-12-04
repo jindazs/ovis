@@ -1,6 +1,6 @@
 /** Status sections follow Conductor's grouped workspaces, with Ovis's pane and usage-limit states. */
 import { useState } from "react";
-import { CircleAlert, CircleDot, Eye, Hourglass, OctagonX } from "lucide-react";
+import { Circle, CircleAlert, CircleCheck, CircleDot, Eye, Hourglass, OctagonX } from "lucide-react";
 import type { KanbanDashboard as Dashboard, KanbanDashboardState, KanbanDashboardEntry, KanbanProjectStatus, KanbanServiceStatus } from "../../shared/kanban.ts";
 import type { SessionSnapshot } from "../../shared/protocol.ts";
 import { useT } from "../lib/i18n.ts";
@@ -15,6 +15,7 @@ const GROUP_LABEL: Record<DashboardGroup, string> = {
   recent: "Done or closed (last 7 days)",
 };
 const STATE_LABEL: Record<KanbanDashboardState, string> = {
+  parking: "Not started",
   working: "Working",
   review: "Ready for review",
   needs_input: "Needs input",
@@ -70,7 +71,7 @@ export function KanbanDashboard({ dashboard, error, snapshot, projects, onOpenPa
         {dashboard.projects.length === 0 ? <p className="field-hint">{t("Nothing here.")}</p> : <>
           <section className="kanban-active-projects" aria-label={t("Active projects")}>
             <h3 className="kanban-column-title">{t("Active projects")} <span className="kanban-count">{split.active.length}</span></h3>
-            {split.active.length === 0 && <p className="field-hint">{t("No projects with active work")}</p>}
+            {split.active.length === 0 && <p className="field-hint">{t("No projects with open cards")}</p>}
             <div className="kanban-project-grid">{split.active.map((active) => <ActiveProjectPanel key={active.project.key} active={active} snapshot={snapshot} onOpenPane={onOpenPane} />)}</div>
           </section>
           {split.idle.length > 0 && <details className="kanban-idle-projects" open={split.active.length === 0}>
@@ -119,8 +120,8 @@ function ProjectFacts({ project }: { project: KanbanProjectStatus }) {
 
 function StateBadge({ state }: { state: KanbanDashboardState }) {
   const t = useT();
-  const Icon = state === "needs_input" ? CircleAlert : state === "stuck" ? OctagonX : state === "review" ? Eye : state === "limit" ? Hourglass : CircleDot;
-  return <span className={`kanban-state is-${state}`}><Icon aria-hidden="true" />{t(STATE_LABEL[state])}</span>;
+  const Icon = state === "needs_input" ? CircleAlert : state === "stuck" ? OctagonX : state === "review" ? Eye : state === "limit" ? Hourglass : state === "done" ? CircleCheck : state === "parking" ? Circle : CircleDot;
+  return <span className={`kanban-state is-${state}`}><Icon aria-hidden="true" />{state === "done" ? t("Waiting to close") : t(STATE_LABEL[state])}</span>;
 }
 
 function ActiveWorkRow({ row, snapshot, onOpenPane }: Pick<RowProps, "snapshot" | "onOpenPane"> & { row: ActiveRow }) {
@@ -131,7 +132,7 @@ function ActiveWorkRow({ row, snapshot, onOpenPane }: Pick<RowProps, "snapshot" 
   return <li className="kanban-active-row">
     <div className="kanban-active-row-head"><span className="kanban-card-title">{row.title}</span><StateBadge state={row.state} /></div>
     <div className="kanban-card-meta">
-      <time dateTime={started.toISOString()} title={started.toLocaleString()}>{t("Started {time} ago", { time: formatElapsed(entry.elapsed_ms) })}</time>
+      <time dateTime={started.toISOString()} title={started.toLocaleString()}>{t(row.state === "parking" ? "Added {time} ago" : "Started {time} ago", { time: formatElapsed(entry.elapsed_ms) })}</time>
       {row.resumeAt !== null && <time dateTime={new Date(row.resumeAt).toISOString()}>{t("Resumes {time}", { time: new Date(row.resumeAt).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) })}</time>}
       {paneOpen && <button type="button" className="btn" onClick={() => onOpenPane(entry.card.pane_id as string)}>{t("Open workspace")}</button>}
     </div>
@@ -141,11 +142,11 @@ function ActiveWorkRow({ row, snapshot, onOpenPane }: Pick<RowProps, "snapshot" 
 
 function ActiveProjectPanel({ active, snapshot, onOpenPane }: Pick<RowProps, "snapshot" | "onOpenPane"> & { active: ActiveProject }) {
   const t = useT();
-  const { project, rows, attention } = active;
+  const { project, rows, attention, inProgress, waitingClose } = active;
   const git = project.git;
   const gitParts = git ? [git.branch, git.dirty ? t("uncommitted changes") : null,
     !git.upstream ? t("No upstream") : git.ahead !== null && git.ahead > 0 ? t("{n} unpushed", { n: git.ahead }) : null].filter(Boolean) : [];
-  return <section className={`kanban-card kanban-project-panel${attention > 0 ? " is-attention" : ""}`} aria-label={project.name}>
+  return <section className={`kanban-card kanban-project-panel${attention > 0 ? " is-attention" : inProgress > 0 ? "" : waitingClose > 0 ? " is-waiting-close" : " is-not-started"}`} aria-label={project.name}>
     <div className="kanban-card-head"><h3 className="kanban-card-title">{project.name}</h3>{project.testflight && <span className="pill">{t("TestFlight")}</span>}</div>
     {project.missing && <p className="field-hint">{t("Project path missing")}</p>}
     <ProjectFacts project={project} />

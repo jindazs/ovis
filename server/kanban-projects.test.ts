@@ -45,7 +45,7 @@ it("unions canonical paths, counts states, selects priority then recency, and sk
   mkdirSync(repo); symlinkSync(repo, alias, "dir");
   writeFileSync(join(state, "projects.json"), JSON.stringify({ projects: { Configured: { path: alias, testflight: true }, Missing: { path: join(state, "absent"), services: [{ name: "never", port: 1234 }] } } }));
   const store = new KanbanStore(state);
-  const states = ["working", "review", "limit", "stuck", "needs_input", "needs_input", "done"] as const;
+  const states = ["working", "review", "limit", "stuck", "needs_input", "needs_input", "done", "parking"] as const;
   const entries = states.map((status, index): KanbanDashboardEntry => ({ card: { ...store.add(`Task ${index}`, "", null), repo_root: index === 5 ? null : repo, source_workspace_id: "w" }, state: status, lead: null, implementer: null, progress: null, git: null, started_at: 0, elapsed_ms: 0, updated_at: index }));
   const workspaces = [{ workspace_id: "w", label: "Workspace", worktree: { repo_root: repo, repo_name: "repo", is_linked_worktree: false } }, { workspace_id: "skip", worktree: { repo_root: "/skip", is_linked_worktree: true } }, { workspace_id: "no-info" }] as SessionSnapshot["workspaces"];
   const reads: string[] = [];
@@ -56,7 +56,7 @@ it("unions canonical paths, counts states, selects priority then recency, and sk
   expect(project.counts).toEqual({ working: 1, review: 1, limit: 1, attention: 3 });
   expect(project.testflight).toBe(true);
   expect(project.representative_card_id).toBe(entries[5]!.card.id);
-  expect(project.card_ids).toHaveLength(7);
+  expect(project.card_ids).toHaveLength(8);
   expect(result.projects.find((item) => item.missing)!.services).toEqual([]);
   expect(reads.every((cwd) => cwd === repo)).toBe(true);
 });

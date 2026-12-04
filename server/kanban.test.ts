@@ -611,9 +611,9 @@ describe("kanban dashboard", () => {
     expect(await read()).toMatchObject({ lead: null, implementer: null, started_at: card.created_at });
   });
 
-  it("omits parking and old closed cards, reads without sweeping or locking and handles GET only", async () => {
+  it("includes parking and omits old closed cards, reads without sweeping or locking and handles GET only", async () => {
     const { store, deps, clock } = await fixture();
-    store.add("Parking", "", null);
+    const parking = store.add("Parking", "", null);
     const recent = store.add("Closed", "", null);
     const old = store.add("Old", "", null);
     store.change(recent.id, { column: "closed", closed_at: clock.now });
@@ -625,10 +625,24 @@ describe("kanban dashboard", () => {
     expect(response.status).toBe(200);
     const body = await response.json() as KanbanDashboard;
     expect(body.generated_at).toBe(clock.now);
-    expect(body.entries.map((entry) => entry.card.id)).toEqual([recent.id]);
+    expect(body.entries.map((entry) => entry.card.id)).toEqual([parking.id, recent.id]);
     expect((await request("POST"))!.status).toBe(400);
     deps.sessionSnapshot = async () => { throw new Error("snapshot unavailable"); };
     expect((await request("GET"))!.status).toBe(500);
+  });
+
+  it("includes parking without progress or card git probes and uses its creation time", async () => {
+    const { store, repo, deps, clock } = await fixture();
+    const card = store.add("Parking", "", null);
+    mkdirSync(join(repo, ".ovis"));
+    writeFileSync(join(repo, ".ovis", "progress.md"), "Must not be read");
+    store.change(card.id, { worktree_path: repo, branch: "parking", base_branch: "main" });
+    let gitCalls = 0;
+    deps.git = async () => { gitCalls++; throw new Error("must not probe parking"); };
+    const dashboard = await kanbanDashboard(store.list(), deps);
+    expect(dashboard.entries).toHaveLength(1);
+    expect(dashboard.entries[0]).toMatchObject({ state: "parking", progress: null, git: null, started_at: card.created_at, elapsed_ms: clock.now - card.created_at });
+    expect(gitCalls).toBe(0);
   });
 
   it("reads bounded progress tails and refuses files or .ovis links outside the worktree", async () => {

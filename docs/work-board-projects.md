@@ -1,11 +1,27 @@
 # Work board projects
 
-Dashboard opens in **Projects**. Active projects come first, ordered by attention count, active
-work count and name. Their rows show state, start and resume times, a progress summary and an
-Open workspace action. Expand **Project details** for branch, merge and service information.
+Dashboard opens in **Projects**. **Active projects** includes every project with at least one
+open card: parking, active or done. Projects with only closed cards stay in **Other projects**.
+Rows are ordered by tier: attention (needs input, stopped), in progress (review, working, usage
+limit), waiting to close (done), then not started (parking). Within the first two tiers the listed
+state order is preserved; rows of the same state are newest update first. Panels sort by each
+tier's count in that same order, descending, then by name.
+
+Done rows show **Waiting to close** with a medium badge using done text and a light tint; parking
+rows show **Not started** with dim text and a thin border, without fill. Attention retains the
+strongest badge and panel accent. Panels without attention or in-progress rows use a medium
+accent when waiting to close, or a subdued accent when all rows are not started. Rows show start
+and resume times, a progress summary and an Open workspace action only when the pane exists.
+Parking rows show **Added … ago** and receive no card progress or git probes. Expand **Project
+details** for branch, merge and service information; these project-level reads remain available.
+Server project counts and the representative card still describe only active work, excluding
+parking and done.
+
 **Other projects** lists compact git and service facts with safe Open actions; it starts expanded
-when no projects have active work. Switch to **Work** for the existing status groups, dispatcher
-filter and progress files. The browser remembers that choice.
+when no projects have open cards, including when all cards are closed. Switch to **Work** for the
+existing status groups, dispatcher filter and progress files. Parking cards never enter Work's
+groups, counts, dispatcher filtering or fallback, or empty-state calculation. Done keeps its
+existing **Done** label there. The browser remembers the view choice.
 
 Projects are discovered from main-checkout herdr workspaces, card repository roots and optional
 configuration. Linked worktree workspaces do not add separate projects. Real paths deduplicate
