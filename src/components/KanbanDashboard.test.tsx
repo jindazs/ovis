@@ -60,7 +60,7 @@ describe("KanbanDashboard", () => {
 });
 
 
-it("defaults to project panels with counts, TestFlight, git, services and safe Open actions", () => {
+it("defaults to active project rows with facts, details and safe Open actions", () => {
   const project: KanbanProjectStatus = {
     key: "/project", name: "Project", repo_root: "/project", missing: false, testflight: true, workspace_id: "w",
     counts: { working: 2, review: 1, limit: 3, attention: 1 }, representative_card_id: "c", card_ids: ["c"],
@@ -70,11 +70,15 @@ it("defaults to project panels with counts, TestFlight, git, services and safe O
       { name: "Local API", source: "detected", command: null, description: null, port: 7317, health_url: null, state: "stopped", checked_at: 1000, pid: 42, process: "bun", open: { href: null, reason: "this_pc_only" }, error: "Invalid port" },
     ],
   };
-  const html = render([entry()], null, [project], null);
-  for (const text of ["Project", "TestFlight", "Working 2", "Ready for review 1", "Usage limit 3", "Needs attention 1", "Ship dashboard", "main", "uncommitted changes", "2 unpushed", "Last merge: main", "Merge project work", "<time", "Running", "Stopped", "Detected", "Checked", "Dev server", "Local API", 'href="https://dev.example.test/ui"', 'target="_blank"', 'rel="noopener noreferrer"', "disabled", "Opens on this PC only", "Work (1)", "Invalid port"]) expect(html).toContain(text);
+  const html = render([entry()], undefined, [project], null);
+  for (const text of ["Project", "TestFlight", "Active projects", "Started 45m ago", "Project details", "Uncommitted", "1/2 running", "Open workspace", "Ship dashboard", "main", "uncommitted changes", "2 unpushed", "Last merge: main", "Merge project work", "<time", "Running", "Stopped", "Detected", "Checked", "Dev server", "Local API", 'href="https://dev.example.test/ui"', 'target="_blank"', 'rel="noopener noreferrer"', "disabled", "Opens on this PC only", "Invalid port"]) expect(html).toContain(text);
   expect(html).not.toContain("Dispatcher requests only");
   expect(html).toContain('class="kanban-project-grid"');
-  expect(html).toContain('class="kanban-project-counts"');
+  expect(html).not.toContain('kanban-project-counts');
+  expect(html).toContain('class="kanban-state is-working"');
+  expect(html).toContain('class="kanban-active-summary">First</p>');
+  expect(html).not.toContain("Second");
+  expect(render([entry()], null, [project], null)).not.toContain("Open workspace");
   expect(html).toContain('class="field-hint">Development UI · bun run dev · Checked ');
   const serviceHeader = /<div class="kanban-service-head">(.*?)<\/a><\/div>/s.exec(html)?.[0];
   expect(serviceHeader).toContain("Dev server");
@@ -82,18 +86,25 @@ it("defaults to project panels with counts, TestFlight, git, services and safe O
   expect(html).toContain('class="kanban-tabs kanban-view-switch"');
   expect(html).toContain('class="kanban-tab is-selected" aria-pressed="true">Projects</button>');
   expect(html).toContain('class="kanban-tab" aria-pressed="false">Work</button>');
+  const idle = render([], null, [project], null);
+  for (const text of ['Other projects (1)', 'No projects with active work', 'class="kanban-idle-row"', '1/2 running', '2 unpushed', 'href="https://dev.example.test/ui"', 'target="_blank"', 'rel="noopener noreferrer"', '<time', 'open=""']) expect(idle).toContain(text);
+  const mergeDate = new Date(project.git!.last_merge_at!).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  expect(idle).toContain(`<time dateTime="${new Date(project.git!.last_merge_at!).toISOString()}">Merged ${mergeDate}</time>`);
+  expect(idle).not.toContain('Project details');
+  const local = render([], null, [{ ...project, services: [project.services[1]!] }], null);
+  expect(local).toContain('disabled="" title="Opens on this PC only"');
   const noUrl = render([], null, [{ ...project, services: [{ ...project.services[0]!, open: { href: null, reason: "no_url" } }] }], null);
-  expect(noUrl).toContain("Dev server");
-  expect(noUrl).not.toContain("disabled");
   expect(noUrl).not.toContain(">Open</");
-  expect(noUrl).not.toContain("Opens on this PC only");
-  const unknownAhead = render([], null, [{ ...project, git: { ...project.git!, dirty: false, ahead: null }, services: [] }], null);
-  expect(unknownAhead).toContain('<p class="kanban-card-meta">main</p>');
-  expect(unknownAhead).not.toContain("unpushed");
-  expect(unknownAhead).not.toContain("No upstream");
-  const dirtyUnknownAhead = render([], null, [{ ...project, git: { ...project.git!, ahead: null }, services: [] }], null);
-  expect(dirtyUnknownAhead).toContain('<p class="kanban-card-meta">main · uncommitted changes</p>');
-  expect(render([], null, [{ ...project, missing: true, counts: { working: 0, review: 0, limit: 0, attention: 0 }, git: { ...project.git!, upstream: null }, services: [], card_ids: [] }], null)).toContain("No active work");
-  expect(render([], null, [{ ...project, missing: true }], null)).toContain("Project path missing");
-  expect(render([], null, [{ ...project, git: { ...project.git!, upstream: null } }], null)).toContain("No upstream");
+  const noFacts = render([], null, [{ ...project, git: { ...project.git!, dirty: false, ahead: null }, services: [] }], null);
+  expect(noFacts).not.toContain("unpushed");
+  expect(noFacts).not.toContain("No upstream");
+  expect(noFacts).not.toContain("running");
+  const missing = { ...project, missing: true, git: { ...project.git!, upstream: null }, services: [] };
+  expect(render([], null, [missing], null)).toContain("Path missing");
+  expect(render([], null, [missing], null)).toContain("No upstream");
+  expect(render([entry()], null, [missing], null)).toContain("Project path missing");
+  expect(render([], null, [], null)).toContain("Nothing here.");
+  const limited = entry({ state: "limit", card: { ...entry().card, limit: { resume_at: 1000 } as NonNullable<KanbanCard["limit"]> } });
+  expect(render([limited], null, [project], null)).toContain('Resumes ');
+  expect(render([entry({ state: "needs_input" })], null, [project], null)).toContain('kanban-project-panel is-attention');
 });

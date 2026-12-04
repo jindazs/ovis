@@ -339,10 +339,9 @@
 .kanban-progress pre { max-width: 100%; font: inherit; }
 .kanban-dashboard-row .kanban-card-project { min-width: 0; max-width: 100%; height: auto; min-height: var(--chip-h); white-space: normal; overflow-wrap: anywhere; }
 
-.kanban-project-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 360px), 1fr)); align-items: start; gap: var(--space-3); min-width: 0; }
+.kanban-project-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 380px), 1fr)); align-items: start; gap: var(--space-3); min-width: 0; }
 .kanban-project-panel { display: grid; align-content: start; gap: var(--space-2); min-width: 0; overflow-wrap: anywhere; }
 .kanban-project-panel h3, .kanban-project-panel .kanban-card-meta, .kanban-project-panel .field-hint { margin: 0; }
-.kanban-project-counts { display: flex; flex-wrap: wrap; justify-content: flex-start; gap: var(--space-2); min-width: 0; }
 .kanban-project-panel .kanban-card-head, .kanban-project-panel .kanban-card-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .kanban-project-panel .kanban-card-title { min-width: 0; }
 .kanban-project-service { display: grid; gap: var(--space-1); min-width: 0; padding-block: var(--space-2); }
@@ -353,3 +352,26 @@
 .kanban-service-dot { display: inline-block; width: var(--space-2); height: var(--space-2); border-radius: var(--radius-pill); background: var(--text-dim); }
 .kanban-service-dot.is-running { background: var(--status-done); }
 .kanban-service-dot.is-stopped { background: var(--status-blocked); }
+
+.kanban-project-panel { border-inline-start: 3px solid var(--status-working); }
+.kanban-project-panel.is-attention { border-inline-start-color: var(--status-blocked); }
+.kanban-active-row { display: grid; gap: var(--space-1); min-width: 0; padding-block: var(--space-2); overflow-wrap: anywhere; }
+.kanban-active-row-head, .kanban-project-facts, .kanban-idle-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; overflow-wrap: anywhere; }
+.kanban-active-row-head .kanban-card-title { flex: 1 1 auto; }
+.kanban-active-row .kanban-card-meta, .kanban-project-facts, .kanban-idle-row { font-size: var(--fs-2xs); color: var(--text-dim); }
+.kanban-active-row .btn, .kanban-idle-row .btn { padding: var(--space-1) var(--space-2); font-size: var(--fs-2xs); min-width: 0; white-space: normal; }
+.kanban-active-summary { margin: 0; color: var(--text-dim); font-size: var(--fs-2xs); overflow-wrap: anywhere; }
+.kanban-state { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); max-width: 100%; padding: var(--space-1) var(--space-2); border: var(--hairline) solid var(--status-idle); border-radius: var(--radius-pill); color: var(--text-dim); font-size: var(--fs-2xs); }
+.kanban-state svg { width: 14px; height: 14px; flex-shrink: 0; }
+.kanban-state.is-needs_input, .kanban-state.is-stuck { background: var(--status-blocked); border-color: var(--status-blocked); color: var(--bg); font-weight: var(--fw-semibold); }
+.kanban-state.is-review { color: var(--status-done); border-color: var(--status-done); background: var(--status-done-tint); }
+.kanban-state.is-limit { border-color: var(--status-idle); color: var(--text-dim); }
+.kanban-state.is-working { color: var(--status-working); border-color: var(--status-working); background: var(--status-working-tint); }
+.kanban-idle-projects { min-width: 0; overflow-wrap: anywhere; }
+.kanban-idle-row { padding-block: var(--space-2); }
+.kanban-idle-row strong { color: var(--text-strong); min-width: 0; }
+.kanban-idle-row .btn { margin-inline-start: auto; }
+li.kanban-active-row + li.kanban-active-row, li.kanban-idle-row + li.kanban-idle-row { border-top: var(--hairline) solid var(--border); }
+
+.kanban-active-projects > .kanban-column-title { display: block; }
+.kanban-active-rows { min-width: 0; }

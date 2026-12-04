@@ -1,8 +1,11 @@
 # Work board projects
 
-Dashboard opens in **Projects**. Switch to **Work** for the existing status groups, dispatcher
-filter and progress files. The browser remembers that choice. Projects with attention come first,
-then projects with active work, then names. Expand **Work (n)** for the same card rows.
+Dashboard opens in **Projects**. Active projects come first, ordered by attention count, active
+work count and name. Their rows show state, start and resume times, a progress summary and an
+Open workspace action. Expand **Project details** for branch, merge and service information.
+**Other projects** lists compact git and service facts with safe Open actions; it starts expanded
+when no projects have active work. Switch to **Work** for the existing status groups, dispatcher
+filter and progress files. The browser remembers that choice.
 
 Projects are discovered from main-checkout herdr workspaces, card repository roots and optional
 configuration. Linked worktree workspaces do not add separate projects. Real paths deduplicate

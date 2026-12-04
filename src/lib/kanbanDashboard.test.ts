@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import type { KanbanCard, KanbanDashboardEntry } from "../../shared/kanban.ts";
-import { DASHBOARD_GROUPS, entryProject, filterByOrigin, formatElapsed, groupEntries, progressSummary, titleWithoutProject } from "./kanbanDashboard.ts";
+import type { KanbanCard, KanbanDashboardEntry, KanbanProjectStatus, KanbanServiceStatus } from "../../shared/kanban.ts";
+import { ACTIVE_STATES, isActiveState, isAttentionState, resumeTime, splitProjects, serviceTally, projectOpenLink, DASHBOARD_GROUPS, entryProject, filterByOrigin, formatElapsed, groupEntries, progressSummary, titleWithoutProject } from "./kanbanDashboard.ts";
 
 const now = 20 * 86_400_000;
 const entry = (state: KanbanDashboardEntry["state"], patch: Partial<KanbanCard> = {}, updated = 0): KanbanDashboardEntry => ({
@@ -50,5 +50,65 @@ describe("dashboard helpers", () => {
     expect(formatElapsed(192 * 60_000)).toBe("3h 12m");
     expect(formatElapsed(52 * 3600_000)).toBe("2d 4h");
     expect(formatElapsed(-1)).toBe("0m");
+  });
+});
+
+
+const project = (name: string, ids: string[] = []): KanbanProjectStatus => ({ key: name, name, card_ids: ids } as KanbanProjectStatus);
+const identified = (id: string, state: KanbanDashboardEntry["state"], updated = 0) => entry(state, { id, title: "[Repo] Task" }, updated);
+const service = (state: KanbanServiceStatus["state"], open: KanbanServiceStatus["open"]): KanbanServiceStatus => ({ state, open } as KanbanServiceStatus);
+
+describe("project dashboard helpers", () => {
+  it("recognizes all active and attention states", () => {
+    expect(ACTIVE_STATES).toEqual(["needs_input", "stuck", "review", "working", "limit"]);
+    for (const state of [...ACTIVE_STATES, "done", "closed"] as const) {
+      expect(isActiveState(state)).toBe(state !== "done" && state !== "closed");
+      expect(isAttentionState(state)).toBe(state === "needs_input" || state === "stuck");
+    }
+  });
+  it("splits by membership and orders rows by priority then newest update", () => {
+    const entries = [identified("l", "limit"), identified("old", "working", 1), identified("new", "working", 2), identified("r", "review"), identified("s", "stuck"), identified("i", "needs_input"), identified("d", "done"), identified("c", "closed"), identified("unowned", "needs_input")];
+    const result = splitProjects([project("Active", entries.slice(0, -1).map((e) => e.card.id)), project("Idle", ["d", "c"])], entries);
+    expect(result.idle.map((p) => p.name)).toEqual(["Idle"]);
+    expect(result.active[0]!.attention).toBe(2);
+    expect(result.active[0]!.rows.map((r) => r.entry.card.id)).toEqual(["i", "s", "r", "new", "old", "l"]);
+    expect(result.active[0]!.rows[0]!.title).toBe("Task");
+    expect(splitProjects([], [])).toEqual({ active: [], idle: [] });
+    expect(splitProjects([project("Z"), project("A")], []).idle.map((p) => p.name)).toEqual(["A", "Z"]);
+  });
+  it("orders projects by attention, row count and name regardless of stored counts", () => {
+    const entries = [identified("w", "working"), identified("r", "review"), identified("i", "needs_input")];
+    const result = splitProjects([project("Z", ["i"]), project("Many", ["w", "r"]), project("B", ["w"]), project("A", ["w"]), project("Attention", ["i", "r"])], entries);
+    expect(result.active.map((p) => p.project.name)).toEqual(["Attention", "Z", "Many", "A", "B"]);
+  });
+  it("uses resume time fallbacks and only includes resume times for limit rows", () => {
+    const card = (limit?: Partial<NonNullable<KanbanCard["limit"]>> | null) => ({ limit } as KanbanCard);
+    expect(resumeTime(card({ resume_at: 0, resets_at: 20 }))).toBe(0);
+    expect(resumeTime(card({ resume_at: null, resets_at: 20 }))).toBe(20);
+    expect(resumeTime(card({ resume_at: null, resets_at: null }))).toBeNull();
+    expect(resumeTime(card(null))).toBeNull();
+    expect(resumeTime(card())).toBeNull();
+    const working = { ...identified("w", "working"), card: { ...identified("w", "working").card, ...card({ resume_at: 20 }) } };
+    const limit = { ...working, state: "limit" as const };
+    expect(splitProjects([project("P", ["w"])], [working]).active[0]!.rows[0]!.resumeAt).toBeNull();
+    expect(splitProjects([project("P", ["w"])], [limit]).active[0]!.rows[0]!.resumeAt).toBe(20);
+  });
+  it("summarizes the first nonempty progress line or returns null", () => {
+    const work = identified("w", "working");
+    const summary = (text?: string) => splitProjects([project("P", ["w"])], [{ ...work, progress: text === undefined ? null : { text } as NonNullable<KanbanDashboardEntry["progress"]> }]).active[0]!.rows[0]!.summary;
+    expect(summary("\n First \nSecond")).toBe("First");
+    expect(summary(" \n")).toBeNull();
+    expect(summary()).toBeNull();
+  });
+  it("tallies running services and uses the first supplied URL before local-only fallback", () => {
+    const local = service("stopped", { href: null, reason: "this_pc_only" });
+    const none = service("unknown", { href: null, reason: "no_url" });
+    const publicService = service("running", { href: "https://example.test/", via: "public" });
+    expect(serviceTally([local, none, publicService])).toEqual({ running: 1, total: 3 });
+    expect(serviceTally([])).toEqual({ running: 0, total: 0 });
+    expect(projectOpenLink([local, publicService, service("running", { href: "https://second.test/", via: "configured" })])).toEqual({ href: "https://example.test/" });
+    expect(projectOpenLink([none, local])).toEqual({ localOnly: true });
+    expect(projectOpenLink([none])).toBeNull();
+    expect(projectOpenLink([])).toBeNull();
   });
 });

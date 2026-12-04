@@ -2960,12 +2960,15 @@ using Ovis's pane and background-work states. Each row keeps the project, agent 
 git changes and expandable progress together; it wraps into a single column on a phone. Dashboard
 polling runs only while that view is open, and the dispatcher filter falls back to all visible work.
 
-The dashboard now defaults to Projects, with a remembered Projects / Work switch. It extends the
-same Conductor grouping to a repository panel: attention counts lead, active counts follow, with
-name ordering for idle projects. Work keeps the existing status sections and filter. Project panels
-show the main checkout's branch, dirty and unpushed state, the base branch's latest commit, optional
-TestFlight badge and expandable card rows using the same component as Work. Panels stay in a single
-column at phone widths.
+The dashboard defaults to Projects, with a remembered Projects / Work switch. Projects with
+active work come first in their own section, each listing its active cards one per row, ordered by
+attention count, active row count and name. Visible rows show title, icon and state label, start time, usage-limit
+resume time, the first progress line and an Open workspace action when its pane exists. Attention
+uses the strongest badge and panel accent. Compact git marks and service totals stay visible;
+Project details holds branch, merge and service information. Other projects collapse into compact
+rows with last merge, git marks, service totals and a safe Open action; they expand initially when
+no projects have active work. Panels wrap into one column on phones. Work keeps its existing
+status sections and dispatcher filter.
 
 Optional [project declarations](docs/work-board-projects.md) add service names, display-only commands,
 ports, health URLs and UI URLs. Read-only listener discovery adds services from a repository or its

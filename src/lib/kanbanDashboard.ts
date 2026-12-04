@@ -1,5 +1,5 @@
 /** Group and summarize the work dashboard without tying it to polling or rendering. */
-import type { KanbanCard, KanbanDashboardEntry, KanbanDashboardState } from "../../shared/kanban.ts";
+import type { KanbanCard, KanbanDashboardEntry, KanbanDashboardState, KanbanProjectStatus, KanbanServiceStatus } from "../../shared/kanban.ts";
 import { cardProject } from "./kanban.ts";
 
 export const DASHBOARD_GROUPS = ["attention", "review", "working", "limit", "recent"] as const;
@@ -31,4 +31,49 @@ export function formatElapsed(ms: number): string {
   const minutes = Math.floor(Math.max(0, ms) / 60_000);
   const hours = Math.floor(minutes / 60);
   return hours >= 24 ? `${Math.floor(hours / 24)}d ${hours % 24}h` : hours > 0 ? `${hours}h ${minutes % 60}m` : `${minutes}m`;
+}
+
+export const ACTIVE_STATES = ["needs_input", "stuck", "review", "working", "limit"] as const;
+export const isActiveState = (state: KanbanDashboardState): boolean => ACTIVE_STATES.some((active) => active === state);
+export const isAttentionState = (state: KanbanDashboardState): boolean => state === "needs_input" || state === "stuck";
+export const resumeTime = (card: KanbanCard): number | null => card.limit?.resume_at ?? card.limit?.resets_at ?? null;
+
+export interface ActiveRow {
+  entry: KanbanDashboardEntry;
+  title: string;
+  state: KanbanDashboardState;
+  resumeAt: number | null;
+  summary: string | null;
+}
+export interface ActiveProject {
+  project: KanbanProjectStatus;
+  rows: ActiveRow[];
+  attention: number;
+}
+
+export function splitProjects(projects: KanbanProjectStatus[], entries: KanbanDashboardEntry[]): { active: ActiveProject[]; idle: KanbanProjectStatus[] } {
+  const active: ActiveProject[] = [];
+  const idle: KanbanProjectStatus[] = [];
+  for (const project of projects) {
+    const ids = new Set(project.card_ids);
+    const rows = entries.filter((entry) => ids.has(entry.card.id) && isActiveState(entry.state))
+      .sort((a, b) => ACTIVE_STATES.findIndex((state) => state === a.state) - ACTIVE_STATES.findIndex((state) => state === b.state) || b.updated_at - a.updated_at)
+      .map((entry): ActiveRow => ({ entry, title: titleWithoutProject(entry.card.title), state: entry.state,
+        resumeAt: entry.state === "limit" ? resumeTime(entry.card) : null,
+        summary: entry.progress ? progressSummary(entry.progress.text, 1) || null : null }));
+    if (rows.length) active.push({ project, rows, attention: rows.filter((row) => isAttentionState(row.state)).length });
+    else idle.push(project);
+  }
+  active.sort((a, b) => b.attention - a.attention || b.rows.length - a.rows.length || a.project.name.localeCompare(b.project.name));
+  idle.sort((a, b) => a.name.localeCompare(b.name));
+  return { active, idle };
+}
+
+export function serviceTally(services: KanbanServiceStatus[]): { running: number; total: number } {
+  return { running: services.filter((service) => service.state === "running").length, total: services.length };
+}
+
+export function projectOpenLink(services: KanbanServiceStatus[]): { href: string } | { localOnly: true } | null {
+  for (const service of services) if (service.open.href !== null) return { href: service.open.href };
+  return services.some((service) => service.open.href === null && service.open.reason === "this_pc_only") ? { localOnly: true } : null;
 }

@@ -1,10 +1,11 @@
 /** Status sections follow Conductor's grouped workspaces, with Ovis's pane and usage-limit states. */
 import { useState } from "react";
+import { CircleAlert, CircleDot, Eye, Hourglass, OctagonX } from "lucide-react";
 import type { KanbanDashboard as Dashboard, KanbanDashboardState, KanbanDashboardEntry, KanbanProjectStatus, KanbanServiceStatus } from "../../shared/kanban.ts";
 import type { SessionSnapshot } from "../../shared/protocol.ts";
 import { useT } from "../lib/i18n.ts";
 import { agentLabel } from "../lib/kanban.ts";
-import { DASHBOARD_GROUPS, entryProject, filterByOrigin, formatElapsed, groupEntries, progressSummary, titleWithoutProject, type DashboardGroup } from "../lib/kanbanDashboard.ts";
+import { DASHBOARD_GROUPS, entryProject, filterByOrigin, formatElapsed, groupEntries, progressSummary, titleWithoutProject, splitProjects, serviceTally, projectOpenLink, type ActiveProject, type ActiveRow, type DashboardGroup } from "../lib/kanbanDashboard.ts";
 
 const GROUP_LABEL: Record<DashboardGroup, string> = {
   attention: "Needs attention",
@@ -49,6 +50,7 @@ export function KanbanDashboard({ dashboard, error, snapshot, projects, onOpenPa
     try { return window.localStorage.getItem("ovis:kanban-dashboard-view") === "work" ? "work" : "projects"; } catch { return "projects"; }
   });
   const now = Date.now();
+  const split = splitProjects(dashboard?.projects ?? [], dashboard?.entries ?? []);
   // Filter the visible time window first, so an old dispatcher card cannot hide current work.
   const visible = groupEntries(dashboard?.entries ?? [], now);
   const filtered = filterByOrigin(DASHBOARD_GROUPS.flatMap((group) => visible[group]), onlyDispatcher);
@@ -64,12 +66,19 @@ export function KanbanDashboard({ dashboard, error, snapshot, projects, onOpenPa
       {error && <p className="field-hint kanban-error" role="alert">{error}</p>}
       {!dashboard && !error && <p className="field-hint" role="status">{t("Reading the dashboard…")}</p>}
       {dashboard?.config_error && <p className="field-hint kanban-error" role="alert">{dashboard.config_error}</p>}
-      {view === "projects" && dashboard && <div className="kanban-project-grid">
-        {dashboard.projects.length === 0 && <p className="field-hint">{t("Nothing here.")}</p>}
-        {[...dashboard.projects].sort((a, b) => b.counts.attention - a.counts.attention || (b.counts.working + b.counts.review + b.counts.limit) - (a.counts.working + a.counts.review + a.counts.limit) || a.name.localeCompare(b.name)).map((project) => (
-          <ProjectPanel key={project.key} project={project} entries={dashboard.entries} projects={projects} snapshot={snapshot} onOpenPane={onOpenPane} />
-        ))}
-      </div>}
+      {view === "projects" && dashboard && <>
+        {dashboard.projects.length === 0 ? <p className="field-hint">{t("Nothing here.")}</p> : <>
+          <section className="kanban-active-projects" aria-label={t("Active projects")}>
+            <h3 className="kanban-column-title">{t("Active projects")} <span className="kanban-count">{split.active.length}</span></h3>
+            {split.active.length === 0 && <p className="field-hint">{t("No projects with active work")}</p>}
+            <div className="kanban-project-grid">{split.active.map((active) => <ActiveProjectPanel key={active.project.key} active={active} snapshot={snapshot} onOpenPane={onOpenPane} />)}</div>
+          </section>
+          {split.idle.length > 0 && <details className="kanban-idle-projects" open={split.active.length === 0}>
+            <summary>{t("Other projects ({n})", { n: split.idle.length })}</summary>
+            <ul className="kanban-list">{split.idle.map((project) => <IdleProjectRow key={project.key} project={project} />)}</ul>
+          </details>}
+        </>}
+      </>}
       {view === "work" && <>
         <label className="kanban-check">
           <input type="checkbox" checked={onlyDispatcher} onChange={(event) => {
@@ -97,31 +106,71 @@ export function KanbanDashboard({ dashboard, error, snapshot, projects, onOpenPa
 
 type RowProps = Pick<Props, "projects" | "snapshot" | "onOpenPane">;
 
-function ProjectPanel({ project, entries, projects, snapshot, onOpenPane }: RowProps & { project: KanbanProjectStatus; entries: KanbanDashboardEntry[] }) {
+function ProjectFacts({ project }: { project: KanbanProjectStatus }) {
   const t = useT();
-  const own = entries.filter((entry) => project.card_ids.includes(entry.card.id));
-  const representative = own.find((entry) => entry.card.id === project.representative_card_id);
+  const { running, total } = serviceTally(project.services);
+  return <span className="kanban-project-facts">
+    {project.git?.dirty && <span>{t("Uncommitted")}</span>}
+    {project.git?.ahead != null && project.git.ahead > 0 && <span>{t("{n} unpushed", { n: project.git.ahead })}</span>}
+    {project.git && !project.git.upstream && <span>{t("No upstream")}</span>}
+    {total > 0 && <span><span className={`kanban-service-dot is-${running > 0 ? "running" : "stopped"}`} aria-hidden="true" /> {t("{running}/{total} running", { running, total })}</span>}
+  </span>;
+}
+
+function StateBadge({ state }: { state: KanbanDashboardState }) {
+  const t = useT();
+  const Icon = state === "needs_input" ? CircleAlert : state === "stuck" ? OctagonX : state === "review" ? Eye : state === "limit" ? Hourglass : CircleDot;
+  return <span className={`kanban-state is-${state}`}><Icon aria-hidden="true" />{t(STATE_LABEL[state])}</span>;
+}
+
+function ActiveWorkRow({ row, snapshot, onOpenPane }: Pick<RowProps, "snapshot" | "onOpenPane"> & { row: ActiveRow }) {
+  const t = useT();
+  const { entry } = row;
+  const paneOpen = entry.card.pane_id !== null && snapshot?.panes.some((pane) => pane.pane_id === entry.card.pane_id);
+  const started = new Date(entry.started_at);
+  return <li className="kanban-active-row">
+    <div className="kanban-active-row-head"><span className="kanban-card-title">{row.title}</span><StateBadge state={row.state} /></div>
+    <div className="kanban-card-meta">
+      <time dateTime={started.toISOString()} title={started.toLocaleString()}>{t("Started {time} ago", { time: formatElapsed(entry.elapsed_ms) })}</time>
+      {row.resumeAt !== null && <time dateTime={new Date(row.resumeAt).toISOString()}>{t("Resumes {time}", { time: new Date(row.resumeAt).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) })}</time>}
+      {paneOpen && <button type="button" className="btn" onClick={() => onOpenPane(entry.card.pane_id as string)}>{t("Open workspace")}</button>}
+    </div>
+    {row.summary && <p className="kanban-active-summary">{row.summary}</p>}
+  </li>;
+}
+
+function ActiveProjectPanel({ active, snapshot, onOpenPane }: Pick<RowProps, "snapshot" | "onOpenPane"> & { active: ActiveProject }) {
+  const t = useT();
+  const { project, rows, attention } = active;
   const git = project.git;
-  const gitParts = git ? [
-    git.branch,
-    git.dirty ? t("uncommitted changes") : null,
-    !git.upstream ? t("No upstream") : git.ahead !== null ? t("{n} unpushed", { n: git.ahead }) : null,
-  ].filter(Boolean) : [];
-  return <section className="kanban-card kanban-project-panel" aria-label={project.name}>
+  const gitParts = git ? [git.branch, git.dirty ? t("uncommitted changes") : null,
+    !git.upstream ? t("No upstream") : git.ahead !== null && git.ahead > 0 ? t("{n} unpushed", { n: git.ahead }) : null].filter(Boolean) : [];
+  return <section className={`kanban-card kanban-project-panel${attention > 0 ? " is-attention" : ""}`} aria-label={project.name}>
     <div className="kanban-card-head"><h3 className="kanban-card-title">{project.name}</h3>{project.testflight && <span className="pill">{t("TestFlight")}</span>}</div>
     {project.missing && <p className="field-hint">{t("Project path missing")}</p>}
-    <div className="kanban-project-counts">
-      {([["working", "Working"], ["review", "Ready for review"], ["limit", "Usage limit"], ["attention", "Needs attention"]] as const).map(([key, label]) => project.counts[key] > 0 && <span className="pill" key={key}>{t(label)} {project.counts[key]}</span>)}
-      {Object.values(project.counts).every((count) => count === 0) && <span className="field-hint">{t("No active work")}</span>}
-    </div>
-    {representative && <p className="kanban-card-meta">{titleWithoutProject(representative.card.title)} <span className="pill">{t(STATE_LABEL[representative.state])}</span></p>}
-    {git && <>
-      <p className="kanban-card-meta">{gitParts.join(" · ")}</p>
-      {git.last_merge_at !== null && <p className="kanban-card-meta">{t("Last merge: {branch}", { branch: git.base_branch ?? "" })} · {git.last_merge_subject} · <time dateTime={new Date(git.last_merge_at).toISOString()}>{new Date(git.last_merge_at).toLocaleString()}</time></p>}
-    </>}
-    <ul className="kanban-list">{project.services.map((service, index) => <ServiceRow key={index} service={service} />)}</ul>
-    <details><summary>{t("Work ({n})", { n: own.length })}</summary><ul className="kanban-list">{own.map((entry) => <li key={entry.card.id}><DashboardRow entry={entry} projects={projects} snapshot={snapshot} onOpenPane={onOpenPane} /></li>)}</ul></details>
+    <ProjectFacts project={project} />
+    <ul className="kanban-list kanban-active-rows">{rows.map((row) => <ActiveWorkRow key={row.entry.card.id} row={row} snapshot={snapshot} onOpenPane={onOpenPane} />)}</ul>
+    <details><summary>{t("Project details")}</summary>
+      {git && <>
+        <p className="kanban-card-meta">{gitParts.join(" · ")}</p>
+        {git.last_merge_at !== null && <p className="kanban-card-meta">{t("Last merge: {branch}", { branch: git.base_branch ?? "" })} · {git.last_merge_subject} · <time dateTime={new Date(git.last_merge_at).toISOString()}>{new Date(git.last_merge_at).toLocaleString()}</time></p>}
+      </>}
+      <ul className="kanban-list">{project.services.map((service, index) => <ServiceRow key={index} service={service} />)}</ul>
+    </details>
   </section>;
+}
+
+function IdleProjectRow({ project }: { project: KanbanProjectStatus }) {
+  const t = useT();
+  const open = projectOpenLink(project.services);
+  const merged = project.git?.last_merge_at;
+  return <li className="kanban-idle-row">
+    <strong>{project.name}</strong>
+    {merged != null && <time dateTime={new Date(merged).toISOString()}>{t("Merged {date}", { date: new Date(merged).toLocaleDateString(undefined, { month: "short", day: "numeric" }) })}</time>}
+    <ProjectFacts project={project} />
+    {project.missing && <span>{t("Path missing")}</span>}
+    {open && ("href" in open ? <a className="btn" href={open.href} target="_blank" rel="noopener noreferrer">{t("Open")}</a> : <button type="button" className="btn" disabled title={t("Opens on this PC only")}>{t("Open")}</button>)}
+  </li>;
 }
 
 function ServiceRow({ service }: { service: KanbanServiceStatus }) {
