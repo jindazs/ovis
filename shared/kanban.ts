@@ -16,7 +16,8 @@
  *  GET  /api/kanban/image?id=&name=                                         -> the image's bytes
  *
  * The dashboard has its own route: the header polls GET /api/kanban even while the board is
- * closed; git and file reads run only while the dashboard is open.
+ * closed; git and file reads run only while the dashboard is open. Its projects include main-checkout
+ * git and service status; client_local controls Open URLs and config_error reports invalid config.
  *
  * A card's images are kept with the board and copied into the worktree's `.ovis/` when it starts, their
  * paths given to the agent as `@path` mentions after the card's text, as a pasted image is.
@@ -170,4 +171,28 @@ export interface KanbanDashboardEntry {
   updated_at: number;
 }
 
-export interface KanbanDashboard { entries: KanbanDashboardEntry[]; generated_at: number }
+export interface KanbanProjectGit {
+  branch: string | null; dirty: boolean; upstream: string | null; ahead: number | null;
+  base_branch: string | null; last_merge_at: number | null; last_merge_subject: string | null;
+}
+
+export interface KanbanServiceStatus {
+  name: string; source: "declared" | "detected"; command: string | null; description: string | null;
+  port: number | null; health_url: string | null; state: "running" | "stopped" | "unknown"; checked_at: number;
+  pid: number | null; process: string | null;
+  open: { href: string; via: "public" | "configured" | "tailscale" | "local" } | { href: null; reason: "this_pc_only" | "no_url" };
+  error: string | null;
+}
+
+export interface KanbanProjectStatus {
+  key: string; name: string; repo_root: string; missing: boolean; testflight: boolean;
+  workspace_id: string | null; counts: { working: number; review: number; limit: number; attention: number };
+  representative_card_id: string | null;
+  /** Server-side realpath/workspace membership, shared by both dashboard views. */
+  card_ids: string[]; git: KanbanProjectGit | null; services: KanbanServiceStatus[];
+}
+
+export interface KanbanDashboard {
+  entries: KanbanDashboardEntry[]; generated_at: number; projects: KanbanProjectStatus[];
+  client_local: boolean; config_error: string | null;
+}

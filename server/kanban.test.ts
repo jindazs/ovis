@@ -4,9 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MAX_PROGRESS_BYTES, type KanbanDashboard, type KanbanCard } from "../shared/kanban.ts";
 import type { UsageReport } from "../shared/protocol.ts";
-import { closeCard, handleKanbanRequest, KanbanConflict, KanbanStore, runGit, startCard, sweepCards, type KanbanDeps } from "./kanban.ts";
-import { kanbanDashboard } from "./kanban-dashboard.ts";
+import { closeCard, handleKanbanRequest as handleRequest, KanbanConflict, KanbanStore, runGit, startCard, sweepCards, type KanbanDeps } from "./kanban.ts";
+import { kanbanDashboard as readDashboard } from "./kanban-dashboard.ts";
 import { continueCards, resumePrompt, saysLimit } from "./kanban-continue.ts";
+
+const dashboardServices = { scan: async () => [], served: async () => [], tcp: async () => false, fetch, now: Date.now };
+const handleKanbanRequest: typeof handleRequest = (...args) => handleRequest(args[0], args[1], args[2], args[3], args[4], { services: dashboardServices, ...args[5] });
+const kanbanDashboard: typeof readDashboard = (cards, deps, options) => readDashboard(cards, deps, { services: dashboardServices, ...options });
 
 // Real git in a temporary repository; herdr's worktree calls are stood in for by git itself, so the
 // user's herdr session is never touched.

@@ -267,6 +267,8 @@ const BASE: Record<string, string> = {
   // the work board's header button (App.tsx) and its title
   "Work board": "工作看板",
   "Work board · cards wait for you": "工作看板 · 有卡片等你处理",
+  "Running": "运行中",
+  "Open": "打开",
 };
 
 /** The parts ZH is made of; src/lib/i18n.test.ts fails when a key is in two parts, since a spread keeps only the last. */

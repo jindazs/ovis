@@ -730,3 +730,9 @@ Ovis reads the agent's own transcript, so Claude Code, Codex, omp, omo, gjc, pi,
 
 Those projects start and manage agents through their own wrapper, daemon or server, and bring their own apps. Ovis adds nothing between you and the agent. It is a window onto the herdr sessions you already run, so the same pane is live in your terminal, your browser and your phone at once. If you don't use herdr, one of those is the better fit.
 </details>
+
+### Work board projects
+
+The work board dashboard groups repositories with attention counts, git state and service status.
+See [Work board projects](work-board-projects.md) for optional declarations and Open URL behavior
+on a phone. The Work switch retains the card groups and progress view.

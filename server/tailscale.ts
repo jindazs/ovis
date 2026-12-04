@@ -6,7 +6,7 @@
  */
 import { existsSync } from "node:fs";
 import type { RemoteAccess, TailscaleAccess } from "../shared/protocol.ts";
-import { addressesNode } from "./access.ts";
+import { addressesNode, isLoopbackBind } from "./access.ts";
 
 const TIMEOUT_MS = 2500;
 /** the macOS App Store build puts no `tailscale` on the PATH; its CLI lives in the app bundle */
@@ -282,4 +282,22 @@ export class TailnetIdentitySource {
     await this.refresh();
     return this.identity();
   }
+}
+
+export interface ServedPort { url: string; proxy_port: number }
+
+/** Existing root HTTPS proxies only; this never configures a listener. */
+export function parseTailscaleServed(text: string | null): ServedPort[] {
+  const serve = parseJson<ServeJson>(text);
+  const result: ServedPort[] = [];
+  try {
+    for (const [hostPort, site] of Object.entries(serve?.Web ?? {})) {
+      const url = new URL(`https://${hostPort}`);
+      if (!serve?.TCP?.[url.port || "443"]?.HTTPS) continue;
+      const proxy = new URL(site.Handlers?.["/"]?.Proxy ?? "");
+      if (!["http:", "https:"].includes(proxy.protocol) || !isLoopbackBind(proxy.hostname) || proxy.pathname !== "/") continue;
+      result.push({ url: url.origin, proxy_port: Number(proxy.port || (proxy.protocol === "https:" ? 443 : 80)) });
+    }
+  } catch { return []; }
+  return result;
 }

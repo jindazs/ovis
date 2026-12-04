@@ -972,7 +972,7 @@ export async function uploadKanbanImage(cardId: string, image: Blob): Promise<Ka
 /** GET /api/kanban/image: where a card's image is shown from. */
 export const kanbanImageUrl = (cardId: string, name: string): string => `/api/kanban/image?${new URLSearchParams({ id: cardId, name })}`;
 
-/** GET /api/kanban/dashboard: agent, file and git progress while the dashboard is open. */
+/** GET /api/kanban/dashboard: project services and git state alongside card progress while open. */
 export function fetchKanbanDashboard(): Promise<KanbanDashboard> {
   return getJson<KanbanDashboard>("/api/kanban/dashboard");
 }

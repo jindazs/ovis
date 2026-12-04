@@ -17,6 +17,7 @@ import { MAX_LABEL_CHARS } from "../shared/labels.ts";
 import { agentFault, agentLaunch, type AgentPayload } from "./agent-launch.ts";
 import { imageType } from "./codex-images.ts";
 import { agentPrompt, paneRead, paneSendKeys, paneSplit, sessionSnapshot, worktreeCreate, worktreeList, worktreeRemove } from "./herdr/client.ts";
+import type { ProjectOptions } from "./kanban-projects.ts";
 import { kanbanDashboard } from "./kanban-dashboard.ts";
 import { leadInstructions } from "./kanban-continue.ts";
 import { badRequest, conflictResponse, errorResponse, isJsonObject, jsonResponse, readJsonObject, setRequestRoute } from "./http.ts";
@@ -565,12 +566,12 @@ const workspaceIdOf = (value: unknown): string | null | Response => {
 const kanbanError = (error: unknown): Response => error instanceof KanbanConflict ? conflictResponse(error.code, error.message) : errorResponse(error);
 
 /** The board's routes, or null when the path is not one. */
-export async function handleKanbanRequest(request: Request, pathname: string, store: KanbanStore, deps: KanbanDeps, bunServer: { timeout: (request: Request, seconds: number) => void }): Promise<Response | null> {
+export async function handleKanbanRequest(request: Request, pathname: string, store: KanbanStore, deps: KanbanDeps, bunServer: { timeout: (request: Request, seconds: number) => void }, options: ProjectOptions = {}): Promise<Response | null> {
   if (pathname !== "/api/kanban" && !pathname.startsWith("/api/kanban/")) return null;
   setRequestRoute(pathname);
   if (pathname === "/api/kanban/dashboard") {
     if (request.method !== "GET") return badRequest("method_not_allowed", "use GET");
-    try { return jsonResponse(await kanbanDashboard(store.list(), deps)); } catch (error) { return errorResponse(error); }
+    try { return jsonResponse(await kanbanDashboard(store.list(), deps, options)); } catch (error) { return errorResponse(error); }
   }
   if (pathname === "/api/kanban/image" && request.method === "GET") {
     const query = new URL(request.url).searchParams;

@@ -265,6 +265,8 @@ const BASE: Record<string, string> = {
   // the work board's header button (App.tsx) and its title
   "Work board": "作業ボード",
   "Work board · cards wait for you": "作業ボード · 確認待ちのカードがあります",
+  "Running": "実行中",
+  "Open": "開く",
 };
 
 /** The parts JA is made of; src/lib/i18n.test.ts fails when a key is in two parts, since a spread keeps only the last. */

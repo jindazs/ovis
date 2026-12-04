@@ -1,0 +1,112 @@
+/** Project configuration and main-checkout status, read only by the dashboard. */
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, join } from "node:path";
+import type { KanbanCard, KanbanDashboardEntry, KanbanProjectGit, KanbanProjectStatus } from "../shared/kanban.ts";
+import type { SessionSnapshot } from "../shared/protocol.ts";
+import type { KanbanDeps } from "./kanban.ts";
+import { mapCards } from "./kanban-concurrency.ts";
+import { below, checkServices, httpUrl, serviceDeps, type ServiceConfig, type ServiceDeps } from "./kanban-services.ts";
+
+interface ProjectConfig { path: string; base_branch?: string; testflight?: boolean; services?: ServiceConfig[] }
+export interface ProjectOptions { stateDir?: string; local?: boolean; services?: ServiceDeps }
+const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
+const expand = (path: string) => path === "~" ? homedir() : path.startsWith("~/") ? join(homedir(), path.slice(2)) : path;
+export const projectKey = (path: string): string => { try { return realpathSync(path); } catch { return path; } };
+
+export function readProjectConfig(stateDir?: string): { projects: Record<string, ProjectConfig>; config_error: string | null } {
+  if (!stateDir || !existsSync(join(stateDir, "projects.json"))) return { projects: {}, config_error: null };
+  try {
+    const config: unknown = JSON.parse(readFileSync(join(stateDir, "projects.json"), "utf8"));
+    if (!object(config) || (config.projects !== undefined && !object(config.projects)) || (config.dispatch_config !== undefined && typeof config.dispatch_config !== "string")) throw new Error("Invalid projects.json object");
+    const projects: Record<string, ProjectConfig> = Object.create(null);
+    let config_error: string | null = null;
+    if (typeof config.dispatch_config === "string") {
+      try {
+        const dispatch: unknown = JSON.parse(readFileSync(expand(config.dispatch_config), "utf8"));
+        if (!object(dispatch) || !object(dispatch.projects)) throw new Error();
+        for (const [name, value] of Object.entries(dispatch.projects)) {
+          if (object(value) && typeof value.path === "string") projects[name] = { path: expand(value.path), testflight: value.testflight === true };
+        }
+      } catch { config_error = "Could not read dispatch_config"; }
+    }
+    for (const [name, value] of Object.entries(config.projects ?? {})) {
+      if (!object(value) || (value.path !== undefined && typeof value.path !== "string")
+        || (value.base_branch !== undefined && typeof value.base_branch !== "string")
+        || (value.testflight !== undefined && typeof value.testflight !== "boolean")
+        || (value.services !== undefined && !Array.isArray(value.services))) throw new Error("Invalid project configuration");
+      const previous = projects[name];
+      const path = typeof value.path === "string" ? expand(value.path) : previous?.path;
+      if (!path) throw new Error("Missing project path");
+      const services: ServiceConfig[] | undefined = Array.isArray(value.services) ? value.services.flatMap((item: unknown) => {
+        if (!object(item) || typeof item.name !== "string" || !item.name.trim()) return [];
+        const errors: string[] = [];
+        const url = (key: string) => { if (item[key] === undefined) return null; const parsed = httpUrl(item[key]); if (!parsed) errors.push(`Invalid ${key}`); return parsed; };
+        const port = typeof item.port === "number" && Number.isInteger(item.port) && item.port >= 1 && item.port <= 65535 ? item.port : null;
+        if (item.port !== undefined && port === null) errors.push("Invalid port");
+        const health_url = url("health_url"), ui_url = url("ui_url"), public_url = url("public_url");
+        return [{ name: item.name, command: typeof item.command === "string" ? item.command : null, description: typeof item.description === "string" ? item.description : null,
+          port, health_url, ui_url, public_url, error: errors.join("; ") || null }];
+      }) : previous?.services;
+      projects[name] = { ...previous, path, ...(typeof value.testflight === "boolean" ? { testflight: value.testflight } : {}), ...(typeof value.base_branch === "string" ? { base_branch: value.base_branch } : {}), services };
+    }
+    return { projects, config_error };
+  } catch { return { projects: {}, config_error: "Could not parse projects.json" }; }
+}
+
+export async function projectGit(root: string, base: string | undefined, deps: Pick<KanbanDeps, "git">): Promise<KanbanProjectGit> {
+  const read = async (args: string[]) => { try { const result = await deps.git(root, args); return result.code === 0 ? result.stdout.trim() : null; } catch { return null; } };
+  const branch = await read(["rev-parse", "--abbrev-ref", "HEAD"]);
+  const dirty = Boolean(await read(["status", "--porcelain"]));
+  const upstream = await read(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]) || null;
+  const count = upstream ? await read(["rev-list", "--count", "@{u}..HEAD"]) : null;
+  const base_branch = base ?? (await read(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]))?.replace(/^origin\//, "")
+    ?? ((await read(["show-ref", "--verify", "refs/heads/main"])) !== null ? "main" : (await read(["show-ref", "--verify", "refs/heads/master"])) !== null ? "master" : branch);
+  const log = base_branch ? await read(["log", "-1", "--format=%ct%x1f%s", `refs/heads/${base_branch}`]) : null;
+  const [at, ...subject] = log?.split("\x1f") ?? [];
+  return { branch, dirty, upstream, ahead: count !== null && /^\d+$/.test(count) ? Number(count) : null, base_branch,
+    last_merge_at: at && Number.isFinite(Number(at)) ? Number(at) * 1000 : null, last_merge_subject: at ? subject.join("\x1f") : null };
+}
+
+export async function projectDashboard(cards: KanbanCard[], entries: KanbanDashboardEntry[], workspaces: SessionSnapshot["workspaces"], deps: KanbanDeps, options: ProjectOptions) {
+  const config = readProjectConfig(options.stateDir);
+  const projects = new Map<string, KanbanProjectStatus>();
+  const add = (path: string, name: string, workspace: string | null = null, override = false) => {
+    const key = projectKey(path);
+    let project = projects.get(key);
+    if (!project) { project = { key, name, repo_root: key, missing: !existsSync(path), testflight: false, workspace_id: workspace, counts: { working: 0, review: 0, limit: 0, attention: 0 }, representative_card_id: null, card_ids: [], git: null, services: [] }; projects.set(key, project); }
+    if (override) project.name = name;
+    if (workspace) project.workspace_id = workspace;
+    return project;
+  };
+  for (const card of cards) if (card.repo_root) add(card.repo_root, basename(card.repo_root));
+  for (const workspace of workspaces) if (workspace.worktree && !workspace.worktree.is_linked_worktree) add(workspace.worktree.repo_root, workspace.label || workspace.worktree.repo_name, workspace.workspace_id, true);
+  const configs = new Map<string, ProjectConfig>();
+  for (const [name, value] of Object.entries(config.projects)) { const project = add(value.path, name, null, true); project.testflight = value.testflight ?? false; configs.set(project.key, value); }
+  const services = options.services ?? serviceDeps;
+  const [listeners, served] = [...projects.values()].some((project) => !project.missing) ? await Promise.all([services.scan().catch(() => []), services.served().catch(() => [])]) : [[], []];
+  const priority: Record<string, number> = { needs_input: 5, stuck: 4, review: 3, limit: 2, working: 1 };
+  const pending: { project: KanbanProjectStatus; service: ServiceConfig; listener?: (typeof listeners)[number] }[] = [];
+  await mapCards([...projects.values()], async (project) => {
+    const workspaceIds = new Set(workspaces.filter((workspace) => workspace.worktree && !workspace.worktree.is_linked_worktree && projectKey(workspace.worktree.repo_root) === project.key).map((workspace) => workspace.workspace_id));
+    const own = entries.filter(({ card }) => (card.repo_root && projectKey(card.repo_root) === project.key) || (card.source_workspace_id && workspaceIds.has(card.source_workspace_id)));
+    project.card_ids = own.map(({ card }) => card.id);
+    for (const entry of own) {
+      if (entry.state === "needs_input" || entry.state === "stuck") project.counts.attention++;
+      else if (entry.state === "working" || entry.state === "review" || entry.state === "limit") project.counts[entry.state]++;
+    }
+    project.representative_card_id = own.filter((entry) => priority[entry.state]).sort((a, b) => priority[b.state]! - priority[a.state]! || b.updated_at - a.updated_at)[0]?.card.id ?? null;
+    if (project.missing) return;
+    const declared = configs.get(project.key)?.services ?? [];
+    project.git = await projectGit(project.repo_root, configs.get(project.key)?.base_branch, deps);
+    let roots = [project.repo_root];
+    try { const result = await deps.git(project.repo_root, ["worktree", "list", "--porcelain"]); if (result.code === 0) roots = [...roots, ...result.stdout.split("\n").filter((line) => line.startsWith("worktree ")).map((line) => projectKey(line.slice(9)))]; } catch { /* main checkout remains usable */ }
+    pending.push(...declared.map((service) => ({ project, service })));
+    for (const listener of listeners) if (!declared.some((service) => service.port === listener.port) && roots.some((root) => below(projectKey(listener.cwd), root))) {
+      pending.push({ project, listener, service: { name: listener.process, command: null, description: null, port: listener.port, health_url: null, ui_url: `http://127.0.0.1:${listener.port}/`, public_url: null, error: null } });
+    }
+  });
+  const statuses = await checkServices(pending, options.local ?? false, served, services);
+  statuses.forEach((status, index) => pending[index]!.project.services.push(status));
+  return { projects: [...projects.values()], client_local: options.local ?? false, config_error: config.config_error };
+}

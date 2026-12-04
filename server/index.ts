@@ -525,7 +525,7 @@ export function createServer(
       const filesResponse = await handleFileRequest(request, url, pathname, { bridgeAuthorized, requestHost, forwarded, client, access });
       if (filesResponse) return filesResponse;
 
-      const kanbanResponse = await handleKanbanRequest(request, pathname, kanban, kanbanBoard, bunServer);
+      const kanbanResponse = await handleKanbanRequest(request, pathname, kanban, kanbanBoard, bunServer, { stateDir, local: loopback && !forwarded });
       if (kanbanResponse) return kanbanResponse;
 
       const workspaceResponse = await handleWorkspaceRequest(request, url, pathname, bunServer, broadcastAll, queueFirstMessage, () => {

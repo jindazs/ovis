@@ -263,6 +263,8 @@ const BASE: Record<string, string> = {
   // the work board's header button (App.tsx) and its title
   "Work board": "작업 보드",
   "Work board · cards wait for you": "작업 보드 · 확인을 기다리는 카드가 있습니다",
+  "Running": "실행 중",
+  "Open": "열기",
 };
 
 /** The parts KO is made of; src/lib/i18n.test.ts fails when a key is in two parts, since a spread keeps only the last. */
