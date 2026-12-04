@@ -2971,12 +2971,12 @@ none of Work's groups, counts, filter, fallback or empty-state calculation.
 
 Visible project rows show title, icon and state label, start time (Added for parking), usage-limit
 resume time, the first progress line and an Open workspace action when its pane exists. Attention
-uses the strongest badge and panel accent. Waiting to close uses a circle-check icon, done text
-and a light tint; Not started uses an empty-circle icon, dim text and an unfilled thin border.
-Panels without attention or in-progress rows use a medium accent when waiting to close, or a
-subdued accent when all rows are not started. Existing theme tokens supply all colors. Parking
-cards receive no progress or git probes; project counts and representative-card selection still
-exclude parking and done. Compact git marks and service totals stay visible; Project details
+uses the strongest badge and panel accent. Waiting to close uses a circle-check icon, notice (amber)
+text and border, and a light notice tint, distinct from Review's done color; Not started uses an
+empty-circle icon, dim text and an unfilled thin border. Panels without attention or in-progress
+rows use a medium notice accent when waiting to close, or a subdued accent when all rows are not
+started. Existing theme tokens supply all colors. Parking cards receive no progress or git
+probes; project counts and representative-card selection still exclude parking and done. Compact git marks and service totals stay visible; Project details
 holds branch, merge and service information. Other projects collapse into compact rows with last
 merge, git marks, service totals and a safe Open action; they expand initially when no projects
 have open cards, including when only closed cards exist. Panels wrap into one column on phones.
