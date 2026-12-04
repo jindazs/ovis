@@ -185,7 +185,7 @@ export interface KanbanServiceStatus {
 }
 
 export interface KanbanProjectStatus {
-  key: string; name: string; repo_root: string; missing: boolean; testflight: boolean;
+  key: string; name: string; summary: string | null; repo_root: string; missing: boolean; testflight: boolean;
   workspace_id: string | null; counts: { working: number; review: number; limit: number; attention: number };
   representative_card_id: string | null;
   /** Server-side realpath/workspace membership, shared by both dashboard views. */

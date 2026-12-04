@@ -17,15 +17,41 @@ describe("project configuration", () => {
   it("merges dispatch paths and testflight only, then overrides and validates services", () => {
     const state = temp();
     const dispatch = join(state, "dispatch.json");
-    writeFileSync(dispatch, JSON.stringify({ projects: { app: { path: state, testflight: true, base_branch: "secret", services: [{ name: "ignored" }] }, other: { path: "/missing", testflight: true } } }));
-    writeFileSync(join(state, "projects.json"), JSON.stringify({ dispatch_config: dispatch, projects: { app: { testflight: false, base_branch: "main", services: [{ name: "dev", port: 65536, ui_url: "javascript:alert(1)", health_url: "file:///etc/passwd", public_url: "https://example.test/" }, { port: 12 }] } } }));
+    writeFileSync(dispatch, JSON.stringify({ projects: { app: { path: state, testflight: true, summary: "Ignored dispatch summary", base_branch: "secret", services: [{ name: "ignored" }] }, other: { path: "/missing", testflight: true, summary: "Also ignored" } } }));
+    writeFileSync(join(state, "projects.json"), JSON.stringify({ dispatch_config: dispatch, projects: { app: { summary: " Explicit summary ", testflight: false, base_branch: "main", services: [{ name: "dev", port: 65536, ui_url: "javascript:alert(1)", health_url: "file:///etc/passwd", public_url: "https://example.test/" }, { port: 12 }] } } }));
     const result = readProjectConfig(state);
     expect(result.config_error).toBeNull();
-    expect(result.projects.app).toMatchObject({ path: state, testflight: false, base_branch: "main" });
+    expect(result.projects.app).toMatchObject({ path: state, summary: "Explicit summary", testflight: false, base_branch: "main" });
     expect(result.projects.app!.services).toHaveLength(1);
     expect(result.projects.app!.services![0]).toMatchObject({ port: null, ui_url: null, health_url: null, public_url: "https://example.test/" });
     expect(result.projects.app!.services![0]!.error).toContain("Invalid port");
     expect(result.projects.other).toEqual({ path: "/missing", testflight: true });
+  });
+  it("trims summaries, omits blanks and preserves up to 120 Unicode code points", () => {
+    const state = temp();
+    const read = (summary?: string) => {
+      writeFileSync(join(state, "projects.json"), JSON.stringify({ projects: { app: { path: state, summary } } }));
+      const result = readProjectConfig(state);
+      expect(result.config_error).toBeNull();
+      return result.projects.app!.summary;
+    };
+    expect(read("  Project context \n")).toBe("Project context");
+    expect(read()).toBeUndefined();
+    expect(read(" \t\n ")).toBeUndefined();
+    const boundary = "a".repeat(118) + "🚀🌍";
+    expect(Array.from(boundary)).toHaveLength(120);
+    expect(read(boundary)).toBe(boundary);
+    const truncated = read(boundary + "more")!;
+    expect(truncated).toBe("a".repeat(118) + "🚀…");
+    expect(Array.from(truncated)).toHaveLength(120);
+    expect(truncated.endsWith("…")).toBe(true);
+  });
+  it("rejects non-string summaries as a config_error", () => {
+    const state = temp();
+    for (const summary of [null, 42, true, [], {}]) {
+      writeFileSync(join(state, "projects.json"), JSON.stringify({ projects: { app: { path: state, summary } } }));
+      expect(readProjectConfig(state)).toEqual({ projects: {}, config_error: "Could not parse projects.json" });
+    }
   });
   it("tolerates missing, malformed and unreadable dispatch config without a 500", () => {
     const state = temp();
@@ -43,7 +69,7 @@ describe("project configuration", () => {
 it("unions canonical paths, counts states, selects priority then recency, and skips reads for missing paths", async () => {
   const state = temp(), repo = join(state, "repo"), alias = join(state, "alias");
   mkdirSync(repo); symlinkSync(repo, alias, "dir");
-  writeFileSync(join(state, "projects.json"), JSON.stringify({ projects: { Configured: { path: alias, testflight: true }, Missing: { path: join(state, "absent"), services: [{ name: "never", port: 1234 }] } } }));
+  writeFileSync(join(state, "projects.json"), JSON.stringify({ projects: { Configured: { path: alias, testflight: true, summary: " Project overview " }, Missing: { path: join(state, "absent"), services: [{ name: "never", port: 1234 }] } } }));
   const store = new KanbanStore(state);
   const states = ["working", "review", "limit", "stuck", "needs_input", "needs_input", "done", "parking"] as const;
   const entries = states.map((status, index): KanbanDashboardEntry => ({ card: { ...store.add(`Task ${index}`, "", null), repo_root: index === 5 ? null : repo, source_workspace_id: "w" }, state: status, lead: null, implementer: null, progress: null, git: null, started_at: 0, elapsed_ms: 0, updated_at: index }));
@@ -55,6 +81,8 @@ it("unions canonical paths, counts states, selects priority then recency, and sk
   const project = result.projects.find((item) => item.name === "Configured")!;
   expect(project.counts).toEqual({ working: 1, review: 1, limit: 1, attention: 3 });
   expect(project.testflight).toBe(true);
+  expect(project.summary).toBe("Project overview");
+  expect(result.projects.find((item) => item.missing)!.summary).toBeNull();
   expect(project.representative_card_id).toBe(entries[5]!.card.id);
   expect(project.card_ids).toHaveLength(8);
   expect(result.projects.find((item) => item.missing)!.services).toEqual([]);
@@ -104,6 +132,7 @@ it("keeps the board route free of project reads and returns dashboard options wi
   const remote = await (await request("/api/kanban/dashboard")).json();
   expect(remote.client_local).toBe(false);
   expect(remote.config_error).toBeNull();
+  expect(remote.projects[0].summary).toBeNull();
   expect(remote.projects[0].services[0].open).toEqual({ href: null, reason: "this_pc_only" });
   const local = await (await request("/api/kanban/dashboard", true)).json();
   expect(local.client_local).toBe(true);

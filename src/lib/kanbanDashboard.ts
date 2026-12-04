@@ -97,3 +97,5 @@ export function projectOpenLink(services: KanbanServiceStatus[]): { href: string
   for (const service of services) if (service.open.href !== null) return { href: service.open.href };
   return services.some((service) => service.open.href === null && service.open.reason === "this_pc_only") ? { localOnly: true } : null;
 }
+
+export const projectSummary = (project: Pick<KanbanProjectStatus, "summary">): string | null => project.summary?.trim() || null;

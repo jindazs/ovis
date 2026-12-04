@@ -344,6 +344,19 @@
 .kanban-project-panel h3, .kanban-project-panel .kanban-card-meta, .kanban-project-panel .field-hint { margin: 0; }
 .kanban-project-panel .kanban-card-head, .kanban-project-panel .kanban-card-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .kanban-project-panel .kanban-card-title { min-width: 0; }
+
+/* Optional dashboard project context stays compact beside project facts. */
+.kanban-project-summary {
+  font-size: var(--fs-2xs);
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  margin: 0;
+}
+.kanban-idle-row .kanban-project-summary { flex: 0 1 auto; }
+
 .kanban-project-service { display: grid; gap: var(--space-1); min-width: 0; padding-block: var(--space-2); }
 .kanban-project-service .field-hint { font-size: var(--fs-2xs); }
 .kanban-service-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); min-width: 0; }

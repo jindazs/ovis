@@ -36,6 +36,7 @@ Put this optional `projects.json` in Ovis's state directory (`OVIS_STATE_DIR` wh
   "projects": {
     "ovis": {
       "path": "~/projects/ovis",
+      "summary": "Browser dashboard for herdr workspaces",
       "base_branch": "main",
       "testflight": false,
       "services": [
@@ -62,6 +63,7 @@ Put this optional `projects.json` in Ovis's state directory (`OVIS_STATE_DIR` wh
 | `dispatch_config` | Optional kanban-dispatch config path; `~` expands to the home directory. Only each project's `path` and `testflight` are imported. |
 | `projects` | Project names mapped to configuration. Entries override or extend imported entries by name. |
 | `path` | Main repository checkout path; required unless inherited. `~` expands here too. |
+| `summary` | Optional string, trimmed; empty means none. Over 120 Unicode code points is truncated to the first 119 plus "…". Non-string values cause `config_error`. Not imported from `dispatch_config`. |
 | `base_branch` | Optional branch for the last-merge line. Defaults to origin's default branch, main, master, then current branch. |
 | `testflight` | Boolean badge; defaults to false. |
 | `services` | Optional declared services; this array replaces an inherited array. |

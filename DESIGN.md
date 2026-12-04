@@ -2980,6 +2980,9 @@ probes; project counts and representative-card selection still exclude parking a
 holds branch, merge and service information. Other projects collapse into compact rows with last
 merge, git marks, service totals and a safe Open action; they expand initially when no projects
 have open cards, including when only closed cards exist. Panels wrap into one column on phones.
+The optional summary from `projects.json` appears as one small muted line under the panel name
+and after the name in Other projects, cut with an ellipsis and with the full text in the title
+attribute. It is omitted when absent.
 
 Optional [project declarations](docs/work-board-projects.md) add service names, display-only commands,
 ports, health URLs and UI URLs. Read-only listener discovery adds services from a repository or its

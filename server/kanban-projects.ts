@@ -8,11 +8,16 @@ import type { KanbanDeps } from "./kanban.ts";
 import { mapCards } from "./kanban-concurrency.ts";
 import { below, checkServices, httpUrl, serviceDeps, type ServiceConfig, type ServiceDeps } from "./kanban-services.ts";
 
-interface ProjectConfig { path: string; base_branch?: string; testflight?: boolean; services?: ServiceConfig[] }
+interface ProjectConfig { path: string; summary?: string; base_branch?: string; testflight?: boolean; services?: ServiceConfig[] }
 export interface ProjectOptions { stateDir?: string; local?: boolean; services?: ServiceDeps }
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 const expand = (path: string) => path === "~" ? homedir() : path.startsWith("~/") ? join(homedir(), path.slice(2)) : path;
 export const projectKey = (path: string): string => { try { return realpathSync(path); } catch { return path; } };
+
+const normalizeSummary = (summary: string): string | undefined => {
+  const points = Array.from(summary.trim());
+  return points.length > 120 ? points.slice(0, 119).join("") + "…" : points.join("") || undefined;
+};
 
 export function readProjectConfig(stateDir?: string): { projects: Record<string, ProjectConfig>; config_error: string | null } {
   if (!stateDir || !existsSync(join(stateDir, "projects.json"))) return { projects: {}, config_error: null };
@@ -32,6 +37,7 @@ export function readProjectConfig(stateDir?: string): { projects: Record<string,
     }
     for (const [name, value] of Object.entries(config.projects ?? {})) {
       if (!object(value) || (value.path !== undefined && typeof value.path !== "string")
+        || (value.summary !== undefined && typeof value.summary !== "string")
         || (value.base_branch !== undefined && typeof value.base_branch !== "string")
         || (value.testflight !== undefined && typeof value.testflight !== "boolean")
         || (value.services !== undefined && !Array.isArray(value.services))) throw new Error("Invalid project configuration");
@@ -48,7 +54,7 @@ export function readProjectConfig(stateDir?: string): { projects: Record<string,
         return [{ name: item.name, command: typeof item.command === "string" ? item.command : null, description: typeof item.description === "string" ? item.description : null,
           port, health_url, ui_url, public_url, error: errors.join("; ") || null }];
       }) : previous?.services;
-      projects[name] = { ...previous, path, ...(typeof value.testflight === "boolean" ? { testflight: value.testflight } : {}), ...(typeof value.base_branch === "string" ? { base_branch: value.base_branch } : {}), services };
+      projects[name] = { ...previous, path, ...(typeof value.summary === "string" ? { summary: normalizeSummary(value.summary) } : {}), ...(typeof value.testflight === "boolean" ? { testflight: value.testflight } : {}), ...(typeof value.base_branch === "string" ? { base_branch: value.base_branch } : {}), services };
     }
     return { projects, config_error };
   } catch { return { projects: {}, config_error: "Could not parse projects.json" }; }
@@ -74,7 +80,7 @@ export async function projectDashboard(cards: KanbanCard[], entries: KanbanDashb
   const add = (path: string, name: string, workspace: string | null = null, override = false) => {
     const key = projectKey(path);
     let project = projects.get(key);
-    if (!project) { project = { key, name, repo_root: key, missing: !existsSync(path), testflight: false, workspace_id: workspace, counts: { working: 0, review: 0, limit: 0, attention: 0 }, representative_card_id: null, card_ids: [], git: null, services: [] }; projects.set(key, project); }
+    if (!project) { project = { key, name, summary: null, repo_root: key, missing: !existsSync(path), testflight: false, workspace_id: workspace, counts: { working: 0, review: 0, limit: 0, attention: 0 }, representative_card_id: null, card_ids: [], git: null, services: [] }; projects.set(key, project); }
     if (override) project.name = name;
     if (workspace) project.workspace_id = workspace;
     return project;
@@ -82,7 +88,7 @@ export async function projectDashboard(cards: KanbanCard[], entries: KanbanDashb
   for (const card of cards) if (card.repo_root) add(card.repo_root, basename(card.repo_root));
   for (const workspace of workspaces) if (workspace.worktree && !workspace.worktree.is_linked_worktree) add(workspace.worktree.repo_root, workspace.label || workspace.worktree.repo_name, workspace.workspace_id, true);
   const configs = new Map<string, ProjectConfig>();
-  for (const [name, value] of Object.entries(config.projects)) { const project = add(value.path, name, null, true); project.testflight = value.testflight ?? false; configs.set(project.key, value); }
+  for (const [name, value] of Object.entries(config.projects)) { const project = add(value.path, name, null, true); project.testflight = value.testflight ?? false; project.summary = value.summary ?? null; configs.set(project.key, value); }
   const services = options.services ?? serviceDeps;
   const [listeners, served] = [...projects.values()].some((project) => !project.missing) ? await Promise.all([services.scan().catch(() => []), services.served().catch(() => [])]) : [[], []];
   const priority: Record<string, number> = { needs_input: 5, stuck: 4, review: 3, limit: 2, working: 1 };

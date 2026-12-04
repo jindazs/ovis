@@ -62,7 +62,7 @@ describe("KanbanDashboard", () => {
 
 it("defaults to active project rows with facts, details and safe Open actions", () => {
   const project: KanbanProjectStatus = {
-    key: "/project", name: "Project", repo_root: "/project", missing: false, testflight: true, workspace_id: "w",
+    key: "/project", name: "Project", summary: "Project context", repo_root: "/project", missing: false, testflight: true, workspace_id: "w",
     counts: { working: 2, review: 1, limit: 3, attention: 1 }, representative_card_id: "c", card_ids: ["c"],
     git: { branch: "main", dirty: true, upstream: "origin/main", ahead: 2, base_branch: "main", last_merge_at: 1000, last_merge_subject: "Merge project work" },
     services: [
@@ -72,6 +72,8 @@ it("defaults to active project rows with facts, details and safe Open actions", 
   };
   const html = render([entry()], undefined, [project], null);
   for (const text of ["Project", "TestFlight", "Active projects", "Started 45m ago", "Project details", "Uncommitted", "1/2 running", "Open workspace", "Ship dashboard", "main", "uncommitted changes", "2 unpushed", "Last merge: main", "Merge project work", "<time", "Running", "Stopped", "Detected", "Checked", "Dev server", "Local API", 'href="https://dev.example.test/ui"', 'target="_blank"', 'rel="noopener noreferrer"', "disabled", "Opens on this PC only", "Invalid port"]) expect(html).toContain(text);
+  expect(html).toContain('<p class="kanban-project-summary" title="Project context">Project context</p>');
+  expect(render([entry()], null, [{ ...project, summary: null }], null)).not.toContain('class="kanban-project-summary"');
   expect(html).not.toContain("Dispatcher requests only");
   expect(html).toContain('class="kanban-project-grid"');
   expect(html).not.toContain('kanban-project-counts');
@@ -87,6 +89,8 @@ it("defaults to active project rows with facts, details and safe Open actions", 
   expect(html).toContain('class="kanban-tab is-selected" aria-pressed="true">Projects</button>');
   expect(html).toContain('class="kanban-tab" aria-pressed="false">Work</button>');
   const idle = render([], null, [project], null);
+  expect(idle).toContain('<strong>Project</strong><span class="kanban-project-summary" title="Project context">Project context</span>');
+  expect(render([], null, [{ ...project, summary: "  " }], null)).not.toContain('class="kanban-project-summary"');
   for (const text of ['Other projects (1)', 'No projects with open cards', 'class="kanban-idle-row"', '1/2 running', '2 unpushed', 'href="https://dev.example.test/ui"', 'target="_blank"', 'rel="noopener noreferrer"', '<time', 'open=""']) expect(idle).toContain(text);
   const mergeDate = new Date(project.git!.last_merge_at!).toLocaleDateString(undefined, { month: "short", day: "numeric" });
   expect(idle).toContain(`<time dateTime="${new Date(project.git!.last_merge_at!).toISOString()}">Merged ${mergeDate}</time>`);
@@ -111,7 +115,7 @@ it("defaults to active project rows with facts, details and safe Open actions", 
 
 
 it("shows open-card badges and panel accents only in Projects, keeping Work unchanged", () => {
-  const project = { key: "P", name: "Project", card_ids: ["c"], services: [] } as unknown as KanbanProjectStatus;
+  const project = { key: "P", name: "Project", summary: null, card_ids: ["c"], services: [] } as unknown as KanbanProjectStatus;
   const parking = entry({ state: "parking", progress: null, git: null, card: { ...entry().card, title: "Unstarted task", column: "parking", pane_id: null, origin: "dispatcher" } });
   const parked = render([parking], null, [project], "projects");
   for (const text of ["Not started", "Added 45m ago", "kanban-state is-parking", "kanban-project-panel is-not-started"]) expect(parked).toContain(text);

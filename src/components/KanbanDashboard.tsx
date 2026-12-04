@@ -5,7 +5,7 @@ import type { KanbanDashboard as Dashboard, KanbanDashboardState, KanbanDashboar
 import type { SessionSnapshot } from "../../shared/protocol.ts";
 import { useT } from "../lib/i18n.ts";
 import { agentLabel } from "../lib/kanban.ts";
-import { DASHBOARD_GROUPS, entryProject, filterByOrigin, formatElapsed, groupEntries, progressSummary, titleWithoutProject, splitProjects, serviceTally, projectOpenLink, type ActiveProject, type ActiveRow, type DashboardGroup } from "../lib/kanbanDashboard.ts";
+import { DASHBOARD_GROUPS, entryProject, filterByOrigin, formatElapsed, groupEntries, progressSummary, titleWithoutProject, splitProjects, serviceTally, projectOpenLink, projectSummary, type ActiveProject, type ActiveRow, type DashboardGroup } from "../lib/kanbanDashboard.ts";
 
 const GROUP_LABEL: Record<DashboardGroup, string> = {
   attention: "Needs attention",
@@ -143,11 +143,13 @@ function ActiveWorkRow({ row, snapshot, onOpenPane }: Pick<RowProps, "snapshot" 
 function ActiveProjectPanel({ active, snapshot, onOpenPane }: Pick<RowProps, "snapshot" | "onOpenPane"> & { active: ActiveProject }) {
   const t = useT();
   const { project, rows, attention, inProgress, waitingClose } = active;
+  const summary = projectSummary(project);
   const git = project.git;
   const gitParts = git ? [git.branch, git.dirty ? t("uncommitted changes") : null,
     !git.upstream ? t("No upstream") : git.ahead !== null && git.ahead > 0 ? t("{n} unpushed", { n: git.ahead }) : null].filter(Boolean) : [];
   return <section className={`kanban-card kanban-project-panel${attention > 0 ? " is-attention" : inProgress > 0 ? "" : waitingClose > 0 ? " is-waiting-close" : " is-not-started"}`} aria-label={project.name}>
     <div className="kanban-card-head"><h3 className="kanban-card-title">{project.name}</h3>{project.testflight && <span className="pill">{t("TestFlight")}</span>}</div>
+    {summary !== null && <p className="kanban-project-summary" title={summary}>{summary}</p>}
     {project.missing && <p className="field-hint">{t("Project path missing")}</p>}
     <ProjectFacts project={project} />
     <ul className="kanban-list kanban-active-rows">{rows.map((row) => <ActiveWorkRow key={row.entry.card.id} row={row} snapshot={snapshot} onOpenPane={onOpenPane} />)}</ul>
@@ -163,10 +165,12 @@ function ActiveProjectPanel({ active, snapshot, onOpenPane }: Pick<RowProps, "sn
 
 function IdleProjectRow({ project }: { project: KanbanProjectStatus }) {
   const t = useT();
+  const summary = projectSummary(project);
   const open = projectOpenLink(project.services);
   const merged = project.git?.last_merge_at;
   return <li className="kanban-idle-row">
     <strong>{project.name}</strong>
+    {summary !== null && <span className="kanban-project-summary" title={summary}>{summary}</span>}
     {merged != null && <time dateTime={new Date(merged).toISOString()}>{t("Merged {date}", { date: new Date(merged).toLocaleDateString(undefined, { month: "short", day: "numeric" }) })}</time>}
     <ProjectFacts project={project} />
     {project.missing && <span>{t("Path missing")}</span>}
