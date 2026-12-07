@@ -3,10 +3,13 @@
 .home-screen.is-tabs { grid-template-rows: minmax(0, 1fr) auto; }
 .home-screen [hidden] { display: none; }
 .home-dashboard-pane, .home-chat-pane { min-width: 0; min-height: 0; overflow: hidden; }
-.home-dashboard { height: 100%; overflow: auto; padding: var(--space-3); }
+.home-dashboard { height: 100%; overflow: auto; padding: var(--space-1) var(--space-2); }
 .home-pane-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); padding: var(--space-2) 0; flex-wrap: wrap; }
 .home-pane-head h2 { font-size: var(--fs-md); margin: 0; }
 .home-pane-head > span { font-size: var(--fs-sm); color: var(--text-dim); }
+.home-dashboard > .home-pane-head { flex-wrap: nowrap; padding: 0; margin-bottom: var(--space-1); }
+.home-pane-head > .home-usage { flex: 1; min-width: 0; }
+.home-pane-head > .icon-button { flex-shrink: 0; margin-left: auto; min-width: 40px; min-height: 40px; }
 .home-divider { cursor: col-resize; touch-action: none; background: var(--border); }
 .home-divider:hover, .home-divider:focus-visible { background: var(--accent); outline: none; }
 .home-projects { width: 100%; table-layout: fixed; border-collapse: collapse; }
@@ -34,8 +37,8 @@
 .home-approval-actions svg, .home-composer svg { width: 16px; height: 16px; }
 .home-idle { margin-top: var(--space-3); }
 .home-idle > summary { cursor: pointer; padding: var(--space-2); color: var(--text-dim); }
-.home-usage { border: var(--hairline) solid var(--border); border-radius: var(--radius-md); padding: var(--space-2); margin: var(--space-2) 0; }
-.home-usage .kanban-project-grid { display: flex; flex-wrap: wrap; gap: var(--space-3); }
+.home-usage { border: var(--hairline) solid var(--border); border-radius: var(--radius-md); padding: var(--space-2); margin: 0; }
+.home-usage .kanban-project-grid { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .home-usage .home-usage-warning { color: var(--notice); }
 .home-usage .home-usage-danger { color: var(--status-blocked); }
 .home-chat { height: 100%; display: flex; flex-direction: column; min-height: 0; padding: var(--space-3); }
@@ -49,13 +52,13 @@
 .home-composer { display: flex; flex-direction: column; align-items: flex-end; gap: var(--space-2); padding-top: var(--space-2); }
 .home-composer-input { display: flex; align-items: flex-end; gap: var(--space-2); width: 100%; }
 .home-composer textarea { flex: 1; min-width: 0; resize: vertical; max-height: 30dvh; border: var(--hairline) solid var(--border-input); border-radius: var(--radius-md); padding: var(--space-2); font: inherit; color: var(--text); background: var(--bg-input); }
-.home-switcher { display: flex; gap: var(--space-1); border-top: var(--hairline) solid var(--border); padding: var(--space-2); padding-bottom: max(var(--space-2), env(safe-area-inset-bottom)); background: var(--bg-panel); }
-.home-switcher button { flex: 1; display: flex; justify-content: center; align-items: center; gap: var(--space-2); min-height: var(--touch-target); border: 0; border-radius: var(--radius-md); background: transparent; color: var(--text-dim); font: inherit; cursor: pointer; }
+.home-switcher { display: flex; gap: var(--space-1); border-top: var(--hairline) solid var(--border); padding: var(--space-1) var(--space-2) max(var(--space-1), env(safe-area-inset-bottom, 0px)); background: var(--bg-panel); }
+.home-switcher button { flex: 1; display: flex; justify-content: center; align-items: center; gap: var(--space-2); min-height: 36px; border: 0; border-radius: var(--radius-md); background: transparent; color: var(--text-dim); font: inherit; cursor: pointer; }
 .home-switcher button[aria-pressed="true"] { background: var(--accent-tint); color: var(--accent); }
 .home-unread { width: var(--space-2); height: var(--space-2); border-radius: 50%; background: var(--status-working); }
 .home-heading { font-size: var(--fs-md); margin: 0; }
 
-.home-usage .kanban-usage-account { border: 0; padding: 0; }
+.home-usage .kanban-usage-account { flex: 1 1 200px; min-width: 0; border: 0; padding: 0; }
 @media (pointer: coarse) { .home-composer textarea { font-size: var(--fs-input); } }
 
 .home-composer.is-dropping { outline: var(--hairline) solid var(--accent); background: var(--bg-input); }

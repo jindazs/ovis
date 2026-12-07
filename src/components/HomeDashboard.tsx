@@ -1,4 +1,4 @@
-import { Check, Circle, CircleCheck, CirclePause, OctagonAlert, ShieldCheck } from "lucide-react";
+import { Check, Circle, CircleCheck, CirclePause, OctagonAlert, RefreshCw, ShieldCheck } from "lucide-react";
 import type { KanbanDashboard, KanbanDashboardEntry } from "../../shared/kanban.ts";
 import { buildHomeRows, type HomeMark, type HomeRow } from "../lib/home.ts";
 import { useLocale, useT } from "../lib/i18n.ts";
@@ -31,8 +31,7 @@ export function HomeDashboard({ dashboard, error, sending, canSend, onProject, o
       {(project.recent_closed?.length ?? 0) > 0 && <div className="home-recent">{(project.recent_closed ?? []).map((card) => <div key={card.id}>{t("Recent")}: {card.title} · <time dateTime={new Date(card.closed_at).toISOString()}>{new Date(card.closed_at).toLocaleDateString(locale, { month: "short", day: "numeric" })}</time></div>)}</div>}
     </td></tr>)}</tbody></table>;
   return <section className="home-dashboard" aria-label={t("Dashboard")}>
-    <div className="home-pane-head"><h2>{t("Dashboard")}</h2><button type="button" className="btn" onClick={onReload}>{t("Refresh")}</button></div>
-    <DashboardUsage compact />
+    <div className="home-pane-head"><DashboardUsage compact /><button type="button" className="icon-button" aria-label={t("Refresh")} title={t("Refresh")} onClick={onReload}><RefreshCw aria-hidden="true" /></button></div>
     {error && <p role="alert">{error}</p>}
     {!dashboard && !error && <p>{t("Loading…")}</p>}
     {dashboard?.config_error && <p role="alert">{dashboard.config_error}</p>}

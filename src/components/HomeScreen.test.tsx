@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
 import { act, createElement, useRef } from "react";
 import type { DispatcherInfo, KanbanDashboard, KanbanDashboardEntry } from "../../shared/kanban.ts";
@@ -130,6 +131,30 @@ describe("Home screen", () => {
     return page;
   }
   const dashboard = (dispatcher = info): KanbanDashboard => ({ dispatcher, entries: [], projects: [], config_error: null, client_local: false, generated_at: 0 });
+  it("keeps the Dashboard section label and exposes icon-only Refresh without a heading row", async () => {
+    const page = screen(dashboard());
+    const reload = spyOn(api, "fetchKanbanDashboard");
+    await page.render(createElement(SettingsProvider, { children: createElement(HomeScreen, { socket: fakeSocket(), snapshot: null, onBoard() {}, onOpenPane() {} }) }));
+    expect(page.one(".home-dashboard").getAttribute("aria-label")).toBe("Dashboard");
+    expect(page.container.querySelector(".home-dashboard .home-pane-head h2")).toBeNull();
+    const refresh = page.one<HTMLButtonElement>('.home-pane-head button[aria-label="Refresh"]');
+    expect(refresh.title).toBe("Refresh");
+    expect(refresh.classList.contains("icon-button")).toBe(true);
+    expect(refresh.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
+    expect(refresh.textContent).toBe("");
+    const calls = reload.mock.calls.length;
+    await act(async () => { refresh.click(); });
+    expect(reload.mock.calls.length).toBe(calls + 1);
+  });
+  it("reserves the bottom safe area once and keeps Home tabs compact", () => {
+    const css = readFileSync(new URL("./HomeScreen.css", import.meta.url), "utf8");
+    const strip = css.match(/\.home-switcher \{([^}]+)\}/)![1]!;
+    const button = css.match(/\.home-switcher button \{([^}]+)\}/)![1]!;
+    expect(strip).toContain("padding: var(--space-1) var(--space-2) max(var(--space-1), env(safe-area-inset-bottom, 0px))");
+    expect(strip).not.toContain("padding-bottom");
+    expect(button).not.toContain("--touch-target");
+    expect(button).toContain("min-height: 36px");
+  });
   it("shows explicit chat requests, submits their body and dismisses that answer", async () => {
     const page = screen(dashboard()), socket = fakeSocket();
     const request = "RawPrep のカード 6af8bb06 をマージしてよいですか";
