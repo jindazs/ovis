@@ -432,6 +432,38 @@ describe("usage API", () => {
     } finally { app.stop(); rmSync(usageState, { recursive: true, force: true }); }
   });
 
+  it("returns Claude reset credits from one request without exposing its token or private block", async () => {
+    const usageState = mkdtempSync(join(tmpdir(), "herdr-claude-contract-"));
+    const token = "claude-contract-secret";
+    mkdirSync(join(usageState, ".claude"));
+    writeFileSync(join(usageState, ".claude", ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: token } }));
+    const urls: string[] = [];
+    const usage = new UsageService({
+      home: usageState, env: {}, platform: "linux", now: () => Date.parse("2026-10-06T00:00:00Z"),
+      keychain: async () => ({ status: "missing" }), run: async () => null,
+      fetch: async (url, init) => {
+        urls.push(url);
+        expect(new Headers(init.headers).get("authorization")).toBe(`Bearer ${token}`);
+        return Response.json({
+          five_hour: { utilization: 12 },
+          cedar_ember: { eligible: true, private_extra: "private-marker", grants: [{ id: "gift", resets_left: 2, clears: ["weekly"], label: "Gift", usable_now: true, ends_at: "2026-11-01T00:00:00Z" }] },
+        });
+      },
+    }, USAGE_PROVIDERS.filter((provider) => provider.id === "claude"));
+    const app = createServer({ port: 0, stateDir: usageState, usage });
+    try {
+      const response = await fetch(`http://localhost:${app.port}/api/usage`);
+      expect(response.status).toBe(200);
+      const body = await response.text();
+      for (const secret of [token, usageState, "cedar_ember", "private-marker"]) expect(body).not.toContain(secret);
+      expect((JSON.parse(body) as UsageReport).providers).toMatchObject([{
+        id: "claude", problem: null, windows: [{ used_percent: 12 }],
+        resets: { available: 2, credits: [{ type: "weekly", title: "Gift", status: "usable", expires_at: "2026-11-01T00:00:00.000Z" }] },
+      }]);
+      expect(urls).toEqual(["https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1"]);
+    } finally { app.stop(); rmSync(usageState, { recursive: true, force: true }); }
+  });
+
   it("returns OpenCode Go windows without exposing its credential", async () => {
     const usageState = mkdtempSync(join(tmpdir(), "herdr-opencode-contract-"));
     const token = "oc_sk_contract_only";

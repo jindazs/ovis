@@ -141,7 +141,7 @@ it("shows open-card badges and panel accents only in Projects, keeping Work unch
   expect(closed).toContain('class="kanban-idle-projects" open=""');
 });
 
-it("shows Codex reset counts, none and unknown, but Claude always unknown in both views", () => {
+it("shows Codex and Claude reset counts, none and unknown in both views", () => {
   const account: ProviderUsage = { id: "codex", key: "codex", account: "me@example.com", plan: null, windows: [{ kind: "session", scope: null, used_percent: 12, resets_at: null, starts_at: null }], problem: null, checked_at: null };
   const spy = spyOn(usageLib, "useUsage");
   try {
@@ -152,12 +152,15 @@ it("shows Codex reset counts, none and unknown, but Claude always unknown in bot
         expect(html).toContain('aria-label="Usage"');
         expect(html).toContain("Codex · me@example.com");
         expect(html).toContain("Claude · me@example.com");
-        expect(html).toContain("Reset credits: unknown");
         expect(html).toContain("Session · 12%");
-        if (resets?.available === 0) expect(html).toContain("Reset credits: none");
+        if (resets?.available === 0) {
+          expect(html).toContain("Reset credits: none");
+          expect(html.match(/Reset credits: none/g)).toHaveLength(2);
+        }
         else if (resets?.available === 2) {
           const expiry = resets.credits[0]?.expires_at;
           expect(html).toContain(`Reset credits: 2 available · expires ${expiry ? new Date(expiry).toLocaleString() : "unknown"}`);
+          expect(html.match(/Reset credits: 2 available/g)).toHaveLength(2);
           if (expiry) expect(html).toContain(`Referral · weekly · expires ${new Date(expiry).toLocaleString()}`);
         } else expect(html.match(/Reset credits: unknown/g)).toHaveLength(2);
       }

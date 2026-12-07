@@ -298,6 +298,36 @@ function claudeWindow(value: unknown, kind: UsageWindow["kind"], scope: string |
   return used === null ? null : { kind, scope, used_percent: percent(used), resets_at: resetsAt, starts_at: startOf(resetsAt, seconds) };
 }
 
+/** Private Claude Code reset grants; a changed shape must never fail the usage windows. */
+function claudeResets(value: unknown, now = Date.now()): UsageResets | null {
+  try {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+    const block = value as Json;
+    if (typeof block["eligible"] !== "boolean") return null;
+    if (!block["eligible"]) return block["ineligible_reason"] === "no_grant" ? { available: 0, credits: [] } : null;
+    if (!Array.isArray(block["grants"])) return null;
+    const integer = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+    let available = 0;
+    const credits: UsageResets["credits"][number][] = [];
+    for (const item of block["grants"]) {
+      const grant = record(item);
+      if (typeof grant["id"] !== "string" || !/^[a-z0-9_-]{1,40}$/.test(grant["id"]) || !integer(grant["resets_left"]) ||
+          (grant["resets_total"] !== undefined && !integer(grant["resets_total"]))) continue;
+      const expiresAt = isoTime(grant["ends_at"]);
+      const paused = grant["paused"] === true;
+      const expired = expiresAt !== null && Date.parse(expiresAt) < now;
+      if (!paused && !expired) available += grant["resets_left"];
+      const clears = Array.isArray(grant["clears"]) ? grant["clears"].filter((item): item is string => typeof item === "string").join(", ") : "";
+      credits.push({
+        type: clears || null, title: text(grant["label"]),
+        status: paused ? "paused" : expired ? "expired" : grant["usable_now"] === true ? "usable" : grant["use_requires_limit"] === true ? "at_limit_only" : "unavailable",
+        expires_at: expiresAt,
+      });
+    }
+    return Number.isSafeInteger(available) ? { available, credits } : null;
+  } catch { return null; }
+}
+
 const claude: UsageProvider = {
   id: "claude",
   async signIns(ctx) {
@@ -311,7 +341,7 @@ const claude: UsageProvider = {
     return found.flat();
   },
   async read(ctx, signIn) {
-    const body = await requestJson(ctx, "https://api.anthropic.com/api/oauth/usage", {
+    const body = await requestJson(ctx, "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1", {
       headers: { authorization: `Bearer ${signIn.token}`, accept: "application/json", "anthropic-beta": "oauth-2025-04-20", "user-agent": USER_AGENT },
     });
     const windows = [
@@ -327,7 +357,7 @@ const claude: UsageProvider = {
       if (limit["kind"] !== "weekly_scoped" || !model || used === null || windows.some((window) => window.scope === model)) continue;
       windows.push({ kind: "week", scope: model, used_percent: percent(used), resets_at: isoTime(limit["resets_at"]), starts_at: null });
     }
-    return { plan: null, windows };
+    return { plan: null, windows, resets: claudeResets(body["cedar_ember"], ctx.now()) };
   },
 };
 

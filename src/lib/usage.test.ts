@@ -101,15 +101,22 @@ describe("reset credits", () => {
     expect(resetCreditsSummary({ ...codex, resets: { available: 0, credits: [] } })).toEqual({ state: "none" });
     expect(resetCreditsSummary({ ...codex, resets: { available: 2, credits: [] } })).toEqual({ state: "some", count: 2, earliest: null });
   });
+  it("summarizes Claude counts as some, none or unknown", () => {
+    const claude = provider("claude", []);
+    expect(resetCreditsSummary(claude)).toEqual({ state: "unknown" });
+    expect(resetCreditsSummary({ ...claude, resets: null })).toEqual({ state: "unknown" });
+    expect(resetCreditsSummary({ ...claude, resets: { available: 0, credits: [] } })).toEqual({ state: "none" });
+    expect(resetCreditsSummary({ ...claude, resets: { available: 3, credits: [] } })).toEqual({ state: "some", count: 3, earliest: null });
+  });
   it("takes the soonest eligible expiry without changing the reported count", () => {
     const credits = [
       { type: null, title: null, status: null, expires_at: null },
       { type: "weekly", title: "Referral", status: "available", expires_at: "2026-12-10T00:00:00Z" },
-      ...["used", "expired", "CONSUMED", "redeemed"].map((status) => ({ type: null, title: null, status, expires_at: "2026-01-01T00:00:00Z" })),
+      ...["used", "expired", "CONSUMED", "redeemed", "paused"].map((status) => ({ type: null, title: null, status, expires_at: "2026-01-01T00:00:00Z" })),
       { type: null, title: null, status: "new-status", expires_at: "2026-12-09T01:00:00+02:00" },
     ];
     const resets = { available: 7, credits };
     expect(resetCreditsSummary({ ...codex, resets })).toEqual({ state: "some", count: 7, earliest: "2026-12-09T01:00:00+02:00" });
-    expect(resetCreditsSummary({ ...provider("claude", []), resets })).toEqual({ state: "unknown" });
+    expect(resetCreditsSummary({ ...provider("claude", []), resets })).toEqual({ state: "some", count: 7, earliest: "2026-12-09T01:00:00+02:00" });
   });
 });

@@ -171,10 +171,64 @@ describe("providers", () => {
     expect(requests.filter((request) => request.url === CODEX_USAGE)).toHaveLength(2);
   });
 
+  it("reads Claude reset grants in the single usage request, excluding paused and expired counts", async () => {
+    write(join(home, ".claude", ".credentials.json"), { claudeAiOauth: { accessToken: "claude-secret", expiresAt: NOW + HOUR } });
+    const future = new Date(NOW + HOUR).toISOString();
+    const past = new Date(NOW - HOUR).toISOString();
+    replies.set("https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1", { body: {
+      five_hour: { utilization: 42 },
+      cedar_ember: { eligible: true, grants: [
+        { id: "usable", resets_left: 2, resets_total: 3, clears: ["session", "week"], label: " Gift ", usable_now: true, use_requires_limit: true, ends_at: future },
+        { id: "limit-only", resets_left: 3, use_requires_limit: true, ends_at: NOW / 1000 + 2 * HOUR / 1000 },
+        { id: "unknown_expiry", resets_left: 1, ends_at: "invalid" },
+        { id: "paused", resets_left: 8, paused: true, usable_now: true, ends_at: past },
+        { id: "expired", resets_left: 9, usable_now: true, ends_at: past },
+        { id: "boundary", resets_left: 1, ends_at: NOW },
+        { id: "missing-left" },
+        { id: "bad-total", resets_left: 1, resets_total: -1 },
+        ...[-1, 1.5, "2", Number.MAX_SAFE_INTEGER + 1].map((resets_left) => ({ id: "bad-count", resets_left })),
+        ...["UPPER", "bad id", "x".repeat(41), ""].map((id) => ({ id, resets_left: 100 })),
+      ] },
+    } });
+    const usage = (await new UsageService(context(), only("claude")).report()).providers[0]!;
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.url).toBe("https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1");
+    expect(usage.problem).toBeNull();
+    expect(usage.resets).toEqual({ available: 7, credits: [
+      { type: "session, week", title: "Gift", status: "usable", expires_at: future },
+      { type: null, title: null, status: "at_limit_only", expires_at: new Date(NOW + 2 * HOUR).toISOString() },
+      { type: null, title: null, status: "unavailable", expires_at: null },
+      { type: null, title: null, status: "paused", expires_at: past },
+      { type: null, title: null, status: "expired", expires_at: past },
+      { type: null, title: null, status: "unavailable", expires_at: new Date(NOW).toISOString() },
+    ] });
+    expect(JSON.stringify(usage)).not.toContain("claude-secret");
+    expect(usage).not.toHaveProperty("cedar_ember");
+  });
+
+  it("keeps Claude windows intact when the private reset block is missing or malformed", async () => {
+    write(join(home, ".claude", ".credentials.json"), { claudeAiOauth: { accessToken: "k", expiresAt: NOW + HOUR } });
+    for (const [block, expected] of [
+      [undefined, null], [null, null], [[], null], ["bad", null],
+      [{ eligible: "true", grants: [] }, null],
+      [{ eligible: true, grants: {} }, null],
+      [{ eligible: false, ineligible_reason: "no_grant" }, { available: 0, credits: [] }],
+      [{ eligible: false, ineligible_reason: "tier" }, null],
+      [{ eligible: true, grants: [{ id: "bad-date", resets_left: 1, ends_at: 1e100 }] }, null],
+      [{ eligible: true, grants: [{ id: "missing-left" }, { id: "kept", resets_left: 2 }] }, { available: 2, credits: [{ type: null, title: null, status: "unavailable", expires_at: null }] }],
+    ] as const) {
+      replies.set("https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1", { body: { five_hour: { utilization: 42 }, cedar_ember: block } });
+      const usage = (await new UsageService(context(), only("claude")).report()).providers[0]!;
+      expect(usage.resets).toEqual(expected);
+      expect(usage.problem).toBeNull();
+      expect(usage.windows).toEqual([{ kind: "session", scope: null, used_percent: 42, resets_at: null, starts_at: null }]);
+    }
+  });
+
   it("prefers the Claude keychain item on macOS and reads the scoped weekly limits", async () => {
     keychain.set("Claude Code-credentials|me", { status: "found", value: JSON.stringify({ claudeAiOauth: { accessToken: "k", expiresAt: NOW + HOUR, subscriptionType: "max" } }) });
     write(join(home, ".claude", ".credentials.json"), { claudeAiOauth: { accessToken: "file", expiresAt: NOW + HOUR } });
-    replies.set("https://api.anthropic.com/api/oauth/usage", { body: {
+    replies.set("https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1", { body: {
       five_hour: { utilization: 42, resets_at: "2026-09-29T14:00:00.000Z" },
       seven_day: { utilization: 63.44, resets_at: "2026-10-03T00:00:00Z" },
       seven_day_opus: null,
@@ -183,7 +237,7 @@ describe("providers", () => {
     const [usage] = (await new UsageService(context("darwin"), only("claude")).report()).providers;
     expect((requests[0]!.init.headers as Record<string, string>)["authorization"]).toBe("Bearer k");
     expect(usage!.plan).toBe("max");
-    expect(usage).not.toHaveProperty("resets");
+    expect(usage!.resets).toBeNull();
     expect(requests).toHaveLength(1);
     expect(usage!.windows).toEqual([
       { kind: "session", scope: null, used_percent: 42, resets_at: "2026-09-29T14:00:00.000Z", starts_at: "2026-09-29T09:00:00.000Z" },
@@ -194,7 +248,7 @@ describe("providers", () => {
 
   it("reads Claude's other per-model weekly limits from `limits`, after the flat fields", async () => {
     keychain.set("Claude Code-credentials|me", { status: "found", value: JSON.stringify({ claudeAiOauth: { accessToken: "k", expiresAt: NOW + HOUR, subscriptionType: "max" } }) });
-    replies.set("https://api.anthropic.com/api/oauth/usage", { body: {
+    replies.set("https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1", { body: {
       five_hour: { utilization: 42, resets_at: "2026-09-29T14:00:00.000Z" },
       seven_day_sonnet: { utilization: 5, resets_at: null },
       limits: [
@@ -215,7 +269,7 @@ describe("providers", () => {
   it("reads the Claude credentials file when Claude Code refreshed it but not the keychain item", async () => {
     keychain.set("Claude Code-credentials|me", { status: "found", value: JSON.stringify({ claudeAiOauth: { accessToken: "stale", expiresAt: NOW - HOUR } }) });
     write(join(home, ".claude", ".credentials.json"), { claudeAiOauth: { accessToken: "file", expiresAt: NOW + 8 * HOUR } });
-    replies.set("https://api.anthropic.com/api/oauth/usage", { body: { five_hour: { utilization: 1, resets_at: null } } });
+    replies.set("https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1", { body: { five_hour: { utilization: 1, resets_at: null } } });
     const [usage] = (await new UsageService(context("darwin"), only("claude")).report()).providers;
     expect((requests[0]!.init.headers as Record<string, string>)["authorization"]).toBe("Bearer file");
     expect(usage!.problem).toBeNull();
@@ -224,13 +278,13 @@ describe("providers", () => {
   it("keeps the Claude keychain item when the credentials file is older", async () => {
     keychain.set("Claude Code-credentials|me", { status: "found", value: JSON.stringify({ claudeAiOauth: { accessToken: "k", expiresAt: NOW + 8 * HOUR } }) });
     write(join(home, ".claude", ".credentials.json"), { claudeAiOauth: { accessToken: "old", expiresAt: NOW - HOUR } });
-    replies.set("https://api.anthropic.com/api/oauth/usage", { body: { five_hour: { utilization: 1, resets_at: null } } });
+    replies.set("https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1", { body: { five_hour: { utilization: 1, resets_at: null } } });
     await new UsageService(context("darwin"), only("claude")).report();
     expect((requests[0]!.init.headers as Record<string, string>)["authorization"]).toBe("Bearer k");
   });
 
   it("reads the later of two unexpired Claude sign-ins, and keeps a keychain item that names no expiry", async () => {
-    replies.set("https://api.anthropic.com/api/oauth/usage", { body: { five_hour: { utilization: 1, resets_at: null } } });
+    replies.set("https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1", { body: { five_hour: { utilization: 1, resets_at: null } } });
     keychain.set("Claude Code-credentials|me", { status: "found", value: JSON.stringify({ claudeAiOauth: { accessToken: "k", expiresAt: NOW + HOUR } }) });
     write(join(home, ".claude", ".credentials.json"), { claudeAiOauth: { accessToken: "file", expiresAt: NOW + 8 * HOUR } });
     await new UsageService(context("darwin"), only("claude")).report();
@@ -264,7 +318,7 @@ describe("providers", () => {
     keychain.set(`Claude Code-credentials-${createHash("sha256").update(dir).digest("hex").slice(0, 8)}|me`, { status: "found", value: credentials("work") });
     write(join(home, ".claude.json"), { oauthAccount: { accountUuid: "uuid-1", emailAddress: "me@example.com" } });
     write(join(dir, ".claude.json"), { oauthAccount: { accountUuid: "uuid-2", emailAddress: "work@example.com" } });
-    replies.set("https://api.anthropic.com/api/oauth/usage", { body: { five_hour: { utilization: 1, resets_at: null } } });
+    replies.set("https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1", { body: { five_hour: { utilization: 1, resets_at: null } } });
     const report = await new UsageService(context("darwin"), only("claude")).report();
     expect(report.providers.map((usage) => [usage.key, usage.account])).toEqual([["claude:uuid-1", "me@example.com"], ["claude:uuid-2", "work@example.com"]]);
     expect(requests.map((request) => (request.init.headers as Record<string, string>)["authorization"])).toEqual(["Bearer personal", "Bearer work"]);
@@ -272,7 +326,7 @@ describe("providers", () => {
 
   it("reads the Claude credentials file where there is no keychain", async () => {
     write(join(home, ".claude", ".credentials.json"), { claudeAiOauth: { accessToken: "file", expiresAt: NOW + HOUR } });
-    replies.set("https://api.anthropic.com/api/oauth/usage", { body: { five_hour: { utilization: 1, resets_at: null } } });
+    replies.set("https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1", { body: { five_hour: { utilization: 1, resets_at: null } } });
     await new UsageService(context("linux"), only("claude")).report();
     expect((requests[0]!.init.headers as Record<string, string>)["authorization"]).toBe("Bearer file");
   });
@@ -728,7 +782,7 @@ describe("the service", () => {
   it("runs a refresh that arrives during a plain pass after it, so a cached provider is asked again", async () => {
     signInCodex(NOW / 1000 + 24 * 3600);
     write(join(home, ".claude", ".credentials.json"), { claudeAiOauth: { accessToken: "c", expiresAt: NOW + 24 * HOUR } });
-    const CLAUDE_USAGE = "https://api.anthropic.com/api/oauth/usage";
+    const CLAUDE_USAGE = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1";
     replies.set(CODEX_USAGE, codexReply());
     replies.set(CLAUDE_USAGE, { status: 500 });
     const service = new UsageService(context(), [...only("claude"), ...only("codex")]);

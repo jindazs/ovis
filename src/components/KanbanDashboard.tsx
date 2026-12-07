@@ -121,7 +121,7 @@ function DashboardUsage() {
     <div className="kanban-project-grid">{shown.map((usage) => {
       const summary = resetCreditsSummary(usage);
       const expiry = (value: string | null) => value === null ? t("expires unknown") : t("expires {date}", { date: new Date(value).toLocaleString() });
-      const title = usage.id === "codex" ? usage.resets?.credits.map((credit) => `${[credit.title, credit.type].filter(Boolean).join(" · ")} · ${expiry(credit.expires_at)}`).join("\n") : undefined;
+      const title = (usage.id === "codex" || usage.id === "claude") ? usage.resets?.credits.map((credit) => `${[credit.title, credit.type].filter(Boolean).join(" · ")} · ${expiry(credit.expires_at)}`).join("\n") : undefined;
       return <div key={usage.key} className="kanban-usage-account">
         <strong>{usageName(usage)}</strong>
         {statusWindows(usage).map((window) => {

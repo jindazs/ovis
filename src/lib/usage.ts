@@ -44,14 +44,14 @@ export function statusWindows(usage: ProviderUsage): UsageWindow[] {
     .filter((window): window is UsageWindow => window !== undefined);
 }
 
-/** Used, consumed, redeemed or expired credits cannot supply the next expiry; other statuses stay eligible. */
+/** Used, consumed, redeemed, paused or expired credits cannot supply the next expiry; other statuses stay eligible. */
 export function resetCreditsSummary(usage: ProviderUsage): { state: "unknown" } | { state: "none" } | { state: "some"; count: number; earliest: string | null } {
-  const resets = usage.id === "codex" ? usage.resets : null;
+  const resets = (usage.id === "codex" || usage.id === "claude") ? usage.resets : null;
   const count = resets?.available;
   if (count == null || !Number.isSafeInteger(count) || count < 0) return { state: "unknown" };
   if (count === 0) return { state: "none" };
   const expiries = (resets?.credits ?? [])
-    .filter((credit) => !/^(used|consumed|redeemed|expired)$/i.test(credit.status?.trim() ?? ""))
+    .filter((credit) => !/^(used|consumed|redeemed|expired|paused)$/i.test(credit.status?.trim() ?? ""))
     .map((credit) => credit.expires_at)
     .filter((expiry): expiry is string => expiry !== null && Number.isFinite(Date.parse(expiry)))
     .sort((a, b) => Date.parse(a) - Date.parse(b));

@@ -49,7 +49,7 @@ export interface ProviderUsage {
   readonly plan: string | null;
   /** the last numbers read; kept through a later failure, which `problem` then names */
   readonly windows: readonly UsageWindow[];
-  /** Codex only: absent/null means unknown; available 0 means none. */
+  /** Codex and Claude: absent/null means unknown; available 0 means none. */
   readonly resets?: UsageResets | null;
   readonly problem: UsageProblem | null;
   /** ISO 8601 time `windows` were read; null when they never were */
