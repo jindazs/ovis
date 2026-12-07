@@ -1,6 +1,6 @@
 /**
  * Agents herdr's agent.start cannot launch (`herdr agent start --kind` lists its
- * kinds; omo and gjc are not among them). The pane's shell runs the command
+ * kinds; omo, gjc, DeepSeek Harness's dsh-tui and Command Code are not among them). The pane's shell runs the command
  * instead, and the pane's process tree, not the prompt, says when it is up.
  *
  * A Windows pane differs in three ways, each live-verified on a Windows PC (herdr 0.9.3):
@@ -11,18 +11,27 @@
  */
 import { spawn } from "node:child_process";
 import { accessSync, constants, statSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import { userInfo } from "node:os";
-import { isAbsolute } from "node:path";
-import { herdrRpc } from "./herdr/client.ts";
+import { basename, isAbsolute, join } from "node:path";
+import { HerdrError, paneProcessInfo, paneSendKeys, paneSendText } from "./herdr/client.ts";
+import { isCmdProcess } from "./agent-identity.ts";
+import { isDshProcess } from "./dsh.ts";
 import { isGjcProcess } from "./gjc-runtime.ts";
 import { isOmoProcess, omoProcessIdentity } from "./omo.ts";
 import { psQuote } from "./powershell.ts";
 import { descendantArgv, windowsProcessTable } from "./windows-processes.ts";
+import { userHome } from "./user-home.ts";
+import { COMPILED } from "./entries.ts";
+import { AGENT_CATALOG } from "../shared/agent-catalog.ts";
 
-/** kind -> the foreground-process test that proves the agent is running in the pane. */
 export const SHELL_AGENTS: Record<string, (argv: readonly string[]) => boolean> = {
   omo: isOmoProcess,
   gjc: isGjcProcess,
+  // dsh-tui's host process (node …/@deepseek-harness-tui/dsh-tui/lib/…/host-entry.js), behind its launcher shims
+  "dsh-tui": isDshProcess,
+  // not on Windows (WINDOWS_SHELL_AGENTS), where `cmd` is cmd.exe
+  cmd: isCmdProcess,
 };
 /** The shell-started agents known to start on Windows; the others are not offered there. */
 const WINDOWS_SHELL_AGENTS = new Set(["omo", "gjc"]);
@@ -31,8 +40,12 @@ export function isShellAgentKind(kind: string): boolean { return Object.hasOwn(S
 
 /** Where this server finds `kind` on its own PATH; the pane's shell is herdr's child and may carry another PATH. */
 export function shellAgentExecutable(kind: string, platform: string = process.platform, path: string = process.env["PATH"] ?? ""): string | null {
-  if (platform === "win32" && !WINDOWS_SHELL_AGENTS.has(kind)) return null;
+  if (!shellAgentOnPlatform(kind, platform)) return null;
   return Bun.which(kind, { PATH: path });
+}
+
+function shellAgentOnPlatform(kind: string, platform: string): boolean {
+  return platform !== "win32" || WINDOWS_SHELL_AGENTS.has(kind);
 }
 
 const isExecutableFile = (path: string): boolean => {
@@ -46,16 +59,36 @@ const LOGIN_PATH_START = "__OVIS_LOGIN_PATH__";
 const LOGIN_PATH_END = "__OVIS_LOGIN_PATH_END__";
 /** The fixed text the login shell runs: no request's kind or argument is ever part of it. printenv prints PATH joined by `:` in fish too. */
 const LOGIN_PATH_SCRIPT = `printf '\\n%s\\n' ${LOGIN_PATH_START}; printenv PATH; printf '%s\\n' ${LOGIN_PATH_END}`;
+const ALIASES_START = "__OVIS_ALIASES__";
+const ALIASES_END = "__OVIS_ALIASES_END__";
+const ALIAS_NAME = "__OVIS_ALIAS__";
+/** The agents' fixed names (the catalog's binaries) an interactive shell is asked for an alias of (#3727). */
+const CATALOG_NAMES = [...new Set(AGENT_CATALOG.flatMap((entry) => entry.detect.binaries))];
+/**
+ * What zsh's or bash's `alias` builtin prints for each fixed name, which only prints the alias and runs nothing.
+ * `|| true`: a missing alias fails, which a profile's `set -e` would make the whole run fail.
+ */
+const aliasScript = (names: readonly string[]): string =>
+  `printf '%s\\n' ${ALIASES_START}; ${names.map((name) => `printf '%s\\n' '${ALIAS_NAME} ${name}'; alias ${name} || true; `).join("")}printf '%s\\n' ${ALIASES_END}`;
+const LOGIN_ENV_START = "__OVIS_LOGIN_ENV__";
+const LOGIN_ENV_END = "__OVIS_LOGIN_ENV_END__";
+/**
+ * The same for the whole environment, printed as JSON by this server's own runtime: `env` prints one
+ * `NAME=value` per line, which a value holding a newline or an exported bash function
+ * (`BASH_FUNC_f%%=() {…`) cannot be read back from. It reads no .env and no bunfig.toml (whose
+ * preload would run in the home folder it starts in). Single quotes read the same in fish. The compiled
+ * binary is Bun only with BUN_BE_BUN set, through `env`: csh and fish before 3.1 take no `NAME=value command`.
+ */
+const loginEnvScript = (runtime: string): string =>
+  `printf '\\n%s\\n' ${LOGIN_ENV_START}; ${COMPILED ? "env BUN_BE_BUN=1 " : ""}'${runtime}' --no-env-file --config=/dev/null -e 'process.stdout.write(JSON.stringify(process.env))'; printf '\\n%s\\n' ${LOGIN_ENV_END}`;
 
-/** The user's login shell as an absolute executable: $SHELL, else the account's; null when neither is one. */
 export function loginShell(env: Record<string, string | undefined> = process.env): string | null {
   let account: string | null = null;
-  try { account = userInfo().shell; } catch { /* no passwd entry */ }
+  try { account = userInfo().shell; } catch { }
   for (const shell of [env["SHELL"], account]) if (shell && isAbsolute(shell) && isExecutableFile(shell)) return shell;
   return null;
 }
 
-/** The PATH between the markers of the probe's own output; the profile's chatter around them is ignored. */
 export function parseLoginPath(output: string): string | null {
   const lines = output.split(/\r?\n/);
   const start = lines.lastIndexOf(LOGIN_PATH_START);
@@ -64,63 +97,269 @@ export function parseLoginPath(output: string): string | null {
   return path === "" ? null : path;
 }
 
-/** The login shell's PATH, or why it gave none. */
-export type LoginPathResult = { path: string } | { path: null; reason: string };
-
-export interface LoginPathProbe {
-  /** the login shell's PATH; a miss says why: the shell failed, outran its time or said too much */
-  (signal: AbortSignal): Promise<LoginPathResult>;
+/**
+ * The path each name's alias expands to, as zsh (`claude=…`) or bash (`alias claude='…'`) printed it between the
+ * markers, kept only where that is one plain absolute word or one under `~/`, read in `home`: an alias with
+ * arguments, a variable or anything else a shell would expand is no path.
+ */
+export function parseLoginAliases(output: string, home: string): Record<string, string> {
+  const lines = output.split(/\r?\n/);
+  const start = lines.lastIndexOf(ALIASES_START);
+  const end = lines.lastIndexOf(ALIASES_END);
+  const aliases: Record<string, string> = {};
+  if (start === -1 || end < start) return aliases;
+  let name: string | null = null;
+  for (const line of lines.slice(start + 1, end)) {
+    if (line.startsWith(`${ALIAS_NAME} `)) { name = line.slice(ALIAS_NAME.length + 1); continue; }
+    const printed = /^(?:alias )?([^=]+)=(.*)$/.exec(line);
+    if (name === null || printed?.[1] !== name || Object.hasOwn(aliases, name)) continue;
+    const word = /^'([^']*)'$/.exec(printed[2]!)?.[1] ?? printed[2]!;
+    if (!/^~?\/[\w./+@%,:-]*$/.test(word)) continue;
+    if (word.startsWith("/")) aliases[name] = word;
+    else if (isAbsolute(home)) aliases[name] = join(home, word.slice(2));
+  }
+  return aliases;
 }
 
 /**
- * Runs `shell -l -c` once with the fixed script and reads the PATH its profile sets. The shell runs
- * in a process group of its own, so a profile that leaves a child behind is killed with it; at
- * `timeoutMs`, past `maxBytes` of output (stdout and stderr together) or on `signal` the group is
- * killed and the shell reaped before this answers a miss. A shell SIGKILL cannot end (blocked in
- * the kernel, say on a hung home) is answered for `graceMs` after the kill and reaped when it
- * exits. The output is read until its pipes close, at most `graceMs` past the shell's exit.
+ * The variables the probe printed as JSON between its markers, those named as a shell variable can
+ * be (an exported bash function's `BASH_FUNC_f%%` is not one); null when there is no such object.
  */
-export function loginPathProbe(options: { shell: string; env?: Record<string, string | undefined>; timeoutMs?: number; maxBytes?: number; graceMs?: number }): LoginPathProbe {
-  const { shell, env = process.env, timeoutMs = 2000, maxBytes = 64 * 1024, graceMs = 500 } = options;
-  return (signal) => new Promise((resolve) => {
-    if (signal.aborted) { resolve({ path: null, reason: "stopped" }); return; }
-    const child = spawn(shell, ["-l", "-c", LOGIN_PATH_SCRIPT], { env, stdio: ["ignore", "pipe", "pipe"], detached: true });
+export function parseLoginEnv(output: string): Record<string, string> | null {
+  const start = output.lastIndexOf(`\n${LOGIN_ENV_START}\n`);
+  const end = output.lastIndexOf(`\n${LOGIN_ENV_END}\n`);
+  if (start === -1 || end < start) return null;
+  let parsed: unknown;
+  try { parsed = JSON.parse(output.slice(start + LOGIN_ENV_START.length + 2, end)); } catch { return null; }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+  return Object.fromEntries(Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[1] === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(entry[0])));
+}
+
+/** `aliases`: the interactive shell's, of the agents' fixed names, when it has any (parseLoginAliases). */
+export type LoginPathResult = { path: string; aliases?: Record<string, string> } | { path: null; reason: string };
+
+export interface LoginPathProbe {
+  (signal: AbortSignal, profileRevision?: number | null): Promise<LoginPathResult>;
+  profileRevision?: () => Promise<number>;
+  reread?: () => void;
+  problem?: () => string | null;
+}
+
+/**
+ * Set in the environment of every shell agentPathProbe runs: a profile line that starts something
+ * that outlives the shell (`eval "$(ssh-agent -s)"`, `tmux new -d`) can skip it there:
+ * `[ -n "$OVIS_PATH_PROBE" ] || eval "$(ssh-agent -s)"`.
+ */
+export const PATH_PROBE_MARKER = "OVIS_PATH_PROBE";
+
+/**
+ * A shell SIGKILL cannot end (blocked in the kernel, say on a hung home) is answered for `graceMs`
+ * after the kill and reaped when it exits.
+ */
+export function loginPathProbe(options: LoginShellOptions & { aliases?: readonly string[] }): LoginPathProbe {
+  // only zsh and bash: fish and csh print an alias another way, and an older fish cannot read `||`
+  const names = ["zsh", "bash"].includes(basename(options.shell)) ? (options.aliases ?? []).filter((name) => /^[a-z0-9][a-z0-9._-]*$/i.test(name)) : [];
+  const home = userHome(options.env ?? process.env);
+  const probe = loginShellProbe(options, names.length === 0 ? LOGIN_PATH_SCRIPT : `${LOGIN_PATH_SCRIPT}; ${aliasScript(names)}`, (output) => {
+    const path = parseLoginPath(output);
+    return path === null ? null : { path, aliases: parseLoginAliases(output, home) };
+  }, "PATH");
+  return async (signal) => {
+    const result = await probe(signal);
+    if (result.value === null) return { path: null, reason: result.reason };
+    const { path, aliases } = result.value;
+    return Object.keys(aliases).length === 0 ? { path } : { path, aliases };
+  };
+}
+
+function shellProfiles(shell: string, env: Record<string, string | undefined>): string[] {
+  const home = userHome(env);
+  const files = (dir: string, names: readonly string[]): string[] => isAbsolute(dir) ? names.map((name) => join(dir, name)) : [];
+  switch (basename(shell)) {
+    case "zsh":
+      return files(env["ZDOTDIR"] || home, [".zshenv", ".zprofile", ".zshrc", ".zlogin"]);
+    case "bash":
+      return files(home, [".bash_profile", ".bash_login", ".profile", ".bashrc"]);
+    case "fish": {
+      const config = env["XDG_CONFIG_HOME"];
+      return files(config && isAbsolute(config) ? config : isAbsolute(home) ? join(home, ".config") : "", [
+        "fish/config.fish", "fish/fish_variables", "fish/conf.d",
+      ]);
+    }
+    default:
+      return files(home, [".profile"]);
+  }
+}
+
+/**
+ * How long the interactive shell may take: a .zshrc that loads nvm, Oh My Zsh or conda often takes
+ * over the plain login shell's 2 s, the more so while a Mac is still starting its apps.
+ */
+export const INTERACTIVE_TIMEOUT_MS = 10_000;
+
+/**
+ * The PATH a pane's shell starts an agent from: that of an interactive login shell (`-l -i -c`), which
+ * also reads what only an interactive shell reads (zsh's .zshrc, where installers and nvm add their
+ * folders), then the plain login shell's folders it does not name. A run that read no PATH is run
+ * again behind a lookup that comes `rereadGapMs` or more after it ended, which gets the miss at once:
+ * a slow first start must not hide the agents only .zshrc names until the server restarts, and a
+ * .zshrc that is always slow must not hold every lookup up.
+ */
+export function agentPathProbe(options: LoginShellOptions & { rereadGapMs?: number; aliases?: readonly string[] }): LoginPathProbe & { reread: () => void; problem: () => string | null } {
+  const env: Record<string, string | undefined> = { ...(options.env ?? process.env), [PATH_PROBE_MARKER]: "1" };
+  // an alias is set where a pane's shell reads it, the interactive shell's profile (.zshrc, .bashrc)
+  const interactive = loginPathProbe({ ...options, env, interactive: true, timeoutMs: options.timeoutMs ?? INTERACTIVE_TIMEOUT_MS, aliases: options.aliases ?? CATALOG_NAMES });
+  const login = loginPathProbe({ ...options, env, aliases: [] });
+  const gapMs = options.rereadGapMs ?? REREAD_GAP_MS;
+  const profiles = shellProfiles(options.shell, env);
+  const mtimes = new Map<string, number | null>();
+  let revision = 0;
+  let checking: Promise<number> | null = null;
+  const profileRevision = (): Promise<number> => {
+    if (checking !== null) return checking;
+    const { promise, resolve } = Promise.withResolvers<number>();
+    // A slow home mount must not hold up PATH lookup or queue up more stat calls.
+    const timer = setTimeout(() => resolve(revision), 500);
+    checking = promise;
+    void Promise.all(profiles.map(async (file) => {
+      let mtime: number | null;
+      try { mtime = (await stat(file)).mtimeMs; }
+      catch (error) {
+        if ((error instanceof Error && "code" in error) && (error.code === "ENOENT" || error.code === "ENOTDIR")) mtime = null;
+        else return; // an I/O failure is not evidence the file disappeared
+      }
+      const previous = mtimes.get(file);
+      if (previous !== undefined && previous !== mtime) revision++;
+      mtimes.set(file, mtime);
+    })).then(() => {
+      clearTimeout(timer);
+      checking = null;
+      resolve(revision);
+    });
+    return promise;
+  };
+  let kept: LoginPathResult | null = null;
+  let reading: Promise<LoginPathResult> | null = null;
+  let queued: Promise<LoginPathResult> | null = null;
+  let stale = false;
+  let startedAt = -Infinity;
+  let endedAt = -Infinity;
+  let readRevision = -1;
+  let logged: string | null = null;
+  const rc = (signal: AbortSignal, wanted: number | null, reread: boolean): Promise<LoginPathResult> => {
+    if (reread || (wanted !== null && readRevision !== -1 && wanted > readRevision)) {
+      if (queued !== null) return queued;
+      const run: Promise<LoginPathResult> = (reading ?? Promise.resolve()).then(async () => {
+        const wait = startedAt + gapMs - Date.now();
+        // fixed wait: the gap is a rate limit on running the user's .zshrc, not a wait for a condition
+        if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+        if (queued === run) queued = null;
+        return start(signal);
+      });
+      queued = run;
+      return run;
+    }
+    if (queued !== null) return queued;
+    if (kept !== null && kept.path === null) {
+      if (reading === null && Date.now() >= endedAt + gapMs) void start(signal);
+      return Promise.resolve(kept);
+    }
+    if (reading !== null) return reading;
+    if (kept !== null) return Promise.resolve(kept);
+    if (wanted === null) {
+      // Passive lookups may populate a cold cache, but never rerun a profile on an edit.
+      reading = profileRevision().then(() => start(signal));
+      return reading;
+    }
+    return start(signal);
+  };
+  const start = (signal: AbortSignal): Promise<LoginPathResult> => {
+    // Compare with the revision at start, not at finish: the shell may already have read an edited file.
+    readRevision = revision;
+    startedAt = Date.now();
+    const run = interactive(signal).then((result) => {
+      endedAt = Date.now();
+      if (signal.aborted) { stale = true; return result; }
+      kept = result;
+      const reason = result.path === null ? result.reason : null;
+      if (reason !== null && reason !== logged) console.warn(`agents: interactive shell PATH not read (${reason}); agents only it puts on PATH are not offered`);
+      if (reason === null && logged !== null) console.log("agents: interactive shell PATH read after an earlier miss");
+      logged = reason;
+      return result;
+    }).finally(() => { if (reading === run) reading = null; });
+    reading = run;
+    return run;
+  };
+  const probe = async (signal: AbortSignal, wanted?: number | null): Promise<LoginPathResult> => {
+    const reread = wanted !== null && stale;
+    if (reread) stale = false;
+    const interactivePath = wanted === undefined ? profileRevision().then((value) => rc(signal, value, reread)) : rc(signal, wanted, reread);
+    const [shown, plain] = await Promise.all([interactivePath, login(signal)]);
+    if (shown.path === null && plain.path === null) return { path: null, reason: `${plain.reason}; interactive: ${shown.reason}` };
+    const named = new Set<string>();
+    const path = [shown.path, plain.path].flatMap((part) => part?.split(":") ?? []).filter((dir) => !named.has(dir) && named.add(dir)).join(":");
+    return shown.path !== null && shown.aliases !== undefined ? { path, aliases: shown.aliases } : { path };
+  };
+  return Object.assign(probe, {
+    profileRevision,
+    reread: () => { stale = true; },
+    problem: () => kept !== null && kept.path === null ? kept.reason : null,
+  });
+}
+
+export const REREAD_GAP_MS = 5_000;
+
+let sharedProbe: { shell: string; probe: LoginPathProbe } | null = null;
+export function defaultAgentPathProbe(shell: string): LoginPathProbe {
+  if (sharedProbe?.shell !== shell) sharedProbe = { shell, probe: agentPathProbe({ shell }) };
+  return sharedProbe.probe;
+}
+
+export function loginEnvProbe(options: LoginShellOptions, runtime: string = process.execPath): (signal: AbortSignal) => Promise<{ value: Record<string, string> } | { value: null; reason: string }> {
+  if (runtime.includes("'")) return async () => ({ value: null, reason: `${runtime} cannot be quoted for the login shell` });
+  return loginShellProbe({ maxBytes: 256 * 1024, ...options }, loginEnvScript(runtime), parseLoginEnv, "environment");
+}
+
+interface LoginShellOptions { shell: string; env?: Record<string, string | undefined>; cwd?: string; timeoutMs?: number; maxBytes?: number; graceMs?: number; interactive?: boolean }
+
+function loginShellProbe<T>(options: LoginShellOptions, script: string, read: (output: string) => T | null, what: string): (signal: AbortSignal) => Promise<{ value: T } | { value: null; reason: string }> {
+  const { shell, env = process.env, cwd, timeoutMs = 2000, maxBytes = 64 * 1024, graceMs = 500, interactive = false } = options;
+  type Result = { value: T } | { value: null; reason: string };
+  return (signal) => new Promise<Result>((resolve) => {
+    if (signal.aborted) { resolve({ value: null, reason: "stopped" }); return; }
+    const child = spawn(shell, interactive ? ["-l", "-i", "-c", script] : ["-l", "-c", script], { env, ...(cwd ? { cwd } : {}), stdio: ["ignore", "pipe", "pipe"], detached: true });
     const chunks: Buffer[] = [];
     let bytes = 0;
-    /** why the group was killed; set once */
     let failure: string | null = null;
     let exited = false;
     let settled = false;
     let grace: ReturnType<typeof setTimeout> | undefined;
-    const done = (result: LoginPathResult): void => {
+    const done = (result: Result): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       clearTimeout(grace);
       signal.removeEventListener("abort", stopped);
-      // nothing more is read: a process outside the group that kept the pipes open is not waited on
       child.stdout?.destroy();
       child.stderr?.destroy();
       resolve(result);
     };
     const answer = (): void => {
-      const path = parseLoginPath(Buffer.concat(chunks).toString("utf8"));
-      done(path === null ? { path: null, reason: `${shell} -l printed no PATH between its markers` } : { path });
+      const value = read(Buffer.concat(chunks).toString("utf8"));
+      done(value === null ? { value: null, reason: `${shell} -l printed no ${what} between its markers` } : { value });
     };
     const kill = (reason: string): void => {
       if (failure !== null) return;
       failure = `${shell} -l ${reason}`;
-      // after the exit the group is already killed: only the output was still being read
-      if (exited) { done({ path: null, reason: failure }); return; }
+      if (exited) { done({ value: null, reason: failure }); return; }
       try { process.kill(-child.pid!, "SIGKILL"); } catch { child.kill("SIGKILL"); }
       // the answer never waits on an exit SIGKILL may not bring; the exit handler still reaps it
       const killed = failure;
-      grace = setTimeout(() => done({ path: null, reason: `${killed}, and did not end after SIGKILL` }), graceMs);
+      grace = setTimeout(() => done({ value: null, reason: `${killed}, and did not end after SIGKILL` }), graceMs);
     };
     const stopped = (): void => kill("was stopped");
     const timer = setTimeout(() => kill(`timed out after ${timeoutMs} ms`), timeoutMs);
     signal.addEventListener("abort", stopped, { once: true });
-    // both streams share one budget; only stdout carries the PATH
     const count = (chunk: Buffer): boolean => {
       bytes += chunk.length;
       if (bytes > maxBytes) kill(`printed over ${maxBytes} bytes`);
@@ -129,13 +368,12 @@ export function loginPathProbe(options: { shell: string; env?: Record<string, st
     child.stdout!.on("data", (chunk: Buffer) => { if (count(chunk)) chunks.push(chunk); });
     child.stderr!.on("data", count);
     // a shell that cannot be run never exits: its error is the answer
-    child.on("error", (error: NodeJS.ErrnoException) => done({ path: null, reason: `${shell} could not run: ${error.code ?? error.message}` }));
+    child.on("error", (error: NodeJS.ErrnoException) => done({ value: null, reason: `${shell} could not run: ${error.code ?? error.message}` }));
     child.on("exit", (code, exitSignal) => {
       exited = true;
-      // whatever the shell left in its group goes with it
-      try { process.kill(-child.pid!, "SIGKILL"); } catch { /* the group is gone */ }
-      if (failure !== null) { done({ path: null, reason: failure }); return; }
-      if (code !== 0) { done({ path: null, reason: `${shell} -l ended with ${code === null ? exitSignal : `exit ${code}`}` }); return; }
+      try { process.kill(-child.pid!, "SIGKILL"); } catch { }
+      if (failure !== null) { done({ value: null, reason: failure }); return; }
+      if (code !== 0) { done({ value: null, reason: `${shell} -l ended with ${code === null ? exitSignal : `exit ${code}`}` }); return; }
       // stdout may still hold output at exit: it is read until close, bounded, as a process outside
       // the group (one the profile moved to a session of its own) may keep the pipe open
       grace = setTimeout(answer, graceMs);
@@ -144,16 +382,7 @@ export function loginPathProbe(options: { shell: string; env?: Record<string, st
   });
 }
 
-/**
- * Where the shell-started agents are, for both the offer (`/api/agents`) and the start: this
- * server's own PATH first, then, on Unix, the PATH its user's login shell sets, for a server run
- * as a service with a bare PATH. One login shell is run for every kind missing from the service
- * PATH at once, only when an offer or a start asks for a kind the service PATH misses and the last
- * run is older than `ttlMs` (callers meanwhile share that run); its hits and misses are kept until
- * then, and nothing runs while nobody asks. A run that finds no PATH says why on the console, once
- * each time the reason changes. Only the fixed names of SHELL_AGENTS are looked up, and only
- * absolute executable files are kept.
- */
+/** Only the fixed names of SHELL_AGENTS are looked up, and only absolute executable files are kept. */
 export class ShellAgentLocator {
   readonly #platform: string;
   readonly #servicePath: () => string;
@@ -161,98 +390,132 @@ export class ShellAgentLocator {
   readonly #ttlMs: number;
   readonly #now: () => number;
   #found = new Map<string, string>();
-  /** when the last run ended; null before the first */
+  #loginPath: string | null = null;
   #checkedAt: number | null = null;
+  #checkedRevision = -1;
+  #lookupId = 0;
   #running: Promise<void> | null = null;
-  /** why the last run found no PATH, as last logged; null after one that found it */
+  #latestLookup: Promise<void> | null = null;
+  #queued: Promise<void> | null = null;
   #failure: string | null = null;
   #abort = new AbortController();
   #stopped = false;
 
   constructor(options: {
     platform?: string;
-    /** this server's PATH, read at each lookup */
     servicePath?: () => string;
-    /** reads the login shell's PATH; null: this server's PATH alone (tests, and a server with no login shell) */
     probe?: LoginPathProbe | null;
-    /** how long a run's answer is kept */
     ttlMs?: number;
-    /** the clock the answer's age is read from */
     now?: () => number;
   } = {}) {
     this.#platform = options.platform ?? process.platform;
     this.#servicePath = options.servicePath ?? (() => process.env["PATH"] ?? "");
     // Windows keeps its own PATH and allowlist: no Unix login shell is asked there
     const shell = this.#platform === "win32" || options.probe !== undefined ? null : loginShell();
-    this.#probe = this.#platform === "win32" ? null : options.probe !== undefined ? options.probe : shell === null ? null : loginPathProbe({ shell });
+    this.#probe = this.#platform === "win32" ? null : options.probe !== undefined ? options.probe : shell === null ? null : defaultAgentPathProbe(shell);
     this.#ttlMs = options.ttlMs ?? 60_000;
     this.#now = options.now ?? Date.now;
   }
 
-  /** The kept answer while it is younger than ttlMs; otherwise one login-shell run, shared by every caller meanwhile. */
-  #fresh(probe: LoginPathProbe): Promise<void> {
+  async #fresh(probe: LoginPathProbe, checkProfile: boolean): Promise<void> {
+    const wanted = checkProfile && probe.profileRevision !== undefined ? await probe.profileRevision() : null;
     if (this.#stopped) return Promise.resolve();
-    if (this.#running !== null) return this.#running;
-    if (this.#checkedAt !== null && this.#now() - this.#checkedAt < this.#ttlMs) return Promise.resolve();
-    this.#running = this.#lookup(probe).finally(() => { this.#running = null; });
-    return this.#running;
+    const changed = wanted !== null && wanted > this.#checkedRevision;
+    if (!changed && this.#running !== null) return this.#running;
+    if (!changed && this.#checkedAt !== null && this.#now() - this.#checkedAt < this.#ttlMs) return;
+    const run: Promise<void> = this.#startLookup(probe, wanted).finally(() => { if (this.#running === run) this.#running = null; });
+    this.#running = run;
+    return run;
   }
 
-  async #lookup(probe: LoginPathProbe): Promise<void> {
-    const missing = Object.keys(SHELL_AGENTS).filter((kind) => shellAgentExecutable(kind, this.#platform, this.#servicePath()) === null);
+  #startLookup(probe: LoginPathProbe, wanted: number | null): Promise<void> {
+    const lookup = this.#lookup(probe, wanted);
+    this.#latestLookup = lookup;
+    return lookup;
+  }
+
+  async #lookup(probe: LoginPathProbe, wanted: number | null): Promise<void> {
+    const id = ++this.#lookupId;
+    if (wanted !== null) this.#checkedRevision = Math.max(this.#checkedRevision, wanted);
+    const missing = Object.keys(SHELL_AGENTS).filter((kind) => shellAgentOnPlatform(kind, this.#platform) && shellAgentExecutable(kind, this.#platform, this.#servicePath()) === null);
     const found = new Map<string, string>();
-    const result = missing.length === 0 ? null : await probe(this.#abort.signal).catch((error: unknown): LoginPathResult => ({ path: null, reason: `the login shell probe failed: ${error instanceof Error ? error.message : String(error)}` }));
+    const result = missing.length === 0 ? null : await probe(this.#abort.signal, wanted).catch((error: unknown): LoginPathResult => ({ path: null, reason: `the login shell probe failed: ${error instanceof Error ? error.message : String(error)}` }));
     if (this.#stopped) return;
-    if (result?.path) {
+    // Follow only a newer lookup, not the scheduling promise, which can still wrap this lookup.
+    if (id !== this.#lookupId) return this.#latestLookup ?? undefined;
+    // only absolute entries: a relative one (`./node_modules/.bin`, common in .zshrc) would make
+    // whatever is in this server's working folder an agent
+    const loginPath = result?.path ? result.path.split(":").filter((entry) => isAbsolute(entry)).join(":") || null : null;
+    if (loginPath !== null) {
       for (const kind of missing) {
-        const executable = Bun.which(kind, { PATH: result.path });
+        const executable = Bun.which(kind, { PATH: loginPath });
         if (executable !== null && isAbsolute(executable) && isExecutableFile(executable)) found.set(kind, executable);
       }
     }
-    // a failed run proves nothing is there: it answers as a miss until the next one
     this.#found = found;
+    this.#loginPath = loginPath;
     this.#checkedAt = this.#now();
     if (result === null) return;
     const failure = result.path === null ? result.reason : null;
-    if (failure !== null && failure !== this.#failure) console.warn(`shell agents: no login-shell PATH (${failure}); omo and gjc are looked up on this server's PATH alone`);
+    if (failure !== null && failure !== this.#failure) console.warn(`shell agents: no login-shell PATH (${failure}); shell-started agents are looked up on this server's PATH alone`);
     this.#failure = failure;
   }
 
-  /**
-   * The absolute executable `kind` is started by, or null. A kind the service PATH misses waits
-   * for a login-shell run when the kept answer is missing or older than ttlMs; a path a run found
-   * that is no longer an executable is not replaced by anything else until the next run.
-   */
-  async executable(kind: string): Promise<string | null> {
-    if (!isShellAgentKind(kind)) return null;
+  async executable(kind: string, checkProfile = true): Promise<string | null> {
+    if (!isShellAgentKind(kind) || !shellAgentOnPlatform(kind, this.#platform)) return null;
     const own = shellAgentExecutable(kind, this.#platform, this.#servicePath());
     if (own !== null || this.#probe === null) return own;
-    await this.#fresh(this.#probe);
+    await this.#fresh(this.#probe, checkProfile);
     const found = this.#found.get(kind);
-    return found !== undefined && isExecutableFile(found) ? found : null;
+    if (found !== undefined) return isExecutableFile(found) ? found : null;
+    const late = this.#loginPath === null ? null : Bun.which(kind, { PATH: this.#loginPath });
+    if (late === null || !isAbsolute(late) || !isExecutableFile(late)) return null;
+    this.#found.set(kind, late);
+    return late;
   }
 
-  /** Kills a login shell still running and runs no more; later lookups use this server's PATH and the last run's answer. */
-  stop(): Promise<void> {
+  refresh(interactive = true): Promise<void> {
+    if (this.#probe === null || this.#stopped) return Promise.resolve();
+    if (interactive) this.#probe.reread?.();
+    if (this.#queued !== null) return this.#queued;
+    const probe = this.#probe;
+    const run: Promise<void> = (this.#running ?? Promise.resolve()).then(async () => {
+      if (this.#queued === run) this.#queued = null;
+      const wanted = probe.profileRevision === undefined ? null : await probe.profileRevision();
+      return this.#startLookup(probe, wanted);
+    }).finally(() => { if (this.#running === run) this.#running = null; });
+    this.#queued = run;
+    this.#running = run;
+    return run;
+  }
+
+  async stop(): Promise<void> {
     this.#stopped = true;
     this.#abort.abort();
-    return this.#running ?? Promise.resolve();
+    await Promise.all([this.#running, this.#latestLookup]);
   }
 }
 
-/** This server's PATH alone: what a caller that names no locator gets. */
 const servicePathOnly = new ShellAgentLocator({ probe: null });
 
 const quote = (word: string) => `'${word.replaceAll("'", `'\\''`)}'`;
 /** cmd.exe has no escape for a quote inside quotes, and expands %NAME%. */
-function cmdQuote(word: string): string {
+export function cmdQuote(word: string): string {
   if (/["%\r\n]/.test(word)) throw new Error("this argument cannot be typed into cmd.exe");
   // a backslash right before the closing quote would escape it for the program's own parser
   return `"${word.replace(/\\+$/, (run) => run + run)}"`;
 }
 
 export type PaneShell = "posix" | "powershell" | "cmd";
-/** Which shell a pane runs, from the program herdr reports in front of it. */
+const POSIX_SHELL = /(?:^|\/)-?(?:sh|bash|dash|zsh|ksh|mksh|ash|fish)$/u;
+const POSIX_SHELL_FLAGS = new Set(["-l", "--login", "-i", "--noprofile", "--norc"]);
+
+/** A POSIX shell that was not started to run a command or script. */
+export function plainPosixShell(argv: readonly string[]): boolean {
+  // `-il` is `-i -l`
+  return POSIX_SHELL.test(argv[0] ?? "") && argv.slice(1).every((arg) => POSIX_SHELL_FLAGS.has(arg) || /^-[il]{2}$/.test(arg));
+}
+
 export function paneShell(argv0: string): PaneShell {
   const name = argv0.split(/[\\/]/).pop()!.toLowerCase();
   if (name === "powershell.exe" || name === "pwsh.exe" || name === "powershell" || name === "pwsh") return "powershell";
@@ -260,15 +523,63 @@ export function paneShell(argv0: string): PaneShell {
   return "posix";
 }
 
-/** The line that runs `executable` with `args` in that shell. */
 export function shellCommandLine(shell: PaneShell, executable: string, args: readonly string[]): string {
   if (shell === "powershell") return ["&", psQuote(executable), ...args.map(psQuote)].join(" ");
   if (shell === "cmd") return [executable, ...args].map(cmdQuote).join(" ");
   return [executable, ...args].map(quote).join(" ");
 }
 
-interface ProcessInfo { process_info?: { shell_pid?: number; foreground_processes?: { pid: number; argv?: string[]; cwd?: string }[] } }
-const processInfo = (paneId: string) => herdrRpc<ProcessInfo>("pane.process_info", { pane_id: paneId }).catch(() => null);
+/** What .NET takes for whitespace (Char.IsWhiteSpace): Windows PowerShell 5.1 quotes a native argument that holds any after an even number of `"`. */
+const DOTNET_WHITESPACE = /[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]/u;
+/**
+ * What cmd reads in a line outside its quotes. An agent PowerShell starts through a `.cmd` file alone
+ * has its arguments read by cmd again, where `&` would end the agent's line and run the rest as a
+ * command.
+ */
+const CMD_SPECIAL = /[&|<>^%]/;
+/**
+ * Whether cmd reads `arg`'s `&`, `|`, `<` and `>` as text: both PowerShells put an argument holding a
+ * space in one pair of quotes, where cmd does (live-verified, 5.1.26100 and 7.6 to npm's shim), as
+ * long as no `"` in any argument of the line toggles cmd's quotes, which runs across arguments
+ * (#3092), and no `!` names a variable delayed expansion would put there, one holding a `"` for a
+ * shim's `call` to read again. Not with a `%` (cmd expands `%NAME%` inside quotes too) or a `^` (a
+ * shim's `call` doubles it).
+ */
+const cmdQuotedText = (arg: string, args: readonly string[]): boolean =>
+  arg.includes(" ") && !/[%^]/.test(arg) && !args.some((other) => /["!]/.test(other));
+
+/**
+ * `args` as a PowerShell line must give them for the native program it starts to read them back
+ * unchanged. Windows PowerShell 5.1 (`powershell`) passes each as it is, in double quotes when it
+ * holds whitespace after an even number of `"` (each one counts, an escaped one too), and drops an
+ * empty one: an empty one goes as `""`, a quote as `\"` after its backslashes are doubled, and the
+ * backslashes ending one with whitespace are doubled before the quote 5.1 closes it with
+ * (live-verified, 5.1.26100 to node.exe). One whose whitespace all follows an odd number of `"`
+ * (`"fix the bug"`, `x="a b"`) would go unquoted, split at its spaces: it throws. PowerShell 7 (`pwsh`)
+ * escapes them itself from 7.3 and passes them as 5.1 does before that: they go as they are, and
+ * one the two would pass differently throws. So does one holding what cmd reads outside its quotes
+ * (CMD_SPECIAL) but where it reads it as text (cmdQuotedText): which file the agent's name finds is
+ * the pane's PowerShell's to say, not this one's.
+ */
+export function powershellNativeArgs(program: "powershell" | "pwsh", args: readonly string[]): string[] {
+  return args.map((arg) => {
+    if (CMD_SPECIAL.test(arg) && !cmdQuotedText(arg, args)) throw new Error("cmd would read this argument again if the agent starts through a .cmd file");
+    const spaced = DOTNET_WHITESPACE.test(arg);
+    if (program === "pwsh") {
+      if (arg === "" || arg.includes('"') || (spaced && arg.endsWith("\\"))) throw new Error("PowerShell 7 may not pass this argument unchanged");
+      return arg;
+    }
+    if (arg === "") return '""';
+    const escaped = arg.replace(/(\\*)"/g, (_, run: string) => `${run}${run}\\"`);
+    if (!spaced) return escaped;
+    const encoded = escaped.replace(/\\+$/, (run) => run + run);
+    // a part between its quotes follows as many of them as its index: 5.1 quotes the argument for whitespace in an even one
+    if (!encoded.split('"').some((part, index) => index % 2 === 0 && DOTNET_WHITESPACE.test(part))) throw new Error("Windows PowerShell 5.1 would split this argument");
+    return encoded;
+  });
+}
+
+const processInfo = (paneId: string) => paneProcessInfo(paneId).catch(() => null);
 
 /**
  * Types the agent's absolute path and args into the pane's shell and resolves once
@@ -277,7 +588,7 @@ const processInfo = (paneId: string) => herdrRpc<ProcessInfo>("pane.process_info
  * `locator` `/api/agents` asked, so the offer and the start agree whatever the pane shell's
  * PATH says.
  */
-export async function startShellAgent(kind: string, paneId: string, args: string[] = [], options: { command?: string; timeoutMs?: number; locator?: ShellAgentLocator } = {}): Promise<number | null> {
+export async function startShellAgent(kind: string, paneId: string, args: string[] = [], options: { command?: string; timeoutMs?: number; locator?: ShellAgentLocator; env?: Record<string, string> } = {}): Promise<number | null> {
   const isProcess = SHELL_AGENTS[kind];
   if (!isProcess) throw new Error(`${kind} is not a shell-started agent`);
   const windows = process.platform === "win32";
@@ -288,21 +599,35 @@ export async function startShellAgent(kind: string, paneId: string, args: string
       if (!executable) throw new Error(`${kind} is not on this server's PATH or its login shell's`);
       command = shellCommandLine("posix", executable, []);
     }
-    await herdrRpc("pane.send_text", { pane_id: paneId, text: `${[command, ...args.map(quote)].join(" ")}\n` });
+    // through env(1), as the herdr-core adapter does: the shell's own `NAME=value` syntax differs between shells
+    const env = options.env ? [shellCommandLine("posix", "/usr/bin/env", Object.entries(options.env).map(([name, value]) => `${name}=${value}`))] : [];
+    if (kind === "cmd") {
+      // Looking up the executable can run a login shell. Read the pane after that wait, just before writing.
+      const info = await processInfo(paneId);
+      const shellPid = info?.shell_pid;
+      const processes = info?.foreground_processes ?? [];
+      const [front] = processes;
+      if (shellPid == null || shellPid !== info?.foreground_process_group_id || processes.length !== 1
+        || front?.pid !== shellPid || !plainPosixShell(front.argv ?? [])) {
+        throw new HerdrError("agent_pane_busy", `pane ${paneId} has no idle shell in front`);
+      }
+    }
+    // ended by the Enter a person presses (CR), as the herdr-core adapter's own start line is: herdr-core reads a line
+    // typed without it as a person's unsent draft, and holds every send behind it for up to a minute (`draft_wait`)
+    await paneSendText(paneId, `${[...env, command, ...args.map(quote)].join(" ")}\r`);
   } else {
     const executable = await (options.locator ?? servicePathOnly).executable(kind);
     if (!executable) throw new Error(`${kind} is not on this server's PATH`);
-    const shell = paneShell((await processInfo(paneId))?.process_info?.foreground_processes?.[0]?.argv?.[0] ?? "powershell.exe");
-    await herdrRpc("pane.send_text", { pane_id: paneId, text: shellCommandLine(shell, executable, args) });
-    await herdrRpc("pane.send_keys", { pane_id: paneId, keys: ["Enter"] });
+    const shell = paneShell((await processInfo(paneId))?.foreground_processes?.[0]?.argv?.[0] ?? "powershell.exe");
+    await paneSendText(paneId, shellCommandLine(shell, executable, args));
+    await paneSendKeys(paneId, ["Enter"]);
   }
   const deadline = Date.now() + (options.timeoutMs ?? 60_000);
   while (Date.now() < deadline) {
     const info = await processInfo(paneId);
-    const started = info?.process_info?.foreground_processes?.find((entry) => kind === "omo" ? omoProcessIdentity(entry, "", process.env["HOME"] ?? "") !== null : isProcess(entry.argv ?? []));
+    const started = info?.foreground_processes?.find((entry) => kind === "omo" ? omoProcessIdentity(entry, "", userHome()) !== null : isProcess(entry.argv ?? []));
     if (started) return started.pid;
-    const shellPid = info?.process_info?.shell_pid;
-    // the table query never outlasts what is left of the start's own time
+    const shellPid = info?.shell_pid;
     if (windows && typeof shellPid === "number" && descendantArgv(await windowsProcessTable(Math.max(500, Math.min(10_000, deadline - Date.now()))), shellPid).some(isProcess)) return null;
     await Bun.sleep(250);
   }

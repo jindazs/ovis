@@ -1,8 +1,9 @@
 import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import type { CommandForm, SlashCommand } from "../../shared/protocol.ts";
+import { hermesHome as resolveHermesHome, platformHermesHome } from "../hermes-home.ts";
 import type { AgentCommandContext, AgentCommandSource } from "./index.ts";
-import { environRecord, plainObject, readFrontmatter } from "./walk.ts";
+import { canonicalFile as canonical, environRecord, plainObject, readFrontmatter, readSkillText } from "./walk.ts";
 
 // Hermes 0.21.5 CommandDefs at 354724fb085162678964c116ceb4c40fc57c717c; CLI aliases are included.
 // Gateway-only commands are never CLI rows. Runtime-only plugin commands are not listed.
@@ -169,19 +170,19 @@ function skillFiles(root: string): { path: string; fields: Readonly<Record<strin
       canonical = realpathSync(directory);
       if (ancestors.has(canonical)) return;
       entries = readdirSync(directory).sort();
-    } catch { return; /* absent, unreadable or broken root */ }
+    } catch { return; }
     ancestors.add(canonical);
     const hasSkill = entries.includes("SKILL.md");
     if (hasSkill) {
       const path = join(directory, "SKILL.md");
       try {
         if (statSync(path).isFile()) result.push({ path, fields: readFrontmatter(path) ?? {} });
-      } catch { /* unreadable skill does not hide its children */ }
+      } catch {}
     }
     for (const name of entries) {
       if (SKIP_DIRS.has(name) || (hasSkill && SUPPORT_DIRS.has(name))) continue;
       const path = join(directory, name);
-      try { if (statSync(path).isDirectory()) visit(path); } catch { /* broken or unreadable child */ }
+      try { if (statSync(path).isDirectory()) visit(path); } catch {}
     }
     ancestors.delete(canonical);
   };
@@ -191,7 +192,7 @@ function skillFiles(root: string): { path: string; fields: Readonly<Record<strin
 
 function yaml(path: string): Record<string, unknown> {
   try { return plainObject(Bun.YAML.parse(readFileSync(path, "utf8"))); }
-  catch { return {}; /* optional or malformed user configuration */ }
+  catch { return {}; }
 }
 function strings(value: unknown): string[] {
   if (typeof value === "string") {
@@ -206,9 +207,6 @@ function strings(value: unknown): string[] {
 function slug(name: string): string {
   return name.toLowerCase().replace(/[ _]/g, "-").replace(/[^\p{L}\p{N}_-]/gu, "").replace(/-{2,}/g, "-").replace(/^-+|-+$/g, "");
 }
-function canonical(path: string): string {
-  try { return realpathSync(path); } catch { return resolve(path); }
-}
 function projectRoot(cwd: string | null | undefined, home: string): string | null {
   if (!cwd) return null;
   let directory = canonical(cwd);
@@ -222,8 +220,14 @@ function projectRoot(cwd: string | null | undefined, home: string): string | nul
 }
 
 function discover(ctx: AgentCommandContext): SlashCommand[] {
-  const env = new Map(Object.entries(environRecord(ctx.env)));
-  const hermesHome = env.get("HERMES_HOME") || join(ctx.home, ".hermes");
+  // A Windows pane's environment cannot be read (no /proc), so its Hermes home would resolve under
+  // <profile>\AppData\Local while transcripts use the server's %LOCALAPPDATA% (#2247): an unread one
+  // takes only that variable from the server. Not HERMES_HOME: the server's profile is not the pane's.
+  // a copy of the server's environment is a plain object, and Windows names are case-insensitive
+  const serverLocalAppData = Object.entries(ctx.serverEnv ?? process.env).find(([key]) => key.toUpperCase() === "LOCALAPPDATA")?.[1];
+  const environ = ctx.env ? environRecord(ctx.env) : serverLocalAppData ? { LOCALAPPDATA: serverLocalAppData } : {};
+  const env = new Map(Object.entries(environ));
+  const hermesHome = resolveHermesHome(ctx.home, environ);
   const expand = (entry: string): string => entry.replace(/\$\{([^}]+)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (token, braced: string | undefined, bare: string | undefined) => env.get(braced ?? bare ?? "") ?? token).replace(/^~(?=\/|$)/, ctx.home);
   const path = (entry: string): string => canonical(resolve(hermesHome, expand(entry)));
   // Only skills and quick_commands are consumed; no credentials or unrelated settings escape.
@@ -240,7 +244,7 @@ function discover(ctx: AgentCommandContext): SlashCommand[] {
   for (const entry of strings(settings.external_dirs)) roots.push({ path: path(entry), tier: 3, origin: "user" });
   const disabled = new Set(strings(settings.disabled));
   disabled.delete("hermes-agent");
-  const bundled = new Set(skillFiles(join(ctx.home, ".hermes", "hermes-agent", "skills")).map((skill) => slug(typeof skill.fields.name === "string" ? skill.fields.name : basename(dirname(skill.path)))));
+  const bundled = new Set(skillFiles(join(platformHermesHome(ctx.home, environ), "hermes-agent", "skills")).map((skill) => slug(typeof skill.fields.name === "string" ? skill.fields.name : basename(dirname(skill.path)))));
   const entries = new Map<string, { tier: number; root: string; origin: "project" | "user"; path: string; description: string }[]>();
   const seenRoots = new Set<string>();
   for (const directory of roots) {
@@ -255,9 +259,9 @@ function discover(ctx: AgentCommandContext): SlashCommand[] {
       let description = typeof skill.fields.description === "string" ? skill.fields.description.trim() : "";
       if (!description) {
         try {
-          const body = readFileSync(skill.path, "utf8").replace(/^\uFEFF?---\s*\r?\n[\s\S]*?\r?\n---(?:\s*\r?\n|$)/, "");
+          const body = readSkillText(skill.path).replace(/^\uFEFF?---[ \t]*\r?\n[\s\S]*?\r?\n---(?:\s*\r?\n|$)/, "");
           description = body.split(/\r?\n/).find((line) => line.trim() && !line.trim().startsWith("#"))?.trim().slice(0, 80) ?? "";
-        } catch { continue; /* unreadable skill */ }
+        } catch { continue; }
       }
       const previous = entries.get(name) ?? [];
       previous.push({ tier: directory.tier, root: directoryPath, origin: directory.origin, path: skill.path, description: description || `Invoke the ${name} skill` });
@@ -270,7 +274,6 @@ function discover(ctx: AgentCommandContext): SlashCommand[] {
     const contenders = candidates.filter((entry) => entry.tier === topTier);
     const first = contenders[0];
     if (!first) continue;
-    // Same-tier duplicates are ambiguous, except identical copies in one root at different depths.
     if (contenders.length > 1) {
       if (!contenders.every((entry) => entry.root === first.root && readFileSync(entry.path, "utf8") === readFileSync(first.path, "utf8"))) continue;
       contenders.sort((left, right) => relative(left.root, left.path).split(/[\\/]/).length - relative(right.root, right.path).split(/[\\/]/).length);
@@ -310,6 +313,7 @@ function discover(ctx: AgentCommandContext): SlashCommand[] {
 
 export const source: AgentCommandSource = {
   builtins: Object.keys(BUILTINS),
+  chatPaletteHidden: ["approvals", "reasoning", "yolo"],
   descriptions: BUILTINS,
   forms: RESULT_FORMS,
   terminalBound: TERMINAL_BOUND,

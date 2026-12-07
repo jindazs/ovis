@@ -1,10 +1,11 @@
-import { expect, it } from "bun:test";
+import { expect, it, spyOn } from "bun:test";
+import * as darwinProcess from "./darwin-process.ts";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
 
 import { GJC_NATIVE_DIRECTORY, type GjcNativeBinding } from "../shared/gjc-native.ts";
-import { forgetGjcPane, forgetGjcState, gjcPidUnderShell, gjcSessionFile, gjcTranscriptForPane, isGjcProcess, parseGjcPs, recentProcessTable, storeRelative, terminalBreadcrumb } from "./gjc-runtime.ts";
+import { forgetGjcPane, forgetGjcState, gjcPidUnderShell, gjcSessionFile, gjcTranscriptForPane, isGjcProcess, recentProcessTable, storeRelative, terminalBreadcrumb } from "./gjc-runtime.ts";
 
 const tempDir = (prefix: string) => realpathSync(mkdtempSync(join(tmpdir(), prefix)));
 
@@ -17,12 +18,6 @@ it("recognizes native and interpreter-launched gjc, not look-alikes", () => {
   expect(isGjcProcess(["gjc-helper"])).toBe(false);
   expect(isGjcProcess(["node", "/tmp/gjc/server.js"])).toBe(false);
   expect(isGjcProcess([])).toBe(false);
-});
-
-it("reads macOS terminal/process identity without /proc", () => {
-  expect(parseGjcPs("ttys003 Mon Sep 28 10:00:00 2026\n")?.id).toBe("ttys003");
-  expect(parseGjcPs("?? Mon Sep 28 10:00:00 2026")).toBeNull();
-  expect(parseGjcPs("ttys003 invalid")).toBeNull();
 });
 
 it("validates breadcrumbs against process age, canonical cwd and the native session store", () => {
@@ -39,7 +34,9 @@ it("validates breadcrumbs against process age, canonical cwd and the native sess
     expect(terminalBreadcrumb(agent, "/", "ttys003", 0)).toBeNull();
     expect(terminalBreadcrumb(agent, home, "../sessions/session.jsonl", 0)).toBeNull();
     utimesSync(marker, new Date(0), new Date(0));
-    expect(terminalBreadcrumb(agent, home, "ttys003", Date.now())).toBeNull();
+    const startedAt = Date.now() - 60_000;
+    utimesSync(path, new Date(), new Date());
+    expect(terminalBreadcrumb(agent, home, "ttys003", startedAt)).toBeNull();
     const outside = join(home, "outside.jsonl"), escape = join(store, "escape.jsonl");
     writeFileSync(outside, `${JSON.stringify({ type: "session", cwd: home })}\n`); symlinkSync(outside, escape);
     writeFileSync(marker, `${home}\n${escape}\n`);
@@ -304,7 +301,6 @@ it("shares one fresh Windows process-table read between concurrent final checks"
     const options = {
       platform: "win32",
       now: f.options.now,
-      // Hold both lookups' final process_info reads until both arrive, so their final checks overlap.
       processInfo: async () => {
         if (++infoReads > 2) {
           if (infoReads === 4) bothFinal();
@@ -331,7 +327,6 @@ it("starts another fresh Windows read when the pending read predates its initial
   const gate = Promise.withResolvers<void>();
   const firstFresh = Promise.withResolvers<void>();
   try {
-    // Given a final read already pending before the second lookup starts.
     const path = f.sessionFile("session-a");
     f.publish(f.record(200, "session-a", path));
     const rows = [{ pid: 200, parent: 100, path: "gjc.exe", commandLine: "gjc.exe", started: 1_000 }];
@@ -349,7 +344,6 @@ it("starts another fresh Windows read when the pending read predates its initial
     const first = gjcTranscriptForPane("pane-a", f.cwd, f.home, options);
     await firstFresh.promise;
 
-    // When a second lookup reaches its own final check while that read is pending.
     let infoReads = 0;
     const second = gjcTranscriptForPane("pane-b", f.cwd, f.home, {
       ...options,
@@ -357,8 +351,6 @@ it("starts another fresh Windows read when the pending read predates its initial
         const final = ++infoReads === 2;
         return { process_info: {
           get shell_pid() {
-            // Release at the exact final-check entry, before it chooses a table.
-            // Promise settlement cannot clear the pending entry in this synchronous call.
             if (final) gate.resolve();
             return 100;
           },
@@ -366,7 +358,6 @@ it("starts another fresh Windows read when the pending read predates its initial
       },
     });
 
-    // Then it starts its own read instead of sharing evidence older than its initial check.
     expect(await second).toBeNull();
     expect(tableReads).toBe(3);
     expect(await first).toBe(realpathSync(path));
@@ -393,4 +384,33 @@ it("cancels a running identity read when its pane ends", async () => {
     release();
     expect(await lookup).toBeNull();
   } finally { forgetGjcState(); f.done(); }
+});
+
+async function onDarwinKernel<T>(startedMs: number, run: (spawned: { mock: { calls: unknown[] } }, blocking: { mock: { calls: unknown[] } }) => Promise<T>): Promise<T> {
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { value: "darwin" });
+  const kernel = spyOn(darwinProcess, "darwinStartTime").mockReturnValue(BigInt(startedMs) * 1000n);
+  const blocking = spyOn(Bun, "spawnSync");
+  const spawned = spyOn(Bun, "spawn");
+  try { return await run(spawned, blocking); } finally {
+    spawned.mockRestore();
+    blocking.mockRestore();
+    kernel.mockRestore();
+    Object.defineProperty(process, "platform", platform);
+  }
+}
+
+it("reads the GJC process's birth from the kernel on macOS, with no ps child", async () => {
+  const f = nativeFixture();
+  const clock = spyOn(Date, "now").mockReturnValue(61_000);
+  try {
+    const path = f.sessionFile("session-darwin");
+    f.publish(f.record(200, "session-darwin", path));
+    const { processBirth: _sync, ...options } = f.options;
+    await onDarwinKernel(1_000, async (spawned, blocking) => {
+      expect(await gjcTranscriptForPane("pane", f.cwd, f.home, { ...options, platform: "darwin" })).toBe(realpathSync(path));
+      expect(spawned.mock.calls).toHaveLength(0);
+      expect(blocking.mock.calls).toHaveLength(0);
+    });
+  } finally { clock.mockRestore(); f.done(); }
 });

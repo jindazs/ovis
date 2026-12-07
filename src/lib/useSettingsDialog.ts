@@ -1,17 +1,19 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { AppLink } from "./deepLink.ts";
+import { keyboardTypingField } from "./keyboard.ts";
 import { onSettingsHistory, recordSettings } from "./settingsHistory.ts";
 
-/** Keeps the Settings dialog navigation state. */
+type TextField = HTMLInputElement | HTMLTextAreaElement;
+
+/** A field whose typed text goes when Settings closes: a search only narrows what is listed. */
+const holdsDraft = (target: EventTarget | null): target is TextField =>
+  (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) && target.type !== "search" && keyboardTypingField(target);
+
 export function useSettingsDialog(initialLink: AppLink | null) {
-  // a link to Settings opens it on its page, for that first opening alone
   const [settingsOpen, setSettingsOpen] = useState(() => initialLink?.settings != null);
   const [settingsLinkPage, setSettingsLinkPage] = useState<string | null>(() => initialLink?.settings ?? null);
-  // the group on that page a link named: in the address while that page is shown
   const [settingsLinkSection, setSettingsLinkSection] = useState<string | null>(() => initialLink?.section ?? null);
-  // the page Settings shows, for the address
   const [settingsPage, setSettingsPage] = useState<string | null>(null);
-  // set by a button that points at one section of Settings, for that opening alone
   const [settingsSection, setSettingsSection] = useState<"updates" | null>(null);
   const closeSettings = useCallback(() => { setSettingsOpen(false); setSettingsSection(null); setSettingsLinkPage(null); setSettingsLinkSection(null); setSettingsPage(null); }, []);
   const settingsLinkPageRef = useRef(settingsLinkPage); settingsLinkPageRef.current = settingsLinkPage;
@@ -19,14 +21,40 @@ export function useSettingsDialog(initialLink: AppLink | null) {
     setSettingsPage(page);
     if (page !== settingsLinkPageRef.current) setSettingsLinkSection(null);
   }, []);
-  // Settings is in the history (lib/settingsHistory.ts): Back out of its last entry closes it,
-  // Forward onto one opens it again, and closing it any other way takes its entries off
   useEffect(() => onSettingsHistory((entry, own) => {
     if (own) return;
     if (entry === null) closeSettings();
     else setSettingsOpen(true);
   }), [closeSettings]);
   useEffect(() => { if (!settingsOpen) recordSettings([]); }, [settingsOpen]);
+  // The fields typed into while Settings is open are its own, or those of a dialog over it: nothing under a
+  // modal takes typing. The fields are asked, not React: a secret's text is in its field alone (src/AGENTS.md).
+  const typedFields = useRef(new Set<TextField>());
+  useEffect(() => {
+    if (!settingsOpen) return;
+    const fields = typedFields.current;
+    const typed = ({ target }: Event): void => { if (holdsDraft(target)) fields.add(target); };
+    document.addEventListener("input", typed, true);
+    return () => { document.removeEventListener("input", typed, true); fields.clear(); };
+  }, [settingsOpen]);
+  const holdsTypedText = (): boolean => [...typedFields.current].some((field) => field.isConnected && field.value !== "");
+  // Settings closes one commit after the landing selects its pane, as when the user closes it over a pane that
+  // changed beneath. Closed in the same commit, the address bar pushes the pane's entry while Settings still
+  // steps back off its own, and that step lands as a Back to the pane before (lib/useAddressBar.ts).
+  const [closeDue, setCloseDue] = useState(false);
+  useLayoutEffect(() => {
+    if (!closeDue) return;
+    setCloseDue(false);
+    // asked again: typing may have come in between the landing and this commit
+    if (!holdsTypedText()) closeSettings();
+  }, [closeDue, closeSettings]);
+  /**
+   * A link or a tapped alert shows its pane (lib/useSelection.ts), so Settings over it closes as Escape closes it.
+   * Not while a field still holds text typed into it: unlike the choices, which are saved as they are made, that would be lost.
+   */
+  const closeSettingsForLanding = (): void => {
+    if (settingsOpen && !holdsTypedText()) setCloseDue(true);
+  };
 
   return {
     settingsOpen,
@@ -40,6 +68,7 @@ export function useSettingsDialog(initialLink: AppLink | null) {
     settingsSection,
     setSettingsSection,
     closeSettings,
+    closeSettingsForLanding,
     onSettingsPage,
   };
 }

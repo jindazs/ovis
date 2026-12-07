@@ -1,7 +1,9 @@
 /**
- * Earlier sessions of a folder, read from each agent's own store, newest first (#1314).
- *
- * Bounded by the #1147 rules: at most the first 64 KiB of any file is read; at most 65536 directory
+ * Bounded by the #1147 rules: at most the first 64 KiB of non-Pi files is read (Claude also reads the
+ * last 64 KiB and the byte before them when a transcript is larger, because Claude Code appends
+ * `customTitle`, `aiTitle` and `summary` near EOF). Pi alone uses the
+ * asynchronous bounded streaming reader in pi-session-metadata.ts (its work/deadline policy
+ * is documented there), to find late names and prompts without retaining history. At most 65536 directory
  * entries are walked per listing (taken or passed over) and at most 16384 lstats time the entries
  * taken (a session file one, a Grok session folder three), and the entries taken are all ordered by
  * time before any is checked, so the newest of them are checked first whatever the readdir order (a
@@ -13,13 +15,13 @@
  * (realpath) and refused when it lands outside the agent's store, nested subagent files
  * included: only a store's own session files are listed, never a file a link makes look like
  * one. SQLite stores are opened read-only and asked for at most 50 sessions, their text cut in
- * the query. Nothing here starts an agent or reads a whole transcript.
+ * the query. Nothing here starts an agent or loads a whole transcript into memory.
  *
  * A row's first message is prompt text: the route returns it only to a connection that may
  * drive (session-history-routes.ts), and it is never logged.
  */
 import { constants as sqliteConstants, Database } from "bun:sqlite";
-import { closeSync, constants, fstatSync, lstatSync, opendirSync, openSync, readSync, realpathSync, statSync, type BigIntStats, type Dir, type Dirent, type Stats } from "node:fs";
+import { closeSync, constants, fstat, fstatSync, lstatSync, opendirSync, open, openSync, readSync, realpathSync, statSync, type BigIntStats, type Dir, type Dirent, type Stats } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep, win32 } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -28,31 +30,28 @@ import type { SessionHistoryAgent, SessionHistoryRow } from "../shared/protocol.
 import { agyUserText } from "./agy.ts";
 import { claudeProjectDir } from "./claude-store.ts";
 import { cmdSlug } from "./cmd.ts";
+import { codexIndexedNames, codexStoredLabels } from "./codex-session-labels.ts";
 import { grokSessionGroups } from "./grok-store.ts";
 import { directoryKey, interactiveCodexRollout, storedCwds, withoutVerbatimPrefix } from "./codex.ts";
+import { hermesHome } from "./hermes-home.ts";
+import { ompStoreLayout } from "./omp.ts";
 import { opencodeDatabasePath } from "./opencode.ts";
+import { environmentHome } from "./user-home.ts";
+import { defaultPiSessionReader, PI_CACHE_ENTRIES, PI_HEADER_DEADLINE_MS, PiMetadataBusy, PiMetadataDeadline, type PiSessionReader } from "./pi-session-metadata.ts";
+import type { PiLabel } from "./pi-session-label.ts";
+import { STORED_SESSION_ARG, STORED_SESSION_ID } from "./session-resume.ts";
 
-/** At most this much of any one file is read. */
 export const HEAD_BYTES = 64 * 1024;
+export const TAIL_BYTES = 64 * 1024;
 /**
- * At most this many checks for one listing. A check is one session file's resolution with its stat
- * (spent even when the resolution fails or lands outside the store), or one resolution or stat of a
- * store, a folder or a database. A listing's per-candidate lstats are bounded by MAX_ENTRIES instead.
+ * A check is one session file's resolution with its stat (spent even when the resolution fails or
+ * lands outside the store), or one resolution or stat of a store, a folder or a database.
  */
 export const MAX_STATS = 400;
-/**
- * At most this many times are taken for one listing, every folder's together: one lstat for each
- * session file taken, three for a Grok session folder (its two files, else itself), none for a
- * Codex day folder. None of these is a check. Bun's opendirSync still reads a whole folder from the
- * kernel before any of it.
- */
+const CODEX_METADATA_STATS = 8;
+/** Bun's opendirSync still reads a whole folder from the kernel before any of it. */
 export const MAX_ENTRIES = 16384;
-/**
- * At most this many directory entries are walked for one listing, every folder's together, taken or
- * passed over (Claude's per-session folders, say): passed-over entries cost the walk, not MAX_ENTRIES.
- */
 export const MAX_WALK = 65536;
-/** At most this many sessions are returned. */
 export const MAX_ROWS = 50;
 const TITLE_CHARS = 200;
 const MESSAGE_CHARS = 2000;
@@ -65,76 +64,28 @@ export function isSessionHistoryAgent(value: string): value is SessionHistoryAge
 }
 
 export interface SessionHistoryOptions {
-  /** The user's home; defaults to this process's. */
   home?: string;
-  /** The environment the stores are found by; defaults to this process's. */
   env?: Record<string, string | undefined>;
-  /** Explicit stores, as the server's own options name them. */
   codexHome?: string;
   opencodeDb?: string;
   hermesHome?: string;
-  /** Reads at most `max` bytes from the start of the checked file, opened (tests count the bytes): it gets the descriptor alone. */
+  piReader?: PiSessionReader;
+  /** Reads at most `max` bytes from the start of a checked non-Pi file (tests count bytes): descriptor only. */
   readHead?: (fd: number, max: number) => Buffer;
-  /** Stats a path the listing looks at (tests count the calls). */
+  /** Reads at most `max` bytes from `offset` near the end of a checked file (tests count bytes): descriptor only. */
+  readTail?: (fd: number, offset: number, max: number) => Buffer;
   stat?: (path: string, bigint?: boolean) => Stats | BigIntStats;
-  /** Resolves a path the listing looks at (tests count the calls); defaults to realpathSync. */
   resolve?: (path: string) => string;
-  /** A listed entry's own time, its link not followed (tests count the calls); defaults to lstatSync. */
   lstat?: (path: string) => Stats;
-  /** Stats an opened file's descriptor (tests change the identity it reports); defaults to fstatSync. */
   fstat?: (fd: number, bigint?: boolean) => Stats | BigIntStats;
-  /** Called right after a store's database opens, before it is read (tests write to the store then). */
   opened?: (path: string, immutable: boolean, db: Database) => void;
-  /** Opens a folder to walk its entries (tests count the entries walked); defaults to opendirSync. */
   opendir?: (dir: string) => Dir;
-  /** Checks already spent when the listing starts (tests place a check at the bound). */
   spent?: number;
-  /** The OS whose folder rules apply; defaults to this one's (tests take Windows's on any OS). */
   platform?: NodeJS.Platform;
   /** Resolves a Windows cwd to its canonical long form (tests map an 8.3 alias); defaults to realpathSync.native. */
   realpath?: (path: string) => string;
-  /** The temp folder omp keys sessions below; defaults to os.tmpdir(). */
   tmpdir?: string;
 }
-
-/** A session id safe to put after a flag: it cannot be read as another option. */
-const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$/;
-
-/**
- * How each agent reopens one session by id, verified before it was enabled. argv[0] is the
- * agent kind herdr's manifest launches; the rest are its arguments.
- */
-const RESUME: Record<SessionHistoryAgent, (id: string) => string[]> = {
-  // https://code.claude.com/docs/en/cli-reference: `--resume`, `-r` "Resume a specific session by ID or name"
-  claude: (id) => ["claude", "--resume", id],
-  // server/codex.ts:1049 (resumedThread reads `codex resume <thread>`); https://learn.chatgpt.com/docs/developer-commands
-  // "`codex resume` Continue an interactive session by ID"
-  codex: (id) => ["codex", "resume", id],
-  // @earendil-works/pi-coding-agent 0.86.0 README.md:251: `pi --session <path|id> # Use specific session file or ID`
-  pi: (id) => ["pi", "--session", id],
-  // @oh-my-pi/pi-coding-agent 17.4.1 CHANGELOG.md:158 and :976: `omp --resume <id>`
-  omp: (id) => ["omp", "--resume", id],
-  // gajae-code (https://github.com/Yeachan-Heo/gajae-code), its docs embedded in the gjc build of
-  // 2026-10-18: "### `--resume <value>`", and its exit banner prints `gjc --resume <id>`
-  gjc: (id) => ["gjc", "--resume", id],
-  // https://commandcode.ai/docs/reference/cli: "`--session <path|id>` Resume a session by transcript
-  // path (`.jsonl`) or a unique session-id prefix"
-  cmd: (id) => ["cmd", "--session", id],
-  // omo-ai 5.1.38, node_modules/@code-yeongyu/senpi/dist/cli/args.js:389: "`--session-id <id>` Use
-  // exact project session ID"; server/omo.ts:313 reads the same flag from a running omo
-  omo: (id) => ["omo", "--session-id", id],
-  // https://opencode.ai/docs/cli/: `--session`, `-s` "Session ID to continue"
-  opencode: (id) => ["opencode", "--session", id],
-  // hermes-agent 354724fb085162678964c116ceb4c40fc57c717c, hermes_cli/_parser.py:98:
-  // "hermes --resume <session_id>  Resume a specific session by ID"
-  hermes: (id) => ["hermes", "--resume", id],
-  // https://docs.x.ai/build/features/sessions: "grok --resume <session-id>   # a specific session"
-  grok: (id) => ["grok", "--resume", id],
-  // https://antigravity.google/docs/cli/commands/resume: "agy --conversation <conversation-id>"
-  agy: (id) => ["agy", "--conversation", id],
-  // server/conversation.ts:1455-1459 (devinSessionForPane reads `--resume <id>` / `--resume=<id>`)
-  devin: (id) => ["devin", "--resume", id],
-};
 
 type Row = SessionHistoryRow;
 type Json = Record<string, unknown>;
@@ -167,7 +118,7 @@ function row(agent: SessionHistoryAgent, id: string, fields: { title?: string | 
     firstMessage: clip(fields.firstMessage ?? null, MESSAGE_CHARS),
     startedAt: fields.startedAt ?? null,
     updatedAt: fields.updatedAt,
-    resume: SAFE_ID.test(id) ? { argv: RESUME[agent](id) } : null,
+    resume: STORED_SESSION_ID.test(id) ? { argv: [agent, STORED_SESSION_ARG[agent], id] } : null,
   };
 }
 
@@ -186,14 +137,32 @@ const inside = (root: string, path: string): boolean => {
   return child !== "" && child !== ".." && !child.startsWith(`..${sep}`) && !isAbsolute(child);
 };
 
-/** A file identity field as bigint (a stat taken without bigint gives a number). */
 const bigintOf = (value: number | bigint): bigint => typeof value === "bigint" ? value : BigInt(value);
 
-/** At most `max` bytes from the start of an open file. */
 function defaultReadHead(fd: number, max: number): Buffer {
   const buffer = Buffer.alloc(max);
   const length = readSync(fd, buffer, 0, max, 0);
   return buffer.subarray(0, length);
+}
+
+function defaultReadTail(fd: number, offset: number, max: number): Buffer {
+  const buffer = Buffer.alloc(max);
+  let total = 0;
+  while (total < max) {
+    const length = readSync(fd, buffer, total, max - total, offset + total);
+    if (length <= 0) break;
+    total += length;
+  }
+  return buffer.subarray(0, total);
+}
+
+/** The whole lines of a file's last `maxBytes`, read with the byte before them, which tells a line starting there from a cut one. */
+function tailLines(fd: number, size: number, maxBytes: number, read = defaultReadTail): string[] {
+  const offset = Math.max(0, size - maxBytes);
+  const boundary = offset > 0 ? 1 : 0;
+  const buffer = read(fd, offset - boundary, size - offset + boundary);
+  const lines = buffer.toString("utf8", boundary).split("\n");
+  return boundary === 0 || buffer[0] === 0x0a ? lines : lines.slice(1);
 }
 
 /**
@@ -211,10 +180,25 @@ function openChecked(budget: Budget, file: { real: string; dev: bigint; ino: big
   } catch (error) { closeSync(fd); throw error; }
 }
 
-/**
- * One listing's bounds: every check of a path (store, folder, file or database), a resolution or a
- * stat, counts against MAX_STATS whatever it finds, and every directory entry read against MAX_ENTRIES.
- */
+const defaultFstat = (fd: number, bigint?: boolean): Stats | BigIntStats => bigint ? fstatSync(fd, { bigint: true }) : fstatSync(fd);
+
+async function openPiChecked(budget: Budget, file: Found, checkActive: () => void): Promise<number | null> {
+  const fd = await new Promise<number | null>((done, fail) => open(file.real, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0), (error, fd) => {
+    if (error?.code === "ELOOP") done(null);
+    else if (error) fail(error);
+    else done(fd);
+  }));
+  if (fd === null) return null;
+  try {
+    checkActive();
+    const opened = budget.fstatOf !== defaultFstat ? budget.fstatOf(fd, true)
+      : await new Promise<BigIntStats>((done, fail) => fstat(fd, { bigint: true }, (error, stat) => error ? fail(error) : done(stat)));
+    checkActive();
+    if (!opened.isFile() || bigintOf(opened.dev) !== file.dev || bigintOf(opened.ino) !== file.ino) { closeSync(fd); return null; }
+    return fd;
+  } catch (error) { closeSync(fd); throw error; }
+}
+
 class Budget {
   used = 0;
   entries = 0;
@@ -224,12 +208,17 @@ class Budget {
     readonly platform: NodeJS.Platform,
     private readonly resolveOf: (path: string) => string = realpathSync,
     private readonly lstatOf: (path: string) => Stats = lstatSync,
-    readonly fstatOf: (fd: number, bigint?: boolean) => Stats | BigIntStats = (fd, bigint) => bigint ? fstatSync(fd, { bigint: true }) : fstatSync(fd),
+    readonly fstatOf: (fd: number, bigint?: boolean) => Stats | BigIntStats = defaultFstat,
     private readonly opendirOf: (dir: string) => Dir = opendirSync,
     readonly onOpened: (path: string, immutable: boolean, db: Database) => void = () => {},
+    private readonly maxStats = MAX_STATS,
   ) {}
 
-  get exhausted(): boolean { return this.used >= MAX_STATS; }
+  get exhausted(): boolean { return this.used >= this.maxStats; }
+
+  withStatLimit(maxStats: number): Budget {
+    return new Budget(this.statOf, this.platform, this.resolveOf, this.lstatOf, this.fstatOf, this.opendirOf, this.onOpened, maxStats);
+  }
 
   stat(path: string): Stats | null {
     if (this.exhausted) return null;
@@ -237,10 +226,6 @@ class Budget {
     try { return this.statOf(path) as Stats; } catch { return null; }
   }
 
-  /**
-   * A file's stat with its identity in bigint, as one counted check; null once spent, or when it is
-   * gone. `again`: the same file's identity once more, part of the check already made, not another.
-   */
   identity(path: string, again = false): { isFile: boolean; dev: bigint; ino: bigint } | null {
     if (!again) {
       if (this.exhausted) return null;
@@ -249,17 +234,13 @@ class Budget {
     try { const stat = this.statOf(path, true); return { isFile: stat.isFile(), dev: bigintOf(stat.dev), ino: bigintOf(stat.ino) }; } catch { return null; }
   }
 
-  /** The path resolved (realpath), as one counted check; null once spent, or when it does not resolve. */
   resolve(path: string): string | null {
     if (this.exhausted) return null;
     this.used++;
     try { return this.resolveOf(path); } catch { return null; }
   }
 
-  /**
-   * A session file, as one check: its resolution, and its stat once it resolves inside `root`. The
-   * check is spent whatever the resolution finds (a dangling or outside link costs it too).
-   */
+  /** The check is spent whatever the resolution finds (a dangling or outside link costs it too). */
   file(path: string, root: string): { real: string; stat: Stats | BigIntStats } | null {
     if (this.exhausted) return null;
     this.used++;
@@ -270,12 +251,6 @@ class Budget {
     try { return { real, stat: this.statOf(real, true) }; } catch { return null; }
   }
 
-  /**
-   * A folder's entries that `keep` takes (decided from the entry alone: its name and type), unordered,
-   * as many as the listing has left. Every entry walked counts against MAX_WALK, taken or passed over
-   * (a Claude session's folder of subagent transcripts, say); a taken one reserves `lstats` of
-   * MAX_ENTRIES for the times taken of it later. None for an unreadable folder.
-   */
   list(dir: string, keep: (entry: Dirent) => boolean = () => true, lstats = 0): Dirent[] {
     const found: Dirent[] = [];
     let handle: Dir | undefined;
@@ -290,12 +265,11 @@ class Budget {
         this.entries += lstats;
         found.push(entry);
       }
-    } catch { /* an unreadable folder lists nothing */ }
-    finally { try { handle?.closeSync(); } catch { /* already closed */ } }
+    } catch { }
+    finally { try { handle?.closeSync(); } catch { } }
     return found;
   }
 
-  /** A listed entry's own modification time, its link not followed; null when it is gone. */
   modified(path: string): number | null {
     try { return this.lstatOf(path).mtimeMs; } catch { return null; }
   }
@@ -315,7 +289,7 @@ class Budget {
     if (directoryKey(left) === directoryKey(right)) return true;
     // one Windows folder in two spellings needs no file IDs; the letter case still does (#587)
     if (this.platform === "win32" && windowsFolder(left) === windowsFolder(right)) return true;
-    if (this.platform !== "win32" || this.used + 2 > MAX_STATS) return false;
+    if (this.platform !== "win32" || this.used + 2 > this.maxStats) return false;
     this.used += 2;
     try {
       const a = this.statOf(left, true);
@@ -325,9 +299,13 @@ class Budget {
   }
 }
 
-/** A store being read: its resolved root, the listing's budget, and how files are read. */
 class Scan {
-  constructor(readonly root: string, readonly budget: Budget, private readonly reader: (fd: number, max: number) => Buffer) {}
+  constructor(
+    readonly root: string,
+    readonly budget: Budget,
+    private readonly reader: (fd: number, max: number) => Buffer,
+    private readonly tailReader: (fd: number, offset: number, max: number) => Buffer = defaultReadTail,
+  ) {}
 
   get exhausted(): boolean { return this.budget.exhausted; }
 
@@ -339,7 +317,6 @@ class Scan {
     return { real, mtimeMs: Number(stat.mtimeMs), size: Number(stat.size), dev: bigintOf(stat.dev), ino: bigintOf(stat.ino) };
   }
 
-  /** At most HEAD_BYTES of a resolved file, split in lines; `cut` when the file goes on past them. */
   head(file: Found): { lines: string[]; cut: boolean } {
     let head: Buffer;
     try {
@@ -349,7 +326,6 @@ class Scan {
     return { lines: head.toString("utf8").split("\n"), cut: head.length >= HEAD_BYTES && file.size > head.length };
   }
 
-  /** The complete lines of the head: a cut last line is no record. */
   lines(file: Found): string[] {
     const { lines, cut } = this.head(file);
     return cut ? lines.slice(0, -1) : lines;
@@ -361,6 +337,22 @@ class Scan {
       try { return [record(JSON.parse(line))]; } catch { return []; }
     });
   }
+
+  tailRecords(file: Found): Json[] {
+    let lines: string[];
+    try {
+      const fd = openChecked(this.budget, file);
+      try {
+        // the open file's own size: it may have grown or been cut since its stat
+        const size = Number(this.budget.fstatOf(fd).size);
+        lines = size > HEAD_BYTES ? tailLines(fd, size, TAIL_BYTES, this.tailReader) : [];
+      } finally { closeSync(fd); }
+    } catch { return []; }
+    return lines.flatMap((line) => {
+      if (line.trim() === "") return [];
+      try { return [record(JSON.parse(line))]; } catch { return []; }
+    });
+  }
 }
 
 function storeRoot(budget: Budget, path: string): string | null {
@@ -368,12 +360,11 @@ function storeRoot(budget: Budget, path: string): string | null {
   return budget.resolve(path);
 }
 
-function scanOf(budget: Budget, path: string, read: SessionHistoryOptions["readHead"]): Scan | null {
+function scanOf(budget: Budget, path: string, read: SessionHistoryOptions["readHead"], readTail?: SessionHistoryOptions["readTail"]): Scan | null {
   const root = storeRoot(budget, path);
-  return root === null ? null : new Scan(root, budget, read ?? defaultReadHead);
+  return root === null ? null : new Scan(root, budget, read ?? defaultReadHead, readTail ?? defaultReadTail);
 }
 
-/** These folders' entries newest first by their own times (a link not followed), within the listing's entry bound. */
 function newestEntries(budget: Budget, dirs: readonly string[], keep: (entry: Dirent) => boolean, lstats = 1, timeOf: (path: string) => number | null = (path) => budget.modified(path)): string[] {
   return dirs.flatMap((dir) => budget.list(dir, keep, lstats).flatMap((entry) => {
     const path = join(dir, entry.name);
@@ -471,6 +462,69 @@ function piFamilyRow(agent: SessionHistoryAgent, scan: Scan, file: Found, cwds: 
   return row(agent, id, { title, firstMessage, startedAt: iso(header.timestamp), updatedAt: new Date(file.mtimeMs).toISOString() });
 }
 
+async function piSessions(sessions: string, folders: readonly string[], cwds: readonly string[], budget: Budget, reader: PiSessionReader): Promise<Row[]> {
+  const scan = scanOf(budget, sessions, undefined);
+  const directories = folders.map((folder) => join(sessions, folder));
+  const files = scan === null ? [] : sessionFiles(scan, directories);
+  const scope = JSON.stringify(directories.map((directory) => resolve(directory)));
+  reader.retain(scope, files.map((file) => file.real));
+  if (scan === null) return [];
+  const deadline = performance.now() + reader.listingDeadlineMs;
+  const headerDeadline = performance.now() + Math.max(PI_HEADER_DEADLINE_MS, reader.listingDeadlineMs);
+  const rows: Row[] = [];
+  const selected: Array<{ index: number; file: Found; header: NonNullable<PiLabel["header"]> }> = [];
+  let incomplete = false;
+  let unfinishedHeaders = 0;
+  let cacheTouches = 0;
+  const headerCacheLimit = Math.floor(PI_CACHE_ENTRIES * 3 / 4);
+  for (const file of files) {
+    if (rows.length >= MAX_ROWS) break;
+    if (unfinishedHeaders >= MAX_ROWS || cacheTouches >= headerCacheLimit) { incomplete = true; break; }
+    let rejected = false;
+    let retainedHeaderless = false;
+    try {
+      const label = await reader.read((checkActive) => openPiChecked(budget, file, checkActive), headerDeadline, {
+        path: file.real, scope,
+        headerless: () => { retainedHeaderless = true; },
+        acceptHeader: (header) => {
+          rejected = !PI_VERSIONS.has(header.version) || header.id === "" || header.cwd === "" || !cwdMatches(budget, header.cwd, cwds);
+          return !rejected;
+        },
+      }, "header");
+      const header = label?.header;
+      if (label && header) {
+        rows.push(row("pi", header.id, { title: label.title, firstMessage: label.firstMessage, startedAt: iso(header.timestamp), updatedAt: new Date(file.mtimeMs).toISOString() }));
+        // A row already labelled is complete; rescanning it would spend the label deadline
+        // ahead of the unfinished rows after it on every open.
+        if (label.title === null && label.firstMessage === null) selected.push({ index: rows.length - 1, file, header });
+      } else if (label) { incomplete = true; unfinishedHeaders++; }
+      else rejected = !retainedHeaderless;
+    } catch (error) {
+      if (!(error instanceof PiMetadataBusy) || error.reason === "stopped" || error.reason === "queue") throw error;
+      incomplete = true;
+    } finally {
+      if (!rejected) cacheTouches++;
+    }
+  }
+  if (rows.length === 0 && incomplete) throw new PiMetadataBusy();
+  // A slow header pass must not starve labels on every open: keep a quarter of the listing
+  // deadline for label reads, so each listing still makes bounded progress.
+  const labelDeadline = Math.max(deadline, performance.now() + reader.listingDeadlineMs / 4);
+  for (const { index, file, header: checked } of selected) {
+    try {
+      const label = await reader.read((checkActive) => openPiChecked(budget, file, checkActive), labelDeadline, { path: file.real, scope });
+      const header = label?.header;
+      // A changed identity must not replace that established row during this listing.
+      if (!label || !header || header.id !== checked.id || header.cwd !== checked.cwd || header.version !== checked.version) continue;
+      rows[index] = row("pi", header.id, { title: label.title, firstMessage: label.firstMessage, startedAt: iso(header.timestamp), updatedAt: new Date(file.mtimeMs).toISOString() });
+    } catch (error) {
+      if (!(error instanceof PiMetadataBusy) || error.reason === "stopped") throw error;
+      if (error instanceof PiMetadataDeadline || error.reason === "queue") break;
+    }
+  }
+  return rows;
+}
+
 function piFamily(agent: SessionHistoryAgent, sessions: string, folders: readonly string[], cwds: readonly string[], budget: Budget, read: SessionHistoryOptions["readHead"], idFromName = false): Row[] {
   const scan = scanOf(budget, sessions, read);
   if (scan === null) return [];
@@ -491,13 +545,22 @@ function claudeRow(scan: Scan, file: Found, cwds: readonly string[]): Row | null
   if (!CLAUDE_SESSION.test(id)) return null;
   const records = scan.records(file);
   let seenCwd: string | null = null;
-  let title: string | null = null;
+  let customTitle: string | null = null;
+  let aiTitle: string | null = null;
+  let summary: string | null = null;
   let firstMessage: string | null = null;
   let startedAt: string | null = null;
+  const absorbTitle = (value: Json) => {
+    // a title record of another session (lines a resumed or forked session copied) names that one, as Claude Code reads it
+    if (str(value.sessionId) !== null && value.sessionId !== id) return;
+    customTitle = str(value.customTitle) ?? customTitle;
+    aiTitle = str(value.aiTitle) ?? aiTitle;
+    if (value.type === "summary") summary = str(value.summary) ?? summary;
+  };
   for (const value of records) {
     seenCwd ??= str(value.cwd);
     startedAt ??= iso(value.timestamp);
-    title = str(value.customTitle) ?? str(value.aiTitle) ?? (value.type === "summary" ? str(value.summary) : null) ?? title;
+    absorbTitle(value);
     if (firstMessage === null && value.type === "user" && value.isMeta !== true && value.isSidechain !== true) {
       const text = textOf(record(value.message).content);
       if (text !== null && !CLAUDE_NOT_PROMPT.test(text)) firstMessage = text;
@@ -505,12 +568,23 @@ function claudeRow(scan: Scan, file: Found, cwds: readonly string[]): Row | null
   }
   // the project folder's name is lossy (`a_b` and `a-b` share it): a recorded cwd decides
   if (seenCwd !== null && !cwdMatches(scan.budget, seenCwd, cwds)) return null;
+  // Claude Code appends customTitle, aiTitle, and summary near EOF, past HEAD_BYTES on longer sessions
+  if (file.size > HEAD_BYTES) {
+    const tail = scan.tailRecords(file);
+    // a head cut inside its first record holds no cwd: then the tail's decides, and with none the tail names nothing
+    if (seenCwd === null) {
+      for (const value of tail) seenCwd ??= str(value.cwd);
+      if (seenCwd !== null && !cwdMatches(scan.budget, seenCwd, cwds)) return null;
+    }
+    if (seenCwd !== null) for (const value of tail) absorbTitle(value);
+  }
+  const title = customTitle ?? aiTitle ?? summary;
   return row("claude", id, { title, firstMessage, startedAt, updatedAt: new Date(file.mtimeMs).toISOString() });
 }
 
-function claudeSessions(cwds: readonly string[], home: string, env: Record<string, string | undefined>, budget: Budget, read: SessionHistoryOptions["readHead"]): Row[] {
+function claudeSessions(cwds: readonly string[], home: string, env: Record<string, string | undefined>, budget: Budget, read: SessionHistoryOptions["readHead"], readTail: SessionHistoryOptions["readTail"]): Row[] {
   const projects = join(env["CLAUDE_CONFIG_DIR"] || join(home, ".claude"), "projects");
-  const scan = scanOf(budget, projects, read);
+  const scan = scanOf(budget, projects, read, readTail);
   if (scan === null) return [];
   return rowsOf(sessionFiles(scan, cwds.map((cwd) => join(projects, claudeProjectDir(cwd)))), (file) => claudeRow(scan, file, cwds));
 }
@@ -527,7 +601,6 @@ function codexRow(scan: Scan, file: Found, cwds: readonly string[]): Row | null 
   let header: Json;
   try {
     const parsed = record(JSON.parse(lines[0]!));
-    // interactive threads only, by the rule codex.ts reads them with
     if (parsed.type !== "session_meta" || !interactiveCodexRollout(parsed.payload, basename(file.real))) return null;
     header = record(parsed.payload);
   } catch { return null; }
@@ -541,17 +614,14 @@ function codexRow(scan: Scan, file: Found, cwds: readonly string[]): Row | null 
       const value = record(JSON.parse(line));
       const payload = record(value.payload);
       if (value.type === "event_msg" && payload.type === "user_message") { firstMessage = str(payload.message); break; }
-    } catch { /* not a record */ }
+    } catch { }
   }
   return row("codex", id, { firstMessage, startedAt, updatedAt: new Date(file.mtimeMs).toISOString() });
 }
 
-function codexSessions(cwds: readonly string[], codexHome: string, budget: Budget, read: SessionHistoryOptions["readHead"]): Row[] {
-  const sessions = join(codexHome, "sessions");
-  const scan = scanOf(budget, sessions, read);
-  if (scan === null) return [];
+function codexRolloutRows(scan: Scan, sessions: string, cwds: readonly string[]): Row[] {
+  const { budget } = scan;
   const desc = (dir: string) => budget.list(dir, (entry) => /^\d+$/.test(entry.name)).map((entry) => entry.name).sort().reverse();
-  // newest day first, so the files looked at are the newest ones
   const files: Found[] = [];
   walk: for (const year of desc(sessions)) {
     for (const month of desc(join(sessions, year))) {
@@ -565,6 +635,42 @@ function codexSessions(cwds: readonly string[], codexHome: string, budget: Budge
   return rowsOf(files, (file) => codexRow(scan, file, cwds));
 }
 
+function codexSessions(cwds: readonly string[], codexHome: string, budget: Budget, read: SessionHistoryOptions["readHead"]): Row[] {
+  const sessions = join(codexHome, "sessions");
+  const scan = scanOf(budget, sessions, read);
+  if (scan === null) return [];
+  const listed = codexRolloutRows(scan, sessions, cwds);
+  if (listed.length === 0) return listed;
+  // Looking up optional labels cannot displace rollouts or lose labels when the rollout budget is full.
+  const labelsBudget = budget.withStatLimit(CODEX_METADATA_STATS);
+  const index = scanOf(labelsBudget, codexHome, undefined)?.file(join(codexHome, "session_index.jsonl")) ?? null;
+  let names: ReadonlyMap<string, string> | undefined;
+  if (index !== null) {
+    try {
+      const fd = openChecked(labelsBudget, index);
+      try { names = codexIndexedNames(tailLines(fd, index.size, HEAD_BYTES)); } finally { closeSync(fd); }
+    } catch { /* An unavailable index does not hide the rollout. */ }
+  }
+  const metadata = withDatabase(labelsBudget, codexHome, join(codexHome, "state_5.sqlite"), (db) =>
+    codexStoredLabels(db, listed.map(({ id }) => id), { title: TITLE_CHARS * 4, message: MESSAGE_CHARS * 4 }));
+  return listed.map((entry) => {
+    const id = entry.id.toLowerCase();
+    const stored = metadata?.get(id);
+    const storedPrompt = stored?.firstMessage ?? null;
+    const legacyTitle = clip(stored?.legacyTitle ?? null, TITLE_CHARS);
+    const repeatsPrompt = legacyTitle === clip(storedPrompt, TITLE_CHARS) || legacyTitle === clip(entry.firstMessage, TITLE_CHARS);
+    const indexedName = names?.get(id);
+    const title = indexedName === undefined
+      ? clip(stored?.name ?? null, TITLE_CHARS) ?? (repeatsPrompt ? null : legacyTitle)
+      : clip(indexedName, TITLE_CHARS);
+    return {
+      ...entry,
+      title,
+      firstMessage: entry.firstMessage ?? clip(storedPrompt, MESSAGE_CHARS),
+    };
+  });
+}
+
 /* ---------------------------------------------------------------------------------------------
  * Grok: `$GROK_HOME/sessions/<group>/<session>/summary.json` with `info.{id,cwd}`, and the prompts in
  * `updates.jsonl` beside it. A group is the cwd URI-encoded or, for a long one, a native hashed name
@@ -572,7 +678,6 @@ function codexSessions(cwds: readonly string[], codexHome: string, budget: Budge
  * grok-store.ts lists them, and each session's own `info.cwd` decides.
  * ------------------------------------------------------------------------------------------- */
 
-/** Whether a recorded cwd is one of the pane's spellings: free when spelled alike, else one counted identity check. */
 function cwdMatches(budget: Budget, recorded: string, cwds: readonly string[]): boolean {
   return cwds.some((cwd) => directoryKey(recorded) === directoryKey(cwd) || (budget.platform === "win32" && windowsFolder(recorded) === windowsFolder(cwd)))
     || budget.sameFolder(recorded, cwds.at(-1)!);
@@ -615,8 +720,6 @@ function grokSessions(cwds: readonly string[], home: string, env: Record<string,
     return times.length > 0 ? Math.max(...times) : budget.modified(dir);
   };
   const sessionDirs = (group: string): string[] => {
-    // newest first, within the listing's entry bound, so the checks go to the newest sessions
-    // up to three lstats each: its two files, else the folder itself
     return newestEntries(budget, [join(scan.root, group)], (entry) => entry.isDirectory(), 3, written);
   };
   const rows: Row[] = [];
@@ -627,7 +730,6 @@ function grokSessions(cwds: readonly string[], home: string, env: Record<string,
       if (found) rows.push(found);
     }
   };
-  // the cwd's own group is known by name: read it whatever else the store holds
   const encoded = new Set(cwds.map((spelling) => encodeURIComponent(spelling)));
   for (const group of encoded) readGroup(group);
   // a hashed group (a long cwd) is known only by what its sessions record: another folder's
@@ -636,7 +738,6 @@ function grokSessions(cwds: readonly string[], home: string, env: Record<string,
   for (const group of grokSessionGroups(grokHome)?.groups ?? []) {
     if (scan.exhausted) break;
     if (encoded.has(group) || cwds.every((spelling) => otherFolder(group, spelling, budget.platform))) continue;
-    // listed once: the same folders say whose group it is and are then read
     const dirs = sessionDirs(group);
     if (grokGroupCwd(scan, dirs, cwds)) readGroup(group, dirs);
   }
@@ -670,7 +771,6 @@ function windowsFolder(path: string): string {
   return /^[a-z]:/.test(trimmed) ? trimmed[0]!.toUpperCase() + trimmed.slice(1) : trimmed;
 }
 
-/** Whether a hashed group holds this cwd's sessions: the first readable of at most three summaries says. */
 function grokGroupCwd(scan: Scan, dirs: readonly string[], cwds: readonly string[]): boolean {
   for (const dir of dirs.slice(0, 3)) {
     const file = scan.file(join(dir, "summary.json"));
@@ -678,7 +778,7 @@ function grokGroupCwd(scan: Scan, dirs: readonly string[], cwds: readonly string
     try {
       const recorded = str(record(record(JSON.parse(scan.lines(file).join("\n"))).info).cwd);
       return recorded !== null && cwdMatches(scan.budget, recorded, cwds);
-    } catch { /* unreadable summary: ask the next */ }
+    } catch { }
   }
   return false;
 }
@@ -716,7 +816,7 @@ function withDatabase<T>(budget: Budget, storeDir: string, path: string, read: (
     if (first === null) return null;
     db = first.db;
     let answer: { value: T } | null = null;
-    try { db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`); answer = { value: read(db) }; } catch { /* read again below when immutable */ }
+    try { db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`); answer = { value: read(db) }; } catch { }
     db.close();
     db = undefined;
     if (!first.immutable) return answer?.value ?? null;
@@ -794,7 +894,6 @@ function openDatabase(budget: Budget, real: string, fd: number, checked: { dev: 
   }
   const db = new Database(immutable ? `${pathToFileURL(real).href}?immutable=1` : real, flags | sqliteConstants.SQLITE_OPEN_NOFOLLOW);
   budget.onOpened(real, immutable, db);
-  // part of the database's one check: a database checked at the 400th check is still listed
   const again = budget.identity(real, true);
   if (!again?.isFile || again.dev !== checked.dev || again.ino !== checked.ino) { db.close(); return null; }
   return { db, immutable };
@@ -802,7 +901,6 @@ function openDatabase(budget: Budget, real: string, fd: number, checked: { dev: 
 
 const tableExists = (db: Database, name: string) => db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== null;
 const columnsOf = (db: Database, table: string) => new Set(db.query<{ name: string }, []>(`SELECT name FROM pragma_table_info('${table}')`).all().map((column) => column.name));
-/** The spellings a store may hold this cwd in (codex.ts storedCwds, plus the drive-letter key). */
 const cwdSpellings = (cwd: string): string[] => [...new Set([cwd, directoryKey(cwd), ...storedCwds(cwd)])];
 const spellingsOf = (cwds: readonly string[]): string[] => [...new Set(cwds.flatMap(cwdSpellings))];
 const placeholders = (values: readonly unknown[]) => values.map(() => "?").join(", ");
@@ -820,7 +918,7 @@ function opencodeSessions(cwds: readonly string[], storeDir: string, path: strin
       const first = db.query<{ data: string }, [string]>(`SELECT substr(data, 1, ${HEAD_BYTES}) AS data FROM session_message WHERE session_id = ? AND type = 'user' ORDER BY seq LIMIT 1`);
       return sessions.map((session) => {
         let firstMessage: string | null = null;
-        try { firstMessage = str(record(JSON.parse(first.get(session.id)?.data ?? "null")).text); } catch { /* cut by the read */ }
+        try { firstMessage = str(record(JSON.parse(first.get(session.id)?.data ?? "null")).text); } catch { }
         return row("opencode", session.id, { title: session.title, firstMessage, startedAt: iso(session.created), updatedAt: iso(session.updated) ?? new Date(0).toISOString() });
       });
     }
@@ -841,13 +939,65 @@ function opencodeSessions(cwds: readonly string[], storeDir: string, path: strin
           try {
             const value = record(JSON.parse(part.data));
             if (value.type === "text" && (firstMessage = str(value.text)) !== null) break;
-          } catch { /* cut by the read */ }
+          } catch { }
         }
       }
       return row("opencode", session.id, { title: session.title, firstMessage, startedAt: iso(session.created), updatedAt: iso(session.updated) ?? new Date(0).toISOString() });
     });
   }) ?? [];
 }
+
+/**
+ * The children Hermes lists as conversations of their own, each opened by `hermes --resume <its id>`:
+ * a /branch and a gateway reset (hermes-agent 354724fb, hermes_state_common.py _LISTABLE_CHILD_SQL;
+ * scripts/hermes-history-schema-probe.ts recorded it in server/fixtures/hermes-history/evidence.json).
+ * A marker counts only when it names the row's own parent: a compression continuation inherits its
+ * parent's model_config, markers included (as Hermes's own _non_continuation_child_sql reads them).
+ * An older row with no marker key is a branch when its parent ended "branched" before it started, or
+ * a reset when its parent ended at a reset and both carry the same routing key. Delegated runs, tool
+ * sessions, continuations and any child whose model_config is no JSON or holds another marker value
+ * stay hidden. Hermes's own list is looser (it shows a continuation that inherited a branch marker).
+ * A child is listed only when `hermes --resume` opens it as itself. resolve_resume_session_id first
+ * follows the compression chain (get_compression_tip: an unmarked, non-reset child of a row that
+ * ended "compression"), then walks the newest unmarked child at each step, through rows with no
+ * messages, to the deepest one with messages. So an older branch branched again, or a legacy branch
+ * Hermes compressed later, is left out: it resumes as another row. A /branch or a reset compressed
+ * later stays listed and opens there, before the compression: its continuation inherits the marker,
+ * which the chain step skips.
+ * Children are listed only from a store whose schema_version the probe proved, or an older one; a
+ * newer store lists its roots until the probe is run against that release.
+ */
+const HERMES_PROVEN_SCHEMA = 31;
+export const HERMES_CANDIDATES = MAX_ROWS * 4;
+const HERMES_CHILD_COLUMNS = ["parent_session_id", "model_config", "source", "session_key", "started_at", "ended_at", "end_reason"];
+const HERMES_RESET_END_REASONS = ["session_reset", "session_switch", "idle", "daily", "suspended", "resume_pending_expired"];
+const hermesConfig = "(CASE WHEN json_valid(s.model_config) THEN s.model_config ELSE NULL END)";
+const hermesMarker = (name: string) => `json_type(${hermesConfig}, '$.${name}')`;
+/** a root, or a child Hermes lists as a branch or a reset of its parent */
+const HERMES_ADMITTED = `(s.parent_session_id IS NULL OR (coalesce(s.source, '') != 'tool' AND EXISTS (
+  SELECT 1 FROM sessions p WHERE p.id = s.parent_session_id AND (
+    (${hermesMarker("_delegate_from")} IS NULL AND (
+      (${hermesMarker("_branched_from")} = 'text' AND json_extract(${hermesConfig}, '$._branched_from') = p.id)
+      OR (${hermesMarker("_reset_from")} = 'text' AND json_extract(${hermesConfig}, '$._reset_from') = p.id)))
+    OR ((s.model_config IS NULL OR (json_type(${hermesConfig}) = 'object'
+        AND ${hermesMarker("_branched_from")} IS NULL AND ${hermesMarker("_reset_from")} IS NULL AND ${hermesMarker("_delegate_from")} IS NULL))
+      AND ((p.end_reason = 'branched' AND s.started_at >= p.ended_at)
+        OR (p.end_reason IN (${HERMES_RESET_END_REASONS.map((reason) => `'${reason}'`).join(", ")})
+          AND coalesce(s.session_key, '') != '' AND s.session_key = p.session_key))))
+)))`;
+/** a root, or a child `hermes --resume` opens as itself: no compression continuation to follow, and nothing past it in the walk has messages */
+const HERMES_RESUMES_ITSELF = `(s.parent_session_id IS NULL OR NOT EXISTS (
+  WITH RECURSIVE walk(id, depth) AS (
+    SELECT s.id, 0
+    UNION ALL
+    SELECT (SELECT c.id FROM sessions c WHERE c.parent_session_id = walk.id AND coalesce(c.source, '') != 'tool'
+        AND ${["_branched_from", "_delegate_from", "_reset_from"].map((name) => `json_extract(CASE WHEN json_valid(c.model_config) THEN c.model_config ELSE '{}' END, '$.${name}') IS NULL`).join(" AND ")}
+        AND NOT EXISTS (SELECT 1 FROM sessions r WHERE r.id = c.parent_session_id AND r.end_reason IN (${HERMES_RESET_END_REASONS.map((reason) => `'${reason}'`).join(", ")})
+          AND coalesce(c.session_key, '') != '' AND c.session_key = r.session_key)
+        ORDER BY c.started_at DESC, c.id DESC LIMIT 1), depth + 1
+    FROM walk WHERE walk.id IS NOT NULL AND depth < 31)
+  SELECT 1 FROM walk w WHERE w.depth > 0 AND w.id IS NOT NULL
+    AND ((w.depth = 1 AND s.end_reason = 'compression') OR EXISTS (SELECT 1 FROM messages m WHERE m.session_id = w.id))))`;
 
 function hermesSessions(cwds: readonly string[], hermesHome: string, budget: Budget): Row[] {
   return withDatabase(budget, hermesHome, join(hermesHome, "state.db"), (db) => {
@@ -856,11 +1006,19 @@ function hermesSessions(cwds: readonly string[], hermesHome: string, budget: Bud
     if (!columns.has("cwd")) return [];
     const spellings = spellingsOf(cwds);
     const updated = ["last_activity_at", "ended_at"].filter((name) => columns.has(name));
-    const updatedAt = `coalesce(${[...updated, "started_at"].join(", ")})`;
-    const sessions = db.query<{ id: string; title: string | null; started: number; updated: number }, string[]>(
-      `SELECT id, ${columns.has("title") ? `substr(title, 1, ${TITLE_CHARS * 4})` : "NULL"} AS title, started_at AS started, ${updatedAt} AS updated
-       FROM sessions WHERE cwd IN (${placeholders(spellings)})${columns.has("parent_session_id") ? " AND parent_session_id IS NULL" : ""}
-       ORDER BY updated DESC LIMIT ${MAX_ROWS}`,
+    const updatedAt = `coalesce(${[...updated, "started_at"].map((name) => `s.${name}`).join(", ")})`;
+    const schema = tableExists(db, "schema_version") ? db.query<{ version: number | null }, []>("SELECT max(version) AS version FROM schema_version").get()?.version ?? null : null;
+    const proven = typeof schema === "number" && schema <= HERMES_PROVEN_SCHEMA && HERMES_CHILD_COLUMNS.every((name) => columns.has(name)) && tableExists(db, "messages");
+    const title = columns.has("title") ? `substr(s.title, 1, ${TITLE_CHARS * 4})` : "NULL";
+    const folder = `FROM sessions s WHERE s.cwd IN (${placeholders(spellings)})`;
+    const sessions = db.query<{ id: string; title: string | null; started: number; updated: number }, string[]>(proven
+      ? `SELECT s.id AS id, s.title AS title, s.started AS started, s.updated AS updated FROM (
+           SELECT s.id AS id, s.parent_session_id AS parent_session_id, s.end_reason AS end_reason, ${title} AS title, s.started_at AS started, ${updatedAt} AS updated
+           ${folder} AND ${HERMES_ADMITTED} ORDER BY updated DESC LIMIT ${HERMES_CANDIDATES}) s
+         WHERE ${HERMES_RESUMES_ITSELF} ORDER BY s.updated DESC LIMIT ${MAX_ROWS}`
+      : `SELECT s.id AS id, ${title} AS title, s.started_at AS started, ${updatedAt} AS updated
+         ${folder}${columns.has("parent_session_id") ? " AND s.parent_session_id IS NULL" : ""}
+         ORDER BY updated DESC LIMIT ${MAX_ROWS}`,
     ).all(...spellings);
     const first = tableExists(db, "messages")
       ? db.query<{ content: string | null }, [string]>(`SELECT substr(content, 1, ${HEAD_BYTES}) AS content FROM messages WHERE session_id = ? AND role = 'user' ORDER BY id LIMIT 1`)
@@ -895,7 +1053,7 @@ function devinSessions(cwds: readonly string[], dbPath: string, budget: Budget):
         try {
           const value = record(JSON.parse(node.message ?? "null"));
           if (value.role === "user" && (firstMessage = textOf(value.content)) !== null) break;
-        } catch { /* cut by the read */ }
+        } catch { }
       }
       return row("devin", session.id, { title: session.title, firstMessage, startedAt: iso(session.created, "s"), updatedAt: iso(session.updated, "s") ?? new Date(0).toISOString() });
     });
@@ -913,7 +1071,6 @@ function agySessions(cwds: readonly string[], home: string, budget: Budget, read
     if (!tableExists(db, "conversation_summaries")) return [];
     const columns = columnsOf(db, "conversation_summaries");
     const top = [columns.has("nesting_depth") ? "nesting_depth = 0" : "", columns.has("parent_conversation_id") ? "parent_conversation_id = ''" : ""].filter(Boolean);
-    // folders are matched here, not in SQL: read at most as many rows as files elsewhere
     return db.query<{ id: string; title: string; updated: string; uris: string }, []>(
       `SELECT conversation_id AS id, substr(title, 1, ${TITLE_CHARS * 4}) AS title, last_modified_time AS updated, substr(workspace_uris, 1, ${HEAD_BYTES}) AS uris
        FROM conversation_summaries${top.length ? ` WHERE ${top.join(" AND ")}` : ""} ORDER BY last_modified_time DESC LIMIT ${MAX_STATS}`,
@@ -930,7 +1087,7 @@ function agySessions(cwds: readonly string[], home: string, budget: Budget, read
   return matching.map((entry) => {
     let firstMessage: string | null = null;
     let startedAt: string | null = null;
-    const file = scan && SAFE_ID.test(entry.id) ? scan.file(join(brain, entry.id, ".system_generated", "logs", "transcript_full.jsonl")) : null;
+    const file = scan && STORED_SESSION_ID.test(entry.id) ? scan.file(join(brain, entry.id, ".system_generated", "logs", "transcript_full.jsonl")) : null;
     if (scan && file) {
       for (const value of scan.records(file)) {
         startedAt ??= iso(value.created_at);
@@ -941,13 +1098,13 @@ function agySessions(cwds: readonly string[], home: string, budget: Budget, read
   });
 }
 
-/**
- * The earlier sessions of `agent` in the folder `cwd`, newest first, from the agent's own store.
- * An absent, unreadable or foreign store lists nothing.
- */
-export function listSessions(agent: SessionHistoryAgent, cwd: string, options: SessionHistoryOptions = {}): Row[] {
+export function listSessions(agent: "pi", cwd: string, options?: SessionHistoryOptions): Promise<Row[]>;
+export function listSessions(agent: Exclude<SessionHistoryAgent, "pi">, cwd: string, options?: SessionHistoryOptions): Row[];
+export function listSessions(agent: SessionHistoryAgent, cwd: string, options?: SessionHistoryOptions): Row[] | Promise<Row[]>;
+export function listSessions(agent: SessionHistoryAgent, cwd: string, options: SessionHistoryOptions = {}): Row[] | Promise<Row[]> {
   const env = options.env ?? process.env;
-  const home = options.home ?? homedir();
+  // the OS's answer when the environment names no home, as before: never a relative store path
+  const home = options.home ?? (environmentHome(env, options.platform ?? process.platform) || homedir());
   const read = options.readHead;
   const budget = new Budget(options.stat ?? ((path, bigint) => bigint ? statSync(path, { bigint: true }) : statSync(path)), options.platform ?? process.platform, options.resolve, options.lstat, options.fstat, options.opendir, options.opened);
   budget.used = options.spent ?? 0;
@@ -961,20 +1118,27 @@ export function listSessions(agent: SessionHistoryAgent, cwd: string, options: S
   // omp and gjc key by paths relative to home and the temp dir, each canonical as omp resolves it
   const spellings = (path: string) => [...new Set([path, budget.canonical(path, realpath)])];
   const ompFolders = () => ompSessionFolders(cwds, spellings(home), spellings(options.tmpdir ?? tmpdir()), budget.platform);
-  const rows = ((): Row[] => {
+  const rows = ((): Row[] | Promise<Row[]> => {
     switch (agent) {
-      case "claude": return claudeSessions(cwds, home, env, budget, read);
+      case "claude": return claudeSessions(cwds, home, env, budget, read, options.readTail);
       case "codex": return codexSessions(cwds, options.codexHome ?? (env["CODEX_HOME"] || join(home, ".codex")), budget, read);
       case "pi": {
         const sessions = env["PI_CODING_AGENT_SESSION_DIR"] || join(env["PI_CODING_AGENT_DIR"] || join(home, ".pi", "agent"), "sessions");
-        return piFamily("pi", sessions, keys((spelling) => piSessionFolder(spelling, budget.platform)), cwds, budget, read);
+        return piSessions(sessions, keys((spelling) => piSessionFolder(spelling, budget.platform)), cwds, budget, options.piReader ?? defaultPiSessionReader);
       }
       case "omo": {
         // senpi takes the first of these that is set (server/omo.ts omoAgentDir)
         const dir = ["OMO_CODING_AGENT_DIR", "SENPI_CODING_AGENT_DIR", "PI_CODING_AGENT_DIR"].map((name) => env[name]).find(Boolean) || join(home, ".omo", "agent");
         return piFamily("omo", join(dir, "sessions"), keys((spelling) => piSessionFolder(spelling, budget.platform)), cwds, budget, read);
       }
-      case "omp": return piFamily("omp", join(home, ".omp", "agent", "sessions"), ompFolders(), cwds, budget, read);
+      case "omp": {
+        // the store omp started with this environment writes to (XDG roots, PI_CONFIG_DIR, a profile);
+        // a flat session directory of its own or a store it cannot prove keeps the default
+        const environ = Object.entries({ ...env, HOME: home }).flatMap(([key, value]) => value === undefined ? [] : [`${key}=${value}`]);
+        const layout = ompStoreLayout(["omp"], environ, budget.platform);
+        const sessions = layout?.depth === 2 ? layout.sessions : join(home, ".omp", "agent", "sessions");
+        return piFamily("omp", sessions, ompFolders(), cwds, budget, read);
+      }
       case "gjc": return piFamily("gjc", join(env["GJC_CODING_AGENT_DIR"] || join(home, ".gjc", "agent"), "sessions"), ompFolders(), cwds, budget, read);
       case "cmd": return piFamily("cmd", join(home, ".commandcode", "projects"), keys(cmdSlug), cwds, budget, read, true);
       case "opencode": {
@@ -983,11 +1147,12 @@ export function listSessions(agent: SessionHistoryAgent, cwd: string, options: S
         const data = join(env["XDG_DATA_HOME"] || join(home, ".local", "share"), "opencode");
         return opencodeSessions(cwds, named ? dirname(named) : data, named ?? opencodeDatabasePath(env, home), budget);
       }
-      case "hermes": return hermesSessions(cwds, options.hermesHome ?? (env["HERMES_HOME"] || join(home, ".hermes")), budget);
+      case "hermes": return hermesSessions(cwds, options.hermesHome ?? hermesHome(home, env, budget.platform, (path) => budget.stat(path) !== null), budget);
       case "devin": return devinSessions(cwds, join(env["XDG_DATA_HOME"] || join(home, ".local", "share"), "devin", "cli", "sessions.db"), budget);
       case "grok": return grokSessions(cwds, home, env, budget, read);
       case "agy": return agySessions(cwds, home, budget, read);
     }
   })();
-  return rows.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, MAX_ROWS);
+  const sorted = (rows: Row[]) => rows.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, MAX_ROWS);
+  return rows instanceof Promise ? rows.then(sorted) : sorted(rows);
 }

@@ -50,7 +50,6 @@ it("an address the page passes on plays for no other client, and ends when that 
   const { base, render, close } = fixture();
   try {
     const { address } = await render();
-    // the same address asked for through a proxy on behalf of someone else
     expect((await fetch(`${base}${address}`, { headers: { ...fromPage, "x-forwarded-for": "198.51.100.7" } })).status).toBe(404);
     expect((await fetch(`${base}${address}`, { headers: fromPage })).status).toBe(200);
     const signedOut = await fetch(`${base}/api/auth`, { method: "DELETE", headers: { authorization: "Bearer test-page-media", origin: base } });
@@ -73,6 +72,29 @@ it("revoking a paired device ends the page media its renders were given", async 
     const phone = devices.find((device) => device.label === "phone")!;
     expect((await fetch(`${base}/api/devices/${phone.id}`, { method: "DELETE", headers: admin })).status).toBe(204);
     expect((await fetch(`${base}${address}`, { headers: fromPage })).status).toBe(404);
+  } finally { close(); }
+});
+
+it("revoking every device ends the page media each device's renders were given, and not the token's", async () => {
+  const { base, render, close } = fixture();
+  const admin = { authorization: "Bearer test-page-media", "x-herdr-machine": "1", "content-type": "application/json" };
+  try {
+    const pair = async (label: string) => {
+      const { code } = await (await fetch(`${base}/api/devices/pair/start`, { method: "POST", headers: admin })).json() as { code: string };
+      const paired = await fetch(`${base}/api/devices/pair`, { method: "POST", headers: { "x-herdr-machine": "1", "content-type": "application/json" }, body: JSON.stringify({ code, label }) });
+      expect(paired.status).toBe(204);
+      return paired.headers.get("set-cookie")!.split(";")[0]!;
+    };
+    const phone = await render({ cookie: await pair("phone") });
+    const tablet = await render({ cookie: await pair("tablet") });
+    const owner = await render();
+    for (const { address } of [phone, tablet, owner]) expect((await fetch(`${base}${address}`, { headers: fromPage })).status).toBe(200);
+    const revoked = await fetch(`${base}/api/devices/revoke-all`, { method: "POST", headers: admin });
+    expect(revoked.status).toBe(200);
+    expect(await revoked.json()).toEqual({ revoked: 2 });
+    expect((await fetch(`${base}${phone.address}`, { headers: fromPage })).status).toBe(404);
+    expect((await fetch(`${base}${tablet.address}`, { headers: fromPage })).status).toBe(404);
+    expect((await fetch(`${base}${owner.address}`, { headers: fromPage })).status).toBe(200);
   } finally { close(); }
 });
 
@@ -99,7 +121,6 @@ it("behind a proxy that rewrites Host, the policy and the address name the host 
     expect(origin).toBe("https://pc.example.ts.net");
     expect(policy).toContain("media-src data: blob: https://pc.example.ts.net/api/fs/page-media/");
     expect(policy).not.toContain(base);
-    // the proxy forwards the same visitor's request for it
     expect((await fetch(`${base}${address}`, { headers: { ...fromPage, "x-forwarded-for": "100.64.0.5" } })).status).toBe(200);
   } finally { close(); }
 });

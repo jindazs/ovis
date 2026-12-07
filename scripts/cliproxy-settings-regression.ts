@@ -1,4 +1,3 @@
-/** Account setup and hub OAuth against an isolated backend and deterministic provider fixture. */
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -30,7 +29,7 @@ try {
   const ctx: UsageContext = {
     home, env: {}, platform: process.platform,
     fetch: async () => Response.json({ five_hour: { utilization: 18 } }),
-    now: Date.now, keychain: async () => ({ status: "missing" }), run: async () => null,
+    now: Date.now, keychain: async () => ({ status: "missing" }), run: async () => null, has: () => true,
   };
   const service = new CLIProxyService(stateDir);
   await service.save({ url: fake.server.url.origin, management_key: key });
@@ -46,6 +45,7 @@ try {
 const fixtureFetch=window.fetch;
 window.fetch=(input,init)=>{
 const u=new URL(typeof input==='string'?input:input.url||input.href,location.href);
+if(u.pathname==='/api/agent-catalog')return Promise.resolve(Response.json({platform:'linux',agents:[]}));
 return (u.pathname==='/api/usage'||u.pathname==='/api/cliproxy'||u.pathname.startsWith('/api/cliproxy/'))?window.demoNativeFetch(input,init):fixtureFetch(input,init);
 };
 </script><script type="module"`);
@@ -70,24 +70,33 @@ return (u.pathname==='/api/usage'||u.pathname==='/api/cliproxy'||u.pathname.star
   browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 }, locale: "en-US" });
   await page.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ showUsage: true })));
+  // with no agent listed, every account is Usage's, under Other accounts with its Add account
   await page.goto(`${origin}/?settings=usage`);
-  await openSettingsPage(page, "Subscription usage");
+  await openSettingsPage(page, "Usage");
   await page.locator(".usage-accounts-row").first().waitFor();
-  const add = page.locator(".usage-accounts-header").getByRole("button", { name: "Add account", exact: true });
+  const add = page.locator("[data-section='other-accounts'] .settings-row").getByRole("button", { name: "Add account", exact: true });
   const modal = page.locator(".usage-account-dialog");
   const before = await page.locator(".usage-accounts-row").count();
 
-  // Given: Add is the next Tab stop after the meters' last option.
+  // Claude's status line row is there only while it is on, to turn it off (turning it on is the popover's offer): off
+  // here at first, so no row; on, the row comes next in the keyboard's order after Limit shown, and turned off it goes
+  const statusline = page.getByRole("switch", { name: "Read Claude's limits from its status line", exact: true });
+  assert.equal(await statusline.count(), 0, "no status line row while it is off");
+  await page.evaluate(async () => { await fetch("/api/usage/statusline", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ enabled: true }) }); });
+  await openSettingsPage(page, "Appearance");
+  await openSettingsPage(page, "Usage");
+  await statusline.waitFor();
   await page.getByRole("button", { name: "Session", exact: true }).focus();
   await page.keyboard.press("Tab");
-  assert.equal(await add.evaluate((button) => button === document.activeElement), true);
-  // When: Enter walks provider -> method.
+  assert.equal(await statusline.evaluate((toggle) => toggle === document.activeElement), true);
+  await statusline.click();
+  await statusline.waitFor({ state: "detached" });
+  await add.focus();
   await page.keyboard.press("Enter");
   await modal.waitFor();
   await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Claude");
   await page.keyboard.press("Enter");
   await modal.getByRole("button", { name: /^On this PC/ }).waitFor();
-  // Then: Escape closes just the picker and returns to Add.
   await page.keyboard.press("Escape");
   await modal.waitFor({ state: "hidden" });
   assert.equal(await add.evaluate((button) => button === document.activeElement), true);
@@ -161,9 +170,8 @@ return (u.pathname==='/api/usage'||u.pathname==='/api/cliproxy'||u.pathname.star
   await modal.getByRole("button", { name: /^Through the hub/ }).waitFor();
   await second.close();
   await modal.getByRole("button", { name: "Close", exact: true }).click();
-  await page.waitForFunction(() => document.activeElement === document.querySelector(".usage-accounts-header .btn"));
+  await page.waitForFunction(() => document.activeElement === document.querySelector("[data-section='other-accounts'] .settings-row .btn"));
 
-  // Given: a hub session is still waiting when its dialog is dismissed.
   await add.click();
   await modal.getByRole("button", { name: /^Claude/ }).click();
   const dismissedReady = page.waitForEvent("popup");
@@ -179,11 +187,9 @@ return (u.pathname==='/api/usage'||u.pathname==='/api/cliproxy'||u.pathname.star
     return url.pathname === "/api/cliproxy/login" && url.searchParams.get("state") === dismissedState
       && response.request().method() === "DELETE";
   }, { timeout: 5000 });
-  // When: Escape unmounts the account dialog, rather than pressing Cancel.
   await modal.getByRole("button", { name: "Close", exact: true }).focus();
   await page.keyboard.press("Escape");
   await modal.waitFor({ state: "hidden" });
-  // Then: cancellation reaches the backend and releases that exact fixture session.
   assert.equal((await dismissedCancel).status(), 200);
   assert.equal(fake.sessions.has(dismissedState), false);
   await dismissed.close();
@@ -191,7 +197,8 @@ return (u.pathname==='/api/usage'||u.pathname==='/api/cliproxy'||u.pathname.star
   console.log("PASS: Escape cancels the pending hub state and removes its session");
   const config: { url: string } = await (await page.request.get(`${origin}/api/cliproxy`)).json();
   const connection = page.locator('[data-section="usage-connection"]');
-  await page.getByRole("switch", { name: "Show plan limits", exact: true }).click();
+  await openSettingsPage(page, "Usage");
+  await page.locator('.segmented[aria-label="Plan limits"]').getByRole("button", { name: "Off", exact: true }).click();
   assert.equal(await page.locator(".usage-provider").count(), 0);
   let usageRequests = 0;
   page.on("request", (request) => { if (new URL(request.url()).pathname === "/api/usage") usageRequests++; });
@@ -214,7 +221,7 @@ return (u.pathname==='/api/usage'||u.pathname==='/api/cliproxy'||u.pathname.star
   await confirm.getByRole("button", { name: "Remove", exact: true }).click();
   assert.equal((await removed).status(), 200);
   await connection.waitFor({ state: "hidden" });
-  await page.waitForFunction(() => document.activeElement === document.querySelector(".usage-accounts-header .btn"));
+  await page.waitForFunction(() => document.activeElement === document.querySelector("[data-section='other-accounts'] .settings-row .btn"));
   assert.equal(deletes, 1);
   await add.click();
   await modal.getByRole("button", { name: "Claude", exact: true }).click();
@@ -246,7 +253,8 @@ return (u.pathname==='/api/usage'||u.pathname==='/api/cliproxy'||u.pathname.star
   await modal.getByRole("button", { name: "Done", exact: true }).click();
   assert.equal(usageRequests, 0, "editing or removing a connection with plan limits off never requests usage");
   assert.equal(usageRequests, 0, "all connection actions with meters off avoid /api/usage");
-  await page.getByRole("switch", { name: "Show plan limits", exact: true }).click();
+  await openSettingsPage(page, "Usage");
+  await page.locator('.segmented[aria-label="Plan limits"]').getByRole("button", { name: "Used", exact: true }).click();
   await page.locator(".usage-accounts-row").first().waitFor();
   await connection.getByRole("button", { name: "Edit", exact: true }).click();
   await modal.getByRole("button", { name: "Connect", exact: true }).click();

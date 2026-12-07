@@ -6,10 +6,10 @@ import { createServer } from "./index.ts";
 import { herdrRpc } from "./herdr/client.ts";
 
 /**
- * Answers to omo's form of several questions, against the real herdr server. The pane runs a
+ * The pane runs a
  * small form drawn as omo 5.1 draws its ask_user_question overlay, reported as `pi` (herdr's name
  * for an omo pane waiting on the user): arrows move the cursor, Enter picks an option, the last answer
- * opens the review, and Enter there submits. Every answer it takes is logged.
+ * opens the review, and Enter there submits.
  */
 const root = mkdtempSync(join(tmpdir(), "ovis-omo-prompt-"));
 let server: { port: number; stop: () => void };
@@ -120,11 +120,9 @@ describe("answers to omo's form of several questions", () => {
     expect(prompt!.options.map((option) => option.label)).toEqual(["설정", "사이드바"]);
     expect((await answer(prompt!.id, 1)).status).toBe(200);
 
-    // the pane's viewport scrolled up into its history, a whole screen: the form is out of view
     const { pane: { scroll } } = await herdrRpc<{ pane: { scroll: { offset_from_bottom: number; viewport_rows: number } } }>("pane.scroll", { pane_id: pane, offset_from_bottom: 60 });
     expect(scroll.offset_from_bottom).toBeGreaterThanOrEqual(scroll.viewport_rows);
 
-    // the answer's 200 comes once the next question shows: read at once, it is that one
     const second = await card();
     expect(second).toMatchObject({ title: "Question 2 of 2", steps: [{ label: "표시 위치", answered: true, current: false }, { label: "월 한도", answered: false, current: true }] });
     expect((await answer(second.id, 0)).status).toBe(200);
@@ -132,7 +130,6 @@ describe("answers to omo's form of several questions", () => {
     const review = await card();
     expect(review.title).toBe("Review your answers");
     expect(review.options.map((option) => option.label)).toEqual(["Submit", "표시 위치: 사이드바", "월 한도: 한도 없음", "Comment (optional; unanswered questions are reported)"]);
-    // an answer to the question just answered is stale
     expect((await answer(second.id, 1)).status).toBe(409);
     expect((await answer(review.id, 0)).status).toBe(200);
     for (let i = 0; i < 40 && !logged().includes("submitted"); i++) await Bun.sleep(50);
@@ -146,11 +143,15 @@ describe("slash commands follow the pane's process", () => {
     for (const id of opened) await herdrRpc("workspace.close", { workspace_id: id }).catch(() => undefined);
   });
 
-  /** A pane with any reported label, running a program of the given name that only waits. */
+  /**
+   * A pane with any reported label, running a program of the given name that only waits. The program
+   * is a small shell named so (argv[0]) that says when it is up and then waits in a read: herdr lists
+   * no argv for a process in uninterruptible sleep, as a fresh bun is while it pages its binary in,
+   * even after it has said so, and the commands are read from that argv (#2085).
+   */
   async function waiting(program: string, agent: string | null = "pi"): Promise<string> {
     const ready = join(root, `${program}-${opened.length}.ready`);
-    writeFileSync(join(root, "wait.js"), "require('node:fs').writeFileSync(process.argv[2], ''); setInterval(() => {}, 1000);");
-    if (!existsSync(join(root, program))) copyFileSync(process.execPath, join(root, program));
+    writeFileSync(join(root, program), `#!/bin/bash\nexec -a "$0" /bin/sh -c ': > "$1"; read _' "$0" "$1"\n`);
     chmodSync(join(root, program), 0o755);
     const created = await herdrRpc<{ workspace: { workspace_id: string }; root_pane: { pane_id: string } }>(
       "workspace.create", { label: `ovis-test-commands-${program}`, cwd: root, focus: false },
@@ -164,7 +165,7 @@ describe("slash commands follow the pane's process", () => {
       });
     });
     try {
-      await herdrRpc("pane.send_text", { pane_id: created.root_pane.pane_id, text: `exec '${join(root, program)}' '${join(root, "wait.js")}' '${ready}'\n` });
+      await herdrRpc("pane.send_text", { pane_id: created.root_pane.pane_id, text: `exec '${join(root, program)}' '${ready}'\n` });
       await started;
     } finally { watcher.close(); }
     if (agent) await herdrRpc("pane.report_agent", { pane_id: created.root_pane.pane_id, source: "manual", agent, state: "idle" });

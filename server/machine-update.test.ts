@@ -11,8 +11,6 @@ import { CompletionTracker } from "./completion.ts";
 import type { PushService } from "./push.ts";
 import { RemoteResponseTooLarge } from "./remote-json.ts";
 
-// Real setup/approval/verification with a loopback identity endpoint and a fake SSH host.
-// No bundle is downloaded and no real process or user's herdr is touched.
 describe("approved bridge replacement", () => {
   async function scenario(options: { identity?: Record<string, unknown>; unauthorized?: boolean; replacementProtocol?: number; initialBundle?: string; replacementBundle?: string; reconnect?: boolean; updateAgain?: boolean; repeatBundle?: string; repeatIdentity?: Record<string, unknown>; initialProtocol?: number; onlyFirst?: boolean; oversizedIdentity?: boolean } = {}) {
     const dir = mkdtempSync(join(tmpdir(), "herdr-bridge-replacement-"));
@@ -29,9 +27,9 @@ describe("approved bridge replacement", () => {
     const request = async (path: string, body?: unknown) => {
       const response = await handleMachineRequest(new Request(`http://localhost:7317/api/machines/setup${path}`, {
         method: body === undefined ? "GET" : "POST",
-        headers: { origin: "http://localhost:7317", "x-herdr-machine": "1", "content-type": "application/json" },
+        headers: { origin: "http://localhost:7317", "x-herdr-machine": "1", "x-herdr-update": "1", "content-type": "application/json" },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      }), manager);
+      }), manager, undefined, undefined, false, undefined, undefined, undefined, undefined, true);
       expect(response.ok).toBe(true);
       return response.json() as Promise<SetupJob>;
     };
@@ -69,7 +67,6 @@ describe("approved bridge replacement", () => {
             if (path === "/api/bridge") {
               operations.push(`verify:${descriptor.pid}`);
               if (descriptor.pid === 4243) replacementChecks++;
-              // a valid identity behind more whitespace than an identity may take
               if (options.oversizedIdentity && descriptor.pid === 4242) return new Response(`{${" ".repeat(64 * 1024)}${JSON.stringify({ ...descriptor, socket_id: "fixture:1", herdr: { version: "0.9.3", protocol: 22 } }).slice(1)}`);
               return Response.json({ ...descriptor, socket_id: "fixture:1", herdr: { version: "0.9.3", protocol: 22 }, ...(descriptor.pid === 4242 ? options.identity : replacementChecks > 1 ? { ...(options.repeatBundle ? { bundle_version: options.repeatBundle } : {}), ...options.repeatIdentity } : {}) });
             }
@@ -79,6 +76,7 @@ describe("approved bridge replacement", () => {
           }, websocket: { message() {} },
         });
         relays.push(relay);
+        return { listening: () => relay.port !== undefined, close: async () => { relay.stop(true); } };
       };
       const first = await request("", { destination: "fixture-only" });
       if (options.onlyFirst) {
@@ -195,8 +193,6 @@ describe("approved bridge replacement", () => {
   });
 
 
-  // the descriptor is what the bridge wrote; the identity it answers with is what runs. A newer
-  // bridge is never this app's to replace, whichever of the two says so
   it("never stops a bridge whose live identity is newer, even when its descriptor looks older", async () => {
     const { result, operations } = await scenario({ identity: { bridge_protocol: BRIDGE_PROTOCOL, bundle_version: String(Number(REMOTE_BUNDLE_VERSION) + 1) } });
     expect(result).toMatchObject({ phase: "failed", action_required: "bridge_conflict" });
@@ -206,6 +202,13 @@ describe("approved bridge replacement", () => {
     const { result, operations } = await scenario({ onlyFirst: true, initialProtocol: BRIDGE_PROTOCOL, initialBundle: REMOTE_BUNDLE_VERSION, identity: { bundle_version: String(Number(REMOTE_BUNDLE_VERSION) + 1) } });
     expect(result).toMatchObject({ phase: "failed", action_required: "bridge_conflict" });
     expect(result.error).toContain("Update this app");
+    expect(operations).toEqual(["verify:4242"]);
+  });
+  it("sends a newer independently managed bridge to this app's own update, not to that server", async () => {
+    const { result, operations } = await scenario({ onlyFirst: true, initialProtocol: BRIDGE_PROTOCOL, initialBundle: REMOTE_BUNDLE_VERSION, identity: { bundle_version: String(Number(REMOTE_BUNDLE_VERSION) + 1), managed_remote: false } });
+    expect(result).toMatchObject({ phase: "failed", action_required: "setup" });
+    expect(result.error).toContain("Update this app");
+    expect(result.error).not.toContain("its own Settings");
     expect(operations).toEqual(["verify:4242"]);
   });
   it("sends an incompatible independently managed bridge to its own Settings, not to an update", async () => {

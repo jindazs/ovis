@@ -1,6 +1,5 @@
 import type { DialogReader } from "./registry.ts";
-import { pickerPlan } from "./interaction-plan.ts";
-import { ANSI_RE, onePerPass, KEY, PI_MODEL_HINT_RE, PI_ROW_RE, type ParsedPrompt, cleanLine, findLastIndex, finishPrompt, isDivider, keySteps, navigationKeys, piModelRows, wrapped } from "./shared.ts";
+import { ANSI_RE, dialogReader, menuPickerInteraction, onePerPass, plainLines, PI_MODEL_HINT_RE, PI_ROW_RE, type ParsedPrompt, cleanLine, findLastIndex, finishPrompt, isDivider, own, piModelRows, wrapped } from "./shared.ts";
 
 /**
  * pi draws one menu widget for its dialogs — an extension's `ctx.ui.select`, `confirm` and
@@ -32,14 +31,11 @@ const uncounted = (words: string[]): string[] => {
   return last ? [...words.slice(0, -1), last] : words.slice(0, -1);
 };
 
-/** the first line is the dialog's own; what follows is a confirm's message, or more of a wrapped line */
 const ownLine = (words: string[]): string => words[0] ?? "";
 const restOf = (words: string[]): string | undefined => words.length > 1 ? words.slice(1).join(" ") : undefined;
 
-/** the line pi types an answer into */
 const PI_INPUT_LINE_RE = /^[\u203a>\u276f]+\s*(.*)$/;
 
-/** `/model` types a filter into this line, then lists what is left under it */
 const PI_MODEL_FILTER_RE = /^[\u203a>\u276f]\s*$/;
 
 const PI_MODEL_DEFAULT_RE = /\s*\u00b7\s*default$/;
@@ -60,11 +56,10 @@ const PI_MODEL_DEFAULT_RE = /\s*\u00b7\s*default$/;
  */
 const PI_WRAPPED_REST_RE = /^ (?![\u2192\u276f\u279c])\S/;
 
-function piDialogRows(lines: string[], hintIndex: number): { rows: { line: string; cursor: boolean }[]; title: string[] } {
+function piDialogRows(lines: string[], hintIndex: number): { rows: { line: string; cursor: boolean }[]; title: string[]; top: number } {
   const rows: { line: string; cursor: boolean }[] = [];
   let index = hintIndex - 1;
   while (index >= 0 && !cleanLine(lines[index]!)) index -= 1;
-  // read upwards, so the wrapped rest of a row is met before the row it belongs to
   let rest: string[] = [];
   for (; index >= 0; index -= 1) {
     const raw = lines[index]!.replace(ANSI_RE, "");
@@ -74,11 +69,12 @@ function piDialogRows(lines: string[], hintIndex: number): { rows: { line: strin
     rows.unshift({ line: [line, ...rest].join(" "), cursor: /^[\u2192\u276f\u279c]\s*\S/.test(line) });
     rest = [];
   }
-  // lines one column in with no row over them are not a wrapped option: they stand as they are,
-  // for the caller to refuse (the slash palette's own first line, for one)
+  // lines one column in with no row over them are not a wrapped option (the slash palette's own
+  // first line, for one): they stand as rows without the cursor, which a first read refuses; a
+  // `moved` read keeps them as options, and the answer route then finds the card's id changed
   rows.unshift(...rest.map((line) => ({ line, cursor: false })));
+  const top = index + 1;
   const title: string[] = [];
-  // the run of lines right over the rows' blank: past the next blank is whatever the pane showed before
   for (; index >= 0 && title.length < 8; index -= 1) {
     if (isDivider(lines[index]!)) break;
     const line = cleanLine(lines[index]!);
@@ -88,11 +84,42 @@ function piDialogRows(lines: string[], hintIndex: number): { rows: { line: strin
     }
     title.unshift(line);
   }
-  return { rows, title };
+  return { rows, title, top };
+}
+
+const PERMISSION_HEADER = "Permission required: bash";
+const PERMISSION_COMMAND_RE = /^\s*Command: \$ /;
+
+/**
+ * The shell command of OmO's permission dialog (its permission system's prompt), and of the one Ovis's pi extension
+ * draws like it (server/approvals/pi.ts), for the approval hub to bind a held request to: `Permission required: bash`,
+ * a blank line, OmO's `Description:` line, `Command: $ ` and the command over as many lines as it takes (the pane
+ * wraps a long one), then OmO's blank line, `Patterns:` and its list, over the blank line above the rows. Undefined for
+ * any other dialog; null for one whose top is above the pane: its rows are a permission's, but its command is not on
+ * the screen whole.
+ */
+function permissionCommand(lines: string[], top: number, labels: string[]): string | null | undefined {
+  let end = top;
+  while (end > 0 && !cleanLine(lines[end - 1]!)) end -= 1;
+  let start = end;
+  while (start > 0 && !isDivider(cleanLine(lines[start - 1]!))) start -= 1;
+  const block = lines.slice(start, end);
+  const header = findLastIndex(block, (line) => cleanLine(line) === PERMISSION_HEADER);
+  if (header < 0) return start === 0 && labels[0] === "Allow once" && labels.includes("Deny") ? null : undefined;
+  const first = block.findIndex((line, index) => index > header && PERMISSION_COMMAND_RE.test(line));
+  if (first < 0) return undefined;
+  // OmO's patterns, in OmO's dialog only (its options go past Allow once and Deny; pi's extension draws none): the last
+  // `Patterns:` line after a blank one with only list items under it. In pi's, such lines are the command's own
+  let last = block.length;
+  const patterns = labels.includes("Allow always") ? findLastIndex(block, (line) => cleanLine(line) === "Patterns:") : -1;
+  if (patterns > first + 1 && !cleanLine(block[patterns - 1]!) && block.slice(patterns + 1).every((line) => /^\s*- \S/.test(line))) last = patterns - 1;
+  const command = [block[first]!.replace(PERMISSION_COMMAND_RE, ""), ...block.slice(first + 1, last)];
+  while (command.length > 1 && !cleanLine(command.at(-1)!)) command.pop();
+  return command.join("\n");
 }
 
 function parsePiModel(screen: string): ParsedPrompt | null {
-  const lines = screen.replace(ANSI_RE, "").split(/\r?\n/);
+  const lines = plainLines(screen);
   const hintIndex = findLastIndex(lines, (_, index) => PI_MODEL_HINT_RE.test(wrapped(lines, index)));
   if (hintIndex < 0) return null;
   // the filter line is the anchor: the catalogue is what sits under it, and anything above
@@ -107,8 +134,8 @@ function parsePiModel(screen: string): ParsedPrompt | null {
   // should know what they are switching from; pi's tick is the only mark that says so
   const current = rows.find((row) => row.current);
   const question = current
-    ? `Select model (currently ${current.label.replace(PI_MODEL_DEFAULT_RE, "")})`
-    : "Select model";
+    ? own("Select model (currently {model})", { model: current.label.replace(PI_MODEL_DEFAULT_RE, "") })
+    : own("Select model");
   return finishPrompt("pi", {
     kind: "question",
     title: "",
@@ -118,13 +145,43 @@ function parsePiModel(screen: string): ParsedPrompt | null {
     multi_select: false,
     custom_option_index: null,
   }, {
-    responder: "pi-model", menuLabels: labels, selectedIndex, checkedOptionIndices: [], customMenuIndex: null,
-    rejectWithEscapeIndex: null,
+    responder: "pi-model", menuLabels: labels, selectedIndex,
+  });
+}
+
+export const PI_THINKING_HINT_LINES = 6;
+
+/** Thinking uses the model selector's footer, but only visibly offered level rows are choices. */
+function parsePiThinking(screen: string): ParsedPrompt | null {
+  const lines = plainLines(screen);
+  const hintIndex = findLastIndex(lines, (_, index) => PI_MODEL_HINT_RE.test(wrapped(lines, index, PI_THINKING_HINT_LINES)));
+  if (hintIndex < 0) return null;
+  const headingIndex = findLastIndex(lines.slice(0, hintIndex), (line) => cleanLine(line) === "Thinking Level");
+  if (headingIndex < 0) return null;
+  const filterIndex = lines.findIndex((line, index) => index > headingIndex && index < hintIndex && /^[>›❯](?:\s|$)/.test(cleanLine(line)));
+  if (filterIndex < 0) return null;
+  const rows: { label: string; description: string | null; cursor: boolean; current: boolean }[] = [];
+  for (const line of lines.slice(filterIndex + 1, hintIndex)) {
+    if (!line.trim()) continue;
+    // Arrow = highlight, tick = session level; `· default` belongs to the description only.
+    const row = line.match(/^([→ ]) ([✓ ]) (off|minimal|low|medium|high|xhigh|max)(?: +(.+))?\s*$/);
+    if (!row || rows.some((other) => other.label === row[3])) return null;
+    rows.push({ label: row[3]!, description: row[4]?.trim() || null, cursor: row[1] === "→", current: row[2] === "✓" });
+  }
+  if (rows.length === 0 || rows.filter((row) => row.cursor).length !== 1 || rows.filter((row) => row.current).length > 1) return null;
+  const current = rows.find((row) => row.current);
+  return finishPrompt("pi", {
+    kind: "question", title: "", question: current ? own("Select thinking level (currently {level})", { level: current.label }) : own("Select thinking level"),
+    body: null, options: rows.map(({ label, description }) => ({ label, description })),
+    multi_select: false, custom_option_index: null,
+  }, {
+    responder: "pi-thinking", menuLabels: rows.map((row) => row.label),
+    selectedIndex: rows.findIndex((row) => row.cursor),
   });
 }
 
 export function parsePiDialog(screen: string, moved = false): ParsedPrompt | null {
-  const lines = screen.replace(ANSI_RE, "").split(/\r?\n/);
+  const lines = plainLines(screen);
   const hintIndex = findLastIndex(lines, (_, index) => PI_MENU_HINT_RE.test(wrapped(lines, index)) || PI_INPUT_HINT_RE.test(wrapped(lines, index)));
   if (hintIndex < 0) return null;
   const block = piDialogRows(lines, hintIndex);
@@ -135,8 +192,8 @@ export function parsePiDialog(screen: string, moved = false): ParsedPrompt | nul
     const text = (words: string[]) => ({ title: restOf(words) ?? "", question: ownLine(words) });
     return finishPrompt("pi", {
       kind: "question", ...text(block.title), body: null,
-      options: [{ label: "Type your answer", description: null }], multi_select: false, custom_option_index: 0,
-    }, { responder: "pi-input", menuLabels: [], selectedIndex: 0, checkedOptionIndices: [], customMenuIndex: 0, rejectWithEscapeIndex: null },
+      options: [{ label: own("Type your answer"), description: null }], multi_select: false, custom_option_index: 0,
+    }, { responder: "pi-input", menuLabels: [], selectedIndex: 0, customMenuIndex: 0 },
     text(uncounted(block.title)));
   }
   // every line of the block must be a row, and a row must be a single label: pi sets its
@@ -150,66 +207,41 @@ export function parsePiDialog(screen: string, moved = false): ParsedPrompt | nul
   // and the read before its Enter looks where it stands (the answer route)
   const cursor = block.rows.findIndex((row) => row.cursor);
   if (moved ? cursor < 0 : cursor !== 0) return null;
-  // Yes/No reads as a confirmation; anything else is a question asked among its options
   const labels = rows.map((row) => row[2]!.trim());
   const confirming = labels.length === 2 && /^yes\b/i.test(labels[0]!) && /^no\b/i.test(labels[1]!);
-  // a select has a title alone: a second line is the rest of it, wrapped
+  const approvalCommand = confirming ? undefined : permissionCommand(lines, block.top, labels);
+  // a permission dialog asks what its header says, about the command it shows, which is the card's body and in its id:
+  // a card read for one command is never another's. The lines over its rows are only the end of its command or patterns
+  const permission = typeof approvalCommand === "string";
   const text = (words: string[]) => confirming
     ? { title: ownLine(words), question: restOf(words) ?? ownLine(words) }
-    : { title: "", question: words.join(" ") };
+    : permission ? { title: "", question: PERMISSION_HEADER, body: approvalCommand } : { title: "", question: words.join(" ") };
   return finishPrompt("pi", {
     kind: confirming ? "approval" : "question",
-    ...text(block.title),
     body: null,
+    ...text(block.title),
     options: labels.map((label) => ({ label, description: null })),
     multi_select: false,
     custom_option_index: null,
   }, {
     responder: confirming ? "pi-confirm" : "pi-question",
     menuLabels: block.rows.map((row) => row.line),
-    selectedIndex: cursor, checkedOptionIndices: [], customMenuIndex: null,
+    selectedIndex: cursor,
     // "No" is pressed, not cancelled: pi's own Yes/No answers the question false, which is
     // what a confirmation means, where Escape would leave it unanswered
-    rejectWithEscapeIndex: null,
+    ...(approvalCommand === undefined ? {} : { approvalCommand }),
   }, text(uncounted(block.title)));
 }
 
 const dialogRead = onePerPass((screen) => parsePiDialog(screen));
 
+/** herdr names an OmO pane pi while it waits on its user; herdr-core names it omo all along. */
+const DIALOG_AGENTS = ["pi", "omo"];
+
 export const readers: readonly DialogReader[] = [
-  {
-    id: "pi-model", agents: ["pi"], priority: 10,
-    reread: "before-commit", list: "none",
-    interaction: (parsed) => pickerPlan(parsed, parsePiModel,
-      parsed.options.map((_, index) => keySteps([...navigationKeys(index - parsed.selectedIndex), KEY.enter])),
-      (shown, cursor) => shown.options[cursor]?.label),
-    parse: (screen) => {
-      const parsed = parsePiModel(screen);
-      return parsed?.responder === "pi-model" ? parsed : null;
-    },
-  },
-  {
-    id: "pi-question", agents: ["pi"], priority: 90,
-    reread: "none", list: "none",
-    parse: (screen, ctx) => {
-      const parsed = dialogRead(screen, ctx);
-      return parsed?.responder === "pi-question" ? parsed : null;
-    },
-  },
-  {
-    id: "pi-confirm", agents: ["pi"], priority: 90,
-    reread: "none", list: "none",
-    parse: (screen, ctx) => {
-      const parsed = dialogRead(screen, ctx);
-      return parsed?.responder === "pi-confirm" ? parsed : null;
-    },
-  },
-  {
-    id: "pi-input", agents: ["pi"], priority: 90,
-    reread: "none", list: "none",
-    parse: (screen, ctx) => {
-      const parsed = dialogRead(screen, ctx);
-      return parsed?.responder === "pi-input" ? parsed : null;
-    },
-  },
+  dialogReader("pi-thinking", ["pi"], 10, parsePiThinking, { reread: "before-commit", interaction: menuPickerInteraction(parsePiThinking) }),
+  dialogReader("pi-model", ["pi"], 10, parsePiModel, { reread: "before-commit", interaction: menuPickerInteraction(parsePiModel) }),
+  dialogReader("pi-question", DIALOG_AGENTS, 90, dialogRead),
+  dialogReader("pi-confirm", DIALOG_AGENTS, 90, dialogRead),
+  dialogReader("pi-input", DIALOG_AGENTS, 90, dialogRead),
 ];

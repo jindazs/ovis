@@ -1,7 +1,6 @@
 import { readSync } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
 
-/** Long records retain their envelope and tool calls, even between large content strings. */
 export type OmoLine = { text: string } | { head: string; tail: string; record?: string };
 const CHUNK_BYTES = 256 * 1024;
 const LONG_LINE_BYTES = 64 * 1024;
@@ -56,8 +55,25 @@ class RecordProjection {
   finish(): string { return this.parts.join(""); }
 }
 
-/** Complete JSONL records only; an unfinished final record is retried from its first byte. */
 export function readOmoLines(fd: number, from: number, size: number, each: (line: OmoLine) => void, read: typeof readSync = readSync): number {
+  const chunks = readOmoChunks(fd, from, size, each, read);
+  let next = chunks.next();
+  while (!next.done) next = chunks.next();
+  return next.value;
+}
+
+export function readOmoLinesCooperatively(fd: number, from: number, size: number, each: (line: OmoLine) => void, current: () => boolean): number | Promise<number> {
+  const chunks = readOmoChunks(fd, from, size, each, readSync);
+  const advance = (): number | Promise<number> => {
+    if (!current()) { chunks.return(from); return from; }
+    const next = chunks.next();
+    if (next.done) return next.value;
+    return new Promise<void>((resolve) => setImmediate(resolve)).then(advance);
+  };
+  return advance();
+}
+
+function* readOmoChunks(fd: number, from: number, size: number, each: (line: OmoLine) => void, read: typeof readSync): Generator<void, number> {
   let offset = from;
   let position = from;
   let parts: Buffer[] = [];
@@ -99,6 +115,7 @@ export function readOmoLines(fd: number, from: number, size: number, each: (line
     }
     keep(bytes.subarray(start));
     position += got;
+    if (position < size) yield;
   }
   return offset;
 }

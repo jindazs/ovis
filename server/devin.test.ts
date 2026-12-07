@@ -9,7 +9,7 @@ const dirs: string[] = [];
 const databases: Database[] = [];
 afterEach(() => {
   forgetDevinState();
-  for (const db of databases.splice(0)) { try { db.close(); } catch { /* failed assertions still release fixture handles */ } }
+  for (const db of databases.splice(0)) { try { db.close(); } catch {} }
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 function fixture() {
@@ -59,6 +59,18 @@ test("reads WAL tool states and results while excluding abandoned branches", () 
   expect(first.turns[0]!.ts).toBe("2023-11-14T22:13:21.000Z");
   f.db.query("UPDATE tool_call_state SET tool_call_update_json = ? WHERE tool_call_id = 'call-1'").run(JSON.stringify({ status: "failed", content: "changed" }));
   expect(f.page().version).not.toBe(first.version);
+});
+
+test("pages by the prompts a chat asks for, each page starting at a prompt", () => {
+  const f = fixture();
+  ["one", "two", "three", "four", "five", "six"].forEach((content, index) => f.node(index + 1, index === 0 ? null : index, { role: index % 2 === 0 ? "user" : "assistant", content }));
+  const texts = (page: ReturnType<typeof f.page>) => page.turns.map((turn) => (turn.parts[0] as { text: string }).text);
+  const newest = f.page({ prompts: 1 });
+  expect(texts(newest)).toEqual(["five", "six"]);
+  const older = f.page({ before: newest.cursor!, prompts: 2 });
+  expect(texts(older)).toEqual(["one", "two", "three", "four"]);
+  expect(older.cursor).toBeNull();
+  expect(texts(f.page())).toEqual(["one", "two", "three", "four", "five", "six"]);
 });
 
 test("pagination, grouping, append and branch replacement", () => {
@@ -294,7 +306,6 @@ function realSession() {
   const db = new Database(dbPath);
   databases.push(db);
   db.exec("PRAGMA journal_mode=WAL");
-  // The captured save is one snapshot; only its committed rows matter to the reader.
   db.transaction(() => {
     for (const table of ["sessions", "message_nodes", "tool_call_state"] as const) {
       const columns = Object.keys(rows[table][0]!);

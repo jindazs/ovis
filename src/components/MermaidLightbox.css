@@ -1,4 +1,3 @@
-/* above the file viewer (modal + 1), which opens diagrams of its own markdown */
 .mermaid-lightbox-scrim {
   z-index: calc(var(--z-modal) + 2);
   padding: 0;
@@ -37,7 +36,6 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* the stage never scrolls: the diagram moves inside it, and the page behind stays put */
 .mermaid-lightbox-stage {
   position: absolute;
   inset: 0;
@@ -49,15 +47,34 @@
 
 .mermaid-lightbox-stage.is-dragging { cursor: grabbing; }
 
-/* the svg fills the canvas and keeps its aspect ratio, which is the fit */
 .mermaid-lightbox-canvas {
   position: absolute;
   inset: var(--space-8) var(--space-4) var(--space-4);
   transform-origin: 0 0;
 }
 
-.mermaid-lightbox-canvas svg {
+.mermaid-lightbox-canvas svg,
+.mermaid-lightbox-canvas img {
   display: block;
   width: 100%;
   height: 100%;
+}
+
+@media (display-mode: window-controls-overlay) {
+  .mermaid-lightbox-scrim {
+    -webkit-app-region: no-drag;
+    app-region: no-drag;
+  }
+
+  .mermaid-lightbox-bar {
+    top: calc(var(--space-3) + env(titlebar-area-y, 0px) + env(titlebar-area-height, 0px));
+  }
+}
+
+:root[data-mac-title-bar] .mermaid-lightbox-bar {
+  top: calc(var(--space-3) + var(--mac-title-bar-h, 0px));
+}
+
+.mermaid-lightbox-canvas img {
+  object-fit: contain;
 }

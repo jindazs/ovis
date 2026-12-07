@@ -3,7 +3,6 @@
  * Register and fixed terms follow ../i18n.ko.ts; a key another feature also uses goes there.
  */
 export const KANBAN_KO: Record<string, string> = {
-  "Usage": "사용량",
   "expires unknown": "만료일 알 수 없음",
   "expires {date}": "만료 {date}",
   "Reset credits: {n} available · {expiry}": "리셋권: {n}개 사용 가능 · {expiry}",
@@ -13,7 +12,6 @@ export const KANBAN_KO: Record<string, string> = {
   "Parking lot": "보관함",
   "In progress": "진행 중",
   "Closed": "닫힘",
-  "Working": "작업 중",
   "Background work running": "서브에이전트 등 백그라운드 실행 중",
   "Finished · check it": "완료 · 확인 필요",
   "Checked · waiting": "확인함 · 대기 중",
@@ -71,12 +69,9 @@ export const KANBAN_KO: Record<string, string> = {
   "No dispatcher requests: showing all": "디스패처 요청이 없어 모두 표시합니다",
   "Reading the dashboard…": "대시보드 읽는 중…",
   "Needs attention": "확인 필요",
-  "Ready for review": "검토 대기",
   "Usage limit": "사용량 한도",
   "Waiting for usage limit": "사용량 한도로 대기 중",
   "Done or closed (last 7 days)": "완료 또는 종료 (최근 7일)",
-  "Stopped": "중지됨",
-  "Idle": "대기 중",
   "Lead: {agent} · {status}": "리드: {agent} · {status}",
   "Implementer: {agent} · {status}": "구현 담당: {agent} · {status}",
   "Commits: {n}": "커밋: {n}",

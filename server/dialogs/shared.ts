@@ -1,13 +1,56 @@
-import { type InteractivePrompt } from "../../shared/protocol.ts";
-import { type OpenCodeFormFieldOption, type OpenCodeFormInfo } from "../opencode-service.ts";
+import { type CardText, type InteractivePrompt, type InteractivePromptOption, type InteractivePromptStep } from "../../shared/protocol.ts";
+import { type CardTextKey } from "../../shared/card-text.ts";
+import { type OpenCodeFormFieldOption, type OpenCodeFormInfo, type OpenCodePermissionDecision, type OpenCodePermissionRequest } from "../opencode-service.ts";
 import { createHash } from "node:crypto";
 import type { ReaderContext } from "./registry.ts";
-import type { InteractionPlan } from "./interaction-plan.ts";
+import { pickerPlan, type InteractionPlan } from "./interaction-plan.ts";
+import type { PiAskUserForm } from "../pi-ask-bridge.ts";
+import type { NativeSteps } from "./step-navigate.ts";
+import type { RecordRequest } from "./record.ts";
 
-/**
- * A parser that several readers call on the same screen, run once per read: the readers of one
- * parsePrompt pass are given the same screen and the same context object in turn.
- */
+/** Strips ANSI sequences and splits a terminal screen into lines. */
+export function plainLines(screen: string, trimEnd = false): string[] {
+  const lines = screen.replace(ANSI_RE, "").split(/\r?\n/);
+  return trimEnd ? lines.map((line) => line.trimEnd()) : lines;
+}
+
+/** Builds a DialogReader matching `id` on `parsed?.responder` with `reread: "none"` and `list: "none"` defaults. */
+export function dialogReader(
+  id: ParsedPrompt["responder"],
+  agents: readonly string[],
+  priority: number,
+  parse: (screen: string, ctx: ReaderContext) => ParsedPrompt | null,
+  options: Partial<Pick<DialogReader, "reread" | "list" | "interaction" | "kind" | "echoOf" | "chromeStart">> = {},
+): DialogReader {
+  return {
+    id, agents, priority,
+    reread: options.reread ?? "none",
+    list: options.list ?? "none",
+    ...options,
+    parse: (screen, ctx) => {
+      const parsed = parse(screen, ctx);
+      return parsed?.responder === id ? parsed : null;
+    },
+  };
+}
+
+/** Standard arrow-key picker interaction verifying the option label under the cursor before Enter. */
+export function menuPickerInteraction(parse: (screen: string) => ParsedPrompt | null): (parsed: ParsedPrompt) => InteractionPlan {
+  return (parsed) => pickerPlan(
+    parsed, parse,
+    parsed.options.map((_, index) => keySteps([...navigationKeys(index - parsed.selectedIndex), KEY.enter])),
+    (shown, cursor) => shown.options[cursor]?.label,
+  );
+}
+
+/** Picker interaction driven by `parsed.optionSteps`, verifying a label function under the cursor. */
+export function stepsPickerInteraction(
+  parse: (screen: string) => ParsedPrompt | null,
+  label: (shown: ParsedPrompt, cursor: number, toggles: number) => string | undefined = (shown, cursor) => shown.menuLabels[cursor],
+): (parsed: ParsedPrompt) => InteractionPlan {
+  return (parsed) => pickerPlan(parsed, parse, parsed.optionSteps ?? [], label);
+}
+
 export function onePerPass<T>(parse: (screen: string, ctx: ReaderContext) => T): (screen: string, ctx: ReaderContext) => T {
   let last: { screen: string; ctx: ReaderContext; value: T } | null = null;
   return (screen, ctx) => {
@@ -22,13 +65,9 @@ export interface DialogReader {
   id: string;
   agents: readonly string[];
   priority: number;
-  /** Result readers must return resultText: a complete, fixture-recorded block. */
   kind?: "result";
-  /** Recognize this agent's echoed command line; omitted readers use the standard prompt prefix. */
   echoOf?(line: string, command: string): boolean;
-  /** First persistent bottom-chrome line; -1 (or lines.length) means none. Invalid indexes or hidden command echoes reject correlation; parsing keeps valid chrome. */
   chromeStart?(lines: string[]): number;
-  /** A result reader's text may end with the next echo line as a completion boundary, never its following output. */
   parse(screen: string, ctx: ReaderContext): ParsedPrompt | null;
   /**
    * When the answer looks at the screen again: before its commit, or also before every move after
@@ -67,6 +106,7 @@ export const KEY = {
 } as const;
 
 type Responder =
+  | "copilot-question"
   | "codex-question"
   | "codex-async-question"
   | "codex-queued-question"
@@ -84,6 +124,8 @@ type Responder =
   | "claude-model"
   | "claude-effort"
   | "codex-model"
+  | "letta-model"
+  | "letta-effort"
   | "omo-question"
   | "omo-review"
   | "omo-typing"
@@ -92,10 +134,23 @@ type Responder =
   | "pi-confirm"
   | "pi-input"
   | "pi-model"
+  | "pi-thinking"
+  | "pi-ask-question"
+  | "pi-ask-submit"
+  | "pi-ask-user"
+  | "pi-questionnaire-question"
+  | "pi-questionnaire-submit"
   | "omo-model"
   | "omp-model"
   | "hermes-question"
   | "hermes-input"
+  | "agy-question"
+  | "agy-approval"
+  | "agy-trust"
+  | "devin-trust"
+  | "hermes-approval"
+  | "dsh-question"
+  | "kiro-approval"
   | "hermes-help"
   | "hermes-status"
   | "hermes-version"
@@ -103,7 +158,9 @@ type Responder =
   | "hermes-reload-skills"
   | "omp-submit"
   | "omp-handoff"
+  | "omp-form"
   | "opencode-question"
+  | "opencode-permission"
   | "opencode-v1-question"
   | "fallback-menu"
   | "fallback-gjc-menu"
@@ -111,13 +168,16 @@ type Responder =
   | "cmd-question";
 
 export type ParsedPrompt = InteractivePrompt & {
-  /** Exact contiguous result block, including its identifying header and completion footer. */
   resultText?: string;
-  /** Only a recognized successful catalog reload sets this; never a generic screen delta. */
   catalogChanged?: true;
   responder: Responder;
-  /** Stable question identity across the folded widget and the expanded form. */
   omoQuestion?: { call: string; index: number };
+  /**
+   * An OmO question its call asks alone, and does not wait on: the key OmO files its answer under and its options' labels
+   * as OmO keeps them (trimmed, as its ask-user schema does), for an answer sent as data on the pane's control socket (omo-answer.ts).
+   */
+  omoData?: { key: string; labels: string[] };
+  nativeSteps?: NativeSteps;
   openCodeForm?: {
     formId: string;
     fieldKey: string;
@@ -129,23 +189,114 @@ export type ParsedPrompt = InteractivePrompt & {
     revision: number;
     available: boolean;
   };
+  /** the pending request of OpenCode's permission service the card answers, and the decision each option sends */
+  openCodePermission?: { requestID: string; sessionID: string; decisions: OpenCodePermissionDecision[] };
+  piAskForm?: { identity: string; index: number };
+  claudeTabs?: { identity: string; index: number };
+  /** Model named in Claude's cached-conversation switch confirmation, not in its other confirm menus. */
+  claudeModelSwitch?: string;
+  piAskUser?: PiAskUserForm;
+  piAskTyping?: true;
+  /** what pi-ask's open Other editor holds, as its row shows it */
+  piAskDraft?: string;
+  piQuestionnaireInput?: string;
+  piQuestionnaireInputRows?: string[];
+  /** omp says it cut the question (server/omp-ask.ts): it fills the panel's four rows and the footer offers to expand it */
+  ompQuestionCut?: true;
+  /** omp: the pane's one open ask call this card was read under (session and call id, omp-ask.ts), checked again before each key */
+  ompCall?: string;
+  /** The choice group shown in an omp 19 form; rows may run past the scrolled box's edges. */
+  ompFormChoices?: OmpFormChoiceWindow;
+  /** A text or dropdown field whose position in a multi-field form isn't visible. */
+  ompFormPositionUnverified?: true;
+  /** The uniquely matched radio group in the bound omp form call, stable as the box scrolls. */
+  ompFormRadioGroup?: number;
+  /** gjc's selector: its title's rows as drawn, top to bottom, which the card splits into a question and a body (server/gjc-ask.ts) */
+  gjcTitleRows?: string[];
+  /** gjc's selector: the width of its outer border rule, when framed, for width-consistent soft-wrap checks (server/gjc-ask.ts) */
+  gjcTitleWidth?: number;
+  /** gjc: the pane's one open ask call and question index this card was bound to (server/gjc-ask.ts), rechecked before committing keys */
+  gjcCall?: string;
+  claudeUltracode?: boolean | null;
+  /**
+   * the shell command of an approval dialog the approval hub binds a held request to (server/approvals/hub.ts): Claude's
+   * Bash approval, as its panel shows it between its dashed rules, and OmO's permission dialog for a shell command and
+   * the one Ovis's pi extension draws like it (dialogs/pi.ts), omp's bash approval (dialogs/omp.ts), and the command of
+   * Codex's approval of a request it asks a client on its own app server (dialogs/codex.ts), and the words of Claude's
+   * one-question dialog (kind `question`); null for a dialog the screen does not show whole
+   */
+  approvalCommand?: string | null;
+  /** which of the agent's approval dialogs it is, where it has several (server/approvals/hub.ts ApprovalDialog.kind) */
+  approvalKind?: string;
+  /**
+   * a card only while the approval hub holds a request for it, which then shows that request's command whole: an omp
+   * bash approval whose command omp cut, which two calls could draw the same
+   */
+  approvalHeldOnly?: true;
+  /** the pending request in the agent's own record whose command the card shows (dialogs/record.ts), checked again before each key */
+  record?: RecordRequest;
+  copilotAsk?: RecordRequest;
+  /** the JSON-RPC id of the question the pane's own Codex server waits on that the card shows (codex-question.ts) */
+  servedAsk?: string;
+  lettaSearch?: string;
+  lettaTab?: string;
+  lettaTabs?: string[];
   menuLabels: string[];
   selectedIndex: number;
   checkedOptionIndices: number[];
   customMenuIndex: number | null;
   rejectWithEscapeIndex: number | null;
-  /** each option's own steps, for a card whose options are not rows of a menu */
   optionSteps?: AnswerStep[][];
-  /** the steps for a typed answer, for a card whose menu does not take one the usual way */
-  customSteps?: (text: string) => AnswerStep[];
-  /** the steps for a multiple choice, for a card whose menu does not toggle the usual way */
+  customSteps?: (text: string, choices?: number[]) => AnswerStep[];
+  customEditorMatches?: (answer: TypedEditorAnswer, cursor: "editor" | "submit") => boolean;
   multiSteps?: (choices: number[]) => AnswerStep[];
-  /** the key the menu itself names for the row under the cursor now, for a card whose rows do not all take the same one */
   rowKey?: AnswerStep | null;
 };
 
-/** `pick`: the menu's own key for the row the moves end on, read off the screen once the cursor is there (`rowKey`) */
+/** A choice group as the omp 19 form draws it: its option labels (Other apart), their ticks and the row under the cursor. */
+export interface OmpFormChoices {
+  labels: string[];
+  checked: boolean[];
+  multi: boolean;
+  /** an index into `labels`, or `labels.length` on the Other row */
+  cursor: number;
+  /** the Other row, null when none shows */
+  other: { label: string; text: string; ticked: boolean } | null;
+  caption: string;
+}
+
+/** The visible rows of a choice group: more options may be above (`top`) or below (`bottom`). */
+export interface OmpFormChoiceWindow {
+  shown: OmpFormChoices;
+  top: boolean;
+  bottom: boolean;
+}
+
 export type AnswerStep = { keys?: string[]; text?: string; pick?: true };
+
+export type TypedEditorAnswer = { readonly prompt: ParsedPrompt; readonly text: string };
+
+/** Compare the whole field. A wrapped row can lose one space at the break, and the last row can lose padding. */
+export function editorRowsMatch(rows: readonly string[], text: string): boolean {
+  let positions = new Set([0]);
+  for (const [index, raw] of rows.entries()) {
+    const row = raw.trimEnd();
+    const following = rows[index + 1];
+    const next = new Set<number>();
+    for (const start of positions) {
+      if (!text.startsWith(row, start)) continue;
+      const end = start + row.length;
+      if (following === undefined || (row && following.trimEnd())) {
+        next.add(end);
+        if (following !== undefined && text[end] === " ") next.add(end + 1);
+      }
+      if (following !== undefined && text[end] === "\n") next.add(end + 1);
+    }
+    if (next.size === 0) return false;
+    positions = next;
+  }
+  return rows.length > 0 && positions.has(text.length);
+}
 
 export type MenuRow = { label: string; selected: boolean; checked: boolean; description?: string; lineIndex: number };
 
@@ -176,11 +327,6 @@ export function findLastIndex(lines: string[], predicate: (line: string, index: 
   return -1;
 }
 
-/**
- * A line and the two after it, as one: a narrow pane wraps a hint line
- * (`Enter to select · ↑/↓ to navigate · Esc to` / `cancel`), so hints are matched
- * across the wrap. The last line a window matches from is where the hint begins.
- */
 export function wrapped(lines: string[], index: number, span = 3): string {
   return lines.slice(index, index + span).map(cleanLine).filter((line) => line && !isDivider(line)).join(" ");
 }
@@ -209,7 +355,6 @@ export function parseNumberedRows(lines: string[], start: number, end: number): 
   for (let index = 0; index < rows.length; index += 1) {
     const row = rows[index]!;
     const nextLineIndex = rows[index + 1]?.lineIndex ?? end;
-    // a description a narrow pane wraps goes on to the next blank line or rule
     const description: string[] = [];
     for (let lineIndex = row.lineIndex + 1; lineIndex < nextLineIndex; lineIndex += 1) {
       const line = cleanLine(lines[lineIndex]!);
@@ -222,15 +367,13 @@ export function parseNumberedRows(lines: string[], start: number, end: number): 
 }
 
 /**
- * A menu's rows among numbered lines read from well above it: the last run that counts up from 1,
- * among the lines numbered in the column of the row the cursor is on. What is above a menu can hold
+ * What is above a menu can hold
  * a numbered line of its own, such as a message sent before ("❯ 1. …", "› 1. …") still on screen;
  * a numbered line in an option's description is indented further.
  */
 export function menuRows(lines: string[], start: number, end: number): NumberedRow[] {
   const rows = parseNumberedRows(lines, start, end);
   const column = (row: NumberedRow): number => lines[row.lineIndex]!.replace(ANSI_RE, "").search(/\d/);
-  // the cursor's row is the menu's (a sent message after the same mark lines up with it); without one, the last row
   const anchor = [...rows].reverse().find((row) => row.selected) ?? rows.at(-1);
   const menu = anchor === undefined ? rows : rows.filter((row) => column(row) === column(anchor));
   return menu.slice(Math.max(0, menu.map((row) => row.number).lastIndexOf(1)));
@@ -240,20 +383,76 @@ export function sequentialRows(rows: NumberedRow[]): boolean {
   return rows.length > 0 && rows.every((row, index) => row.number === index + 1);
 }
 
+export type CardWords = string | CardText;
+
+export function own(key: CardTextKey, vars?: CardText["vars"]): CardText {
+  return vars === undefined ? { key } : { key, vars };
+}
+
+export function englishOf(words: CardWords): string {
+  if (typeof words === "string") return words;
+  return words.key.replace(/\{(\w+)\}/g, (match, name: string) => {
+    const value = words.vars?.[name];
+    return value === undefined ? match : typeof value === "object" ? englishOf(value) : String(value);
+  });
+}
+
+export type PromptDraft = Omit<InteractivePrompt, "id" | "agent" | "title" | "question" | "body" | "options" | "steps" | "own_text"> & {
+  title: CardWords;
+  question: CardWords;
+  body: CardWords | null;
+  options: (Omit<InteractivePromptOption, "label" | "description"> & { label: CardWords; description: CardWords | null })[];
+  steps?: (Omit<InteractivePromptStep, "label"> & { label: CardWords })[];
+};
+
+function ownByIndex(words: readonly (CardWords | null)[]): Record<number, CardText> | undefined {
+  const found = words.flatMap((entry, index) => entry !== null && typeof entry === "object" ? [[index, entry] as const] : []);
+  return found.length > 0 ? Object.fromEntries(found) : undefined;
+}
+
+/** The most of a card's body the card shows; finishPrompt cuts a longer one there. */
+export const CARD_BODY_MAX = 12_000;
+
+type PromptInternalDefaults = "checkedOptionIndices" | "customMenuIndex" | "rejectWithEscapeIndex";
+export type PromptInternal = Omit<ParsedPrompt, keyof InteractivePrompt | PromptInternalDefaults>
+  & Partial<Pick<ParsedPrompt, PromptInternalDefaults>>;
+
 export function finishPrompt(
   agent: string,
-  input: Omit<InteractivePrompt, "id" | "agent">,
-  internal: Omit<ParsedPrompt, keyof InteractivePrompt>,
-  /** fields as the id reads them, where that is not as the card shows them (a fallback card's ticking working line) */
-  hashed: Partial<Pick<InteractivePrompt, "title" | "question" | "body">> & { call?: string } = {},
+  draft: PromptDraft,
+  internal: PromptInternal,
+  hashed: Partial<Pick<InteractivePrompt, "title" | "question" | "body" | "steps" | "can_step_back" | "can_step_next" | "default_option_index" | "default_option_indices" | "default_custom_text">> & { call?: string } = {},
 ): ParsedPrompt {
+  const input: Omit<InteractivePrompt, "id" | "agent"> = {
+    ...draft,
+    title: englishOf(draft.title),
+    question: englishOf(draft.question),
+    body: draft.body === null ? null : englishOf(draft.body),
+    options: draft.options.map((option) => ({ ...option, label: englishOf(option.label), description: option.description === null ? null : englishOf(option.description) })),
+    steps: draft.steps?.map((step) => ({ ...step, label: englishOf(step.label) })),
+  };
+  const owned: NonNullable<InteractivePrompt["own_text"]> = {};
+  if (typeof draft.title === "object") owned.title = draft.title;
+  if (typeof draft.question === "object") owned.question = draft.question;
+  if (draft.body !== null && typeof draft.body === "object") owned.body = draft.body;
+  const labels = ownByIndex(draft.options.map((option) => option.label));
+  if (labels) owned.labels = labels;
+  const descriptions = ownByIndex(draft.options.map((option) => option.description));
+  if (descriptions) owned.descriptions = descriptions;
+  const steps = ownByIndex(draft.steps?.map((step) => step.label) ?? []);
+  if (steps) owned.steps = steps;
   const id = createHash("sha256")
     .update(JSON.stringify({ agent, ...input, ...hashed }))
     .digest("hex")
     .slice(0, 12);
   // Hash all approval details before applying the display cap. Cursor movement
   // is excluded, but a different command, plan or option description is stale.
-  return { id, agent, ...input, body: input.body?.slice(0, 12_000) ?? null, ...internal };
+  return {
+    id, agent, ...input, body: input.body?.slice(0, CARD_BODY_MAX) ?? null,
+    ...(Object.keys(owned).length > 0 ? { own_text: owned } : {}),
+    checkedOptionIndices: [], customMenuIndex: null, rejectWithEscapeIndex: null,
+    ...internal,
+  };
 }
 
 export function publicPrompt(parsed: ParsedPrompt): InteractivePrompt {
@@ -266,29 +465,32 @@ export function publicPrompt(parsed: ParsedPrompt): InteractivePrompt {
     body: parsed.body,
     options: parsed.options,
     multi_select: parsed.multi_select,
+    ...(parsed.text_format ? { text_format: parsed.text_format } : {}),
     ...(parsed.optional ? { optional: true as const } : {}),
+    ...(parsed.checks_with_text ? { checks_with_text: true as const } : {}),
+    ...(parsed.drafts_saved ? { drafts_saved: true as const } : {}),
     custom_option_index: parsed.custom_option_index,
     ...(parsed.queued ? { queued: parsed.queued } : {}),
     ...(parsed.steps ? { steps: parsed.steps } : {}),
     ...(parsed.answers ? { answers: parsed.answers } : {}),
     ...(parsed.can_step_back ? { can_step_back: parsed.can_step_back } : {}),
+    ...(parsed.can_step_next ? { can_step_next: parsed.can_step_next } : {}),
     ...(parsed.default_option_index !== undefined && parsed.default_option_index !== null ? { default_option_index: parsed.default_option_index } : {}),
     ...(parsed.default_option_indices ? { default_option_indices: parsed.default_option_indices } : {}),
     ...(parsed.default_custom_text ? { default_custom_text: parsed.default_custom_text } : {}),
     ...(parsed.fallback ? { fallback: true as const } : {}),
+    ...(parsed.own_text ? { own_text: parsed.own_text } : {}),
+    ...(parsed.screen_words ? { screen_words: parsed.screen_words } : {}),
+    ...(parsed.option_preview ? { option_preview: parsed.option_preview } : {}),
   };
   parsedByPublicPrompt.set(prompt, parsed);
   return prompt;
 }
 
-/**
- * The questions of the form omo waits on, as its ask_user_question call asked them: the card's
- * text comes from here when the pane's session shows the call, never cut or wrapped by the pane.
- */
 export interface OmoAsk {
-  /** Session-qualified tool-call identity; absent only for screen-only legacy parsing. */
   id?: string;
-  questions: { header: string; question: string; multiSelect: boolean; options: { label: string; description: string | null }[] }[];
+  /** `id`: the key OmO files this question's answer under, where its call says it (omo-questions.ts omoAskOf) */
+  questions: { id?: string; header: string; question: string; multiSelect: boolean; options: { label: string; description: string | null }[] }[];
   /** false: the call does not wait for its answer, and OmO folds it into a widget over its input box */
   wait?: boolean;
 }
@@ -299,8 +501,7 @@ export interface OmoAsk {
  * Japanese and Chinese also wrap inside a word: a line that ends in a wide character, filled to
  * the pane's edge (`width`, its widest line) so that the next line's first character (wide, or
  * closing punctuation) would not have fitted after it, goes on without a space. A line filled
- * that far can also have ended at a space; the word wrapped inside is the likelier reading. The
- * session's own text, when there is one, makes this a fallback.
+ * that far can also have ended at a space; the word wrapped inside is the likelier reading.
  */
 export function joinWrapped(raw: string[], width: number, lead?: RegExp): string {
   let text = "";
@@ -327,16 +528,11 @@ interface ListRow {
   number: number; cursor: boolean;
   /** `↑` or `↓` in the cursor's column: the window's first or last row, with more of the list beyond it */
   edge: string | null;
-  /** the row after its number, as drawn */
   text: string;
-  /** the first gap of two spaces or more in it: where it begins and ends in `text`, and the
-   * terminal column the text after it is drawn at; -1 with no gap */
   gap: number; resumes: number; column: number;
-  /** the lines wrapped under the row at that column */
   wrapped: string[];
 }
 
-/** A row of a numbered list: the cursor or a scroll mark, the row's number, then its text. */
 function listRow(line: string, shape: RegExp): ListRow | null {
   const match = shape.exec(line);
   if (!match) return null;
@@ -352,12 +548,12 @@ function listRow(line: string, shape: RegExp): ListRow | null {
 }
 
 /**
- * Each row's name and what the row says of it. What the rows say stands in one column for the
+ * What the rows say stands in one column for the
  * whole list, so a gap at another column, or in one row alone, is part of that row's name
  * (`Custom  Model`). Wrapped lines are joined with a space, as most of them broke at one. A word
  * longer than its column is cut where the column ends (`longest-runni` / `ng tasks`) and stays
  * cut, as the pane shows it: a line that fills its column says nothing of whether a space was
- * there. Null: lines wrapped under a row whose gap was no column, so the rows are not as drawn.
+ * there.
  */
 export function listNames(rows: ListRow[]): { name: string; said: string | null }[] | null {
   const counts = new Map<number, number>();
@@ -371,14 +567,10 @@ export function listNames(rows: ListRow[]): { name: string; said: string | null 
 }
 
 /**
- * The numbered rows right above a list's hint, read downward. A row that does not count on from
+ * A row that does not count on from
  * the one above it, that follows anything but its own wrapped text, or that carries the window's
  * `↑` starts the list again, and so does any row under the one that carries its `↓`: numbered
  * lines further up (an answer's own list) are nothing of this menu's.
- * `below`: the rows a line under them counts (`more`). `first` and `last`: the first row's line
- * and the last line that was the list's.
- * `unread`: a line under a row that is not its wrapped text (a name the pane cut in two), so the
- * rows are not the list as it was drawn.
  */
 export function listRows(lines: string[], hintIndex: number, shape: RegExp, more: RegExp | null): { rows: ListRow[]; below: number; first: number; last: number; unread: boolean } {
   let rows: ListRow[] = [];
@@ -391,7 +583,6 @@ export function listRows(lines: string[], hintIndex: number, shape: RegExp, more
     const line = lines[index]!;
     const text = line.trim();
     const above = ended ? undefined : rows.at(-1);
-    // what a row says, wrapped under itself: told by its column, before anything it happens to begin with
     if (above !== undefined && text !== "" && above.column >= 0 && line.length - line.trimStart().length === above.column) {
       above.wrapped.push(text);
       last = index;
@@ -412,22 +603,26 @@ export function listRows(lines: string[], hintIndex: number, shape: RegExp, more
   return { rows, below, first, last, unread };
 }
 
-/** a menu row: pi's cursor, an optional tick marking the current choice, then the label */
 export const PI_ROW_RE = /^([\u2192\u276f\u279c])?\s*(?:[\u2713\u2714]\s+)?(\S.*)$/;
 
 /**
  * `/model` draws a widget of its own, not the one above: `Enter to select · Ctrl+S to set as
- * default · Escape/Ctrl+C to cancel`. It carries no `↑↓ navigate`, so the menu reader cannot
- * see it, and its list is the provider catalogue — every model pi can answer with, each with
- * the provider that serves it. The cursor starts on the model in use, which is not the first
- * row once another one is current, so the position is read rather than assumed.
+ * default · Escape/Ctrl+C to cancel`. It carries no `↑↓ navigate`, and its list is the provider
+ * catalogue — every model pi can answer with, each with the provider that serves it. The cursor
+ * starts on the model in use, which is not the first row once another one is current.
  */
 export const PI_MODEL_HINT_RE = /enter to select\s*·\s*ctrl\+s to set as default\s*·\s*escape\/ctrl\+c to cancel/i;
+
+/**
+ * A composer or a shell's prompt: one starting with its mark (`❯`, `$ `, oh-my-zsh's `➜`), or ending
+ * with it (`user@host:~/app$`). Never an ending `%`: a usage status ends with one (`usage 12%`), so
+ * zsh's `host%` prompt, the rarer case, is not recognised.
+ */
+export const PROMPT_LINE_RE = /^(?:[❯›>➜]|[$#](?:\s|$))|[❯›>$#]$/u;
 
 /** pi ticks the model answering now, and marks the one it starts on with `· default` */
 const PI_MODEL_CURRENT_RE = /[\u2713\u2714]/;
 
-/** a catalogue row names the provider serving the model, in brackets */
 const PI_MODEL_PROVIDER_RE = /\[[^\]]+\]/;
 
 /** the tail of a model's name a narrow pane wrapped onto its own line: only the provider's bracket */
@@ -436,8 +631,7 @@ export const PI_MODEL_TAIL_RE = /^\[[^\]]+\](\s*\u00b7\s*default)?(\s*[\u2713\u2
 /**
  * The catalogue `/model` lists under its filter line: every row names its provider in brackets,
  * which is what tells it from pi's own notes, since `Model Name: qwen-3-8` sits indented among
- * the rows and `Could not refresh llama.cpp; showing cached models.` under them. The run ends at
- * the first line that is not a row. In a pane narrower than a model's name the row wraps: the
+ * the rows and `Could not refresh llama.cpp; showing cached models.` under them. In a pane narrower than a model's name the row wraps: the
  * wrap is joined back first, and a row that still ends without its provider voids the reading,
  * because offering half a name would switch pi to a model that does not exist.
  */
@@ -492,7 +686,19 @@ export function navigationKeys(delta: number): string[] {
   return Array.from({ length: Math.abs(delta) }, () => delta > 0 ? KEY.down : KEY.up);
 }
 
-/** a slider's moves: → is the next level, as ↓ is the next row */
+export function toggleMultiSelectKeys(count: number, selectedIndex: number, checked: readonly number[], picked: readonly number[]): { keys: string[]; cursor: number } {
+  const want = new Set(picked);
+  const have = new Set(checked);
+  let cursor = selectedIndex;
+  const keys: string[] = [];
+  for (let index = 0; index < count; index++) {
+    if (want.has(index) === have.has(index)) continue;
+    keys.push(...navigationKeys(index - cursor), KEY.space);
+    cursor = index;
+  }
+  return { keys, cursor };
+}
+
 export function sliderKeys(delta: number): string[] {
   return Array.from({ length: Math.abs(delta) }, () => delta > 0 ? KEY.right : KEY.left);
 }
@@ -513,6 +719,8 @@ export interface OpenCodePromptEntry {
   form: string | null;
   listed: OpenCodeFormInfo | null;
   available: boolean;
+  /** the permission requests the latest read listed (null: none read), so an older read finishing later shows none it no longer lists */
+  permissions?: OpenCodePermissionRequest[] | null;
   draft?: OpenCodeFormDraft;
   revision: number;
   issued: number;

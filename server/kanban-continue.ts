@@ -227,9 +227,8 @@ async function resume(store: KanbanStore, deps: KanbanDeps, card: KanbanCard, li
     // a usage-limit menu waits for an answer: one Escape leaves it, then the prompt goes as any other
     if (pane.agent_status === "blocked") {
       await deps.paneSendKeys(limit.pane_id, ["esc"]);
-      await deps.sleep(1_000);
     }
-    await deps.agentPrompt(limit.pane_id, resumePrompt());
+    await promptWhenReady(deps, limit.pane_id, resumePrompt());
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     console.error(`kanban: cannot resume ${limit.pane_id}: ${reason}`);

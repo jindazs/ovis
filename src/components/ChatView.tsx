@@ -1,9 +1,7 @@
-import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType } from "react";
+import { layoutScroll } from "../lib/layoutScroll.ts";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import {
-  ArrowDown, BookOpen, Check, ChevronDown, ChevronRight, Circle, CircleAlert, CircleCheck, CircleDot, CircleQuestionMark, CircleSlash, CircleX, Copy, Layers, SquareTerminal, Target, Undo2,
-  type LucideProps,
-} from "lucide-react";
+import { ArrowDown, CircleDot, SquareTerminal } from "lucide-react";
 
 import "./ChatView.css";
 // the timeline's styles stay in the entry: its chunk loads apart (chatTimelineLoader.ts), but
@@ -11,100 +9,80 @@ import "./ChatView.css";
 import "./ChatTimeline.css";
 
 import { AgentMark } from "./AgentMark.tsx";
-import { AnimatedHeight } from "./AnimatedHeight.tsx";
-import { Markdown, ReservedImage } from "./Markdown.tsx";
+import { Markdown } from "./Markdown.tsx";
+import { ChatMarkdownImages } from "./ChatMarkdownImages.tsx";
 import { ImageLightbox } from "./ImageLightbox.tsx";
 import { PromptCard } from "./PromptCard.tsx";
 import { RenderBoundary } from "./RenderBoundary.tsx";
+import { PendingWorkHead, ChatPaneContext, ChatHistoryContext, ImageViewerContext, ToolPathRootContext } from "./ChatWork.tsx";
+import { userText, CopyButton, type OutcomeActions, OutcomeChip, OutcomeRow, Turn } from "./ChatTurn.tsx";
 import { loadChatTimeline, loadedChatTimeline, useChatTimeline } from "./chatTimelineLoader.ts";
 import { ChatMinimap } from "./ChatMinimap.tsx";
 import { minimapTurns } from "../lib/chatMinimap.ts";
 import type { LegendListRef } from "@legendapp/list/react";
-import { appendChatRowSlots, createChatRowSlots, prependChatRowSlots } from "../lib/chatRows.ts";
-import { ChatDetails, ChatRowMemoryContext, useChatRowToggle, type ChatRowMemory } from "../lib/chatRowState.tsx";
+import { continuesHistory, createChatRowSlots, growChatRowSlots, prependChatRowSlots } from "../lib/chatRows.ts";
+import { chatRowMemory, type ChatRowMemory } from "../lib/chatRowState.tsx";
 import { turnRevision } from "../lib/turnRevision.ts";
-import { conversationFinishEvidence, conversationFinishPresented } from "../lib/panePresentation.ts";
+import { conversationFinishEvidence, conversationFinishPresented, finalAnswerIndex } from "../lib/panePresentation.ts";
 import { seenKey } from "../lib/seenFinishes.ts";
-import { useWholeOutput as useScopedOutput } from "../lib/useWholeOutput.ts";
-import { turnSkills } from "../lib/skillActivity.ts";
-import { ApiError } from "../lib/api.ts";
-import { copyText } from "../lib/clipboard.ts";
-import { attachmentFileName, mentionFileName, type GalleryImage } from "../lib/imageViewer.ts";
+import { ApiError, pinPaneConversation, unpinPaneConversation } from "../lib/api.ts";
+import type { GalleryImage } from "../lib/imageViewer.ts";
 import { useMachineApi } from "../lib/machineContext.tsx";
 import { toTranscriptMessages, type TranscriptMessage } from "../lib/transcript.ts";
-import { isLiveWorkTurn, isWaitingWorkTurn, formatWorkDuration, splitTurn, todoGroups, visibleWorkParts, workFailed, workStartsOpen, workSummary, type TodoAttempt, type TodoGroup, type ToolPart as ToolPartType } from "../lib/workBlocks.ts";
-import { phaseRows, planRows, taskRows, todoRows, type ChecklistRow } from "../lib/checklist.ts";
-import { isTodoTool, parseTodoAnswer, todoCallSummary, type TodoItem, type TodoStatus } from "../lib/todos.ts";
-import { formatGoalTime, turnGoal, type GoalState, type GoalStatus } from "../lib/goals.ts";
-import { useSettings } from "../lib/settings.ts";
+import { endedOnAnswer, foldedRequestsMatch, isLiveWorkTurn, isWaitingWorkTurn, splitTurn, visibleWorkParts } from "../lib/workBlocks.ts";
+import { publishSessionStats, sessionStats } from "../lib/sessionStats.ts";
+import { HISTORY_PROMPTS, useSettings } from "../lib/settings.ts";
+import { learnFromConversation } from "../lib/tabLabels.ts";
 import { PAGE_OVERLAP_ROWS, pageScrollDistance } from "../lib/pageScroll.ts";
-import { followGlides } from "../lib/followScroll.ts";
-import { useMediaQuery } from "../lib/useMediaQuery.ts";
-import { statusEdgeRead } from "../lib/status.ts";
-import { askedQuestions } from "../lib/askQuestions.ts";
+import { dropPendingListScroll, listEndPadded } from "../lib/followScroll.ts";
+import { paneStatus, statusEdgeRead } from "../lib/status.ts";
+import { forgetWaitingBaseline, settleWaitingSends, waitingKey } from "../lib/sentWaiting.ts";
+import { SentWaitingList, useWaitingSends } from "./SentWaiting.tsx";
 import { ConversationRefresh } from "../lib/conversationRefresh.ts";
-import { teammateMessageParts, type TeammateMessage } from "../lib/teammateMessage.ts";
 import { usePageVisible } from "../lib/visibility.ts";
 import { dismissKeyboardOn } from "../lib/keyboard.ts";
 import { useFacesArrived } from "../lib/fontFaces.ts";
-import { OpenFileContext } from "../lib/filePaths.ts";
-import { toolPathLabel, toolPathRoot } from "../lib/workspacePath.ts";
-import { linkFilePaths } from "./FilePathLink.tsx";
-import { patchText } from "../../shared/patch.ts";
-import { workRowLabel } from "../lib/workRowLabel.ts";
-import { machinePath, paneStorageId } from "../../shared/machines.ts";
-import { chatRestoreIndex, chatTurnAnchor, readChatPosition, rememberChatPosition, type ChatPosition } from "../lib/chatScrollMemory.ts";
-import { fileUrl } from "../lib/api.ts";
+import { FileNameLookupContext, useFileNameLookup } from "../lib/fileNameLookup.ts";
+import { toolPathRoot } from "../lib/workspacePath.ts";
+import { paneStorageId } from "../../shared/machines.ts";
+import { chatRestoreIndex, chatTurnAnchor, drawnMatch, readChatPosition, rememberChatPosition, type ChatPosition } from "../lib/chatScrollMemory.ts";
 import { useMachineId } from "../lib/machineContext.tsx";
-import { useSkillMatcher } from "../lib/useSkillMatcher.ts";
-import type { SkillMatcher } from "../lib/skillMentions.ts";
-import { lineDiff } from "../lib/diff.ts";
-import { formatTokens, sameMessage } from "../lib/compose.ts";
-import { formatElapsed, taskCallItems, taskResultMarkdown } from "../lib/omoTasks.ts";
-import { sendUserFileCall } from "../lib/sendUserFile.ts";
+import { skillSyntax } from "../../shared/skill-syntax.ts";
+import { createSkillMatcher, type SkillMatcher } from "../lib/skillMentions.ts";
+import { agentDisplayLabel, endsWithTurn, stoppedTurn, type TurnIdentity } from "../lib/compose.ts";
 import { shouldFoldUserMessage } from "../lib/userMessageFold.ts";
-import { rewindOffer } from "../lib/rewindAction.ts";
 import { invalidatePaneCommands } from "../lib/paneCommandCache.ts";
-import { noteCatalogChanges, outcomeChip, outcomeCommand, outcomeLabel, outcomeNote, outcomeResultText, outcomeRows, type OutcomeState } from "../lib/outcomeChip.ts";
-import { typedTerminalCommand } from "../lib/compose.ts";
+import { agentName } from "../lib/runtimeMove.ts";
+import { afterMove, isSessionChange, moveCommand, noteCatalogChanges, type HistoryMove, outcomeRows } from "../lib/outcomeChip.ts";
 import { usePaneCommands } from "../lib/usePaneCommands.ts";
 import { commandScreenClosed, sentOutcome, type TerminalPeek } from "../lib/terminalPeek.ts";
 
-// How long after scroll input an upward move still counts as the reader's own.
 const SCROLL_INPUT_MS = 500;
 // How far the reader's own upward move may leave the end and still follow: only endpoint rounding.
 const READER_ALLOWANCE_PX = 1;
-// How far an upward move without the reader's input may leave the end and still follow: a composer
-// growing a few lines shrinks the view before the correction to the end lands. A scroll that sends
-// no input this page sees (a screen reader's, a Firefox scrollbar's) leaves the end only past it.
+// Without a reader input event or a known layout correction, an upward scroll must leave
+// this much room below the view before it stops following (screen readers, Firefox scrollbars).
 const LAYOUT_ALLOWANCE_PX = 48;
-/** The pane this chat shows, for what its rows fetch on request (a tool call's whole output). */
-const ChatPaneContext = createContext<string | null>(null);
-const ChatHistoryContext = createContext("");
-/**
- * Opens the image viewer for a message's pictures. The viewer is held by ChatView, not by the row:
- * a virtualized row unmounts once it scrolls out of the render window (the transcript follows new
- * output while the viewer is open), and it must not take the open viewer with it.
- */
-const ImageViewerContext = createContext<(images: GalleryImage[], index: number) => void>(() => {});
-/** The pane's folder a tool card's file labels read from (toolPathRoot), or null: labels as written. */
-const ToolPathRootContext = createContext<string | null>(null);
+const LARGEST_PAGE = 50;
 import type { TypedAnswer } from "../lib/promptAnswer.ts";
-import type { AgentStatus, CommandOutcome, ConversationMetadata, ConversationPart, ConversationResponse, ConversationTurn, InteractivePrompt, OmoTaskResult, SlashCommand } from "../../shared/protocol.ts";
+import { polledPrompt, screenWordsToShow } from "../lib/promptText.ts";
+import { paneLifetimes } from "../lib/paneLifetime.ts";
+import { getMemoryCardText, heldCardTextFor, setCardText } from "../lib/cardText.ts";
+import { composerDraftKey, composerDrafts } from "../lib/composerDraft.ts";
+import type { ConversationSearchMatch } from "../../shared/conversation-search.ts";
+import { pickAhead, pickedTurn, pickSettled } from "../../shared/conversation-search.ts";
+import type { AgentStatus, CommandOutcome, ConversationMetadata, ConversationResponse, ConversationTurn, InteractivePrompt, PendingMessage } from "../../shared/protocol.ts";
 import { chatIsBlank, type ChatRead } from "../lib/greeting.ts";
-import { TurnTime } from "./TurnTime.tsx";
 import { useT } from "../lib/i18n.ts";
 import { offersRetry, userFailure, type UserFailure } from "../lib/userError.ts";
 import { useAnnouncedText } from "../lib/useAnnouncedText.ts";
+import { replyCommentsKey } from "../lib/replyComments.ts";
+import { ReplyCommentAction } from "./ReplyComments.tsx";
+import { ConversationSearch, type RevealResult } from "./ConversationSearch.tsx";
 
 /** Slow reads in a row the chat waits through quietly before it alarms: about 50 s at the local 15 s deadline. */
 const SLOW_READS_BEFORE_ALARM = 3;
 
-/**
- * A read that failed, as one line (DESIGN.md, Messages say only what the person needs now): the
- * action and the known cause, or the action alone with Try again; the advice and the server's words
- * behind Details. A PC that stays slow is its own line, with Try again whatever else is known.
- */
 function FailureLine({ action, failure, onRetry }: { action: string; failure: UserFailure; onRetry: () => void }) {
   const t = useT();
   const slow = failure.kind === "slow";
@@ -120,103 +98,105 @@ function FailureLine({ action, failure, onRetry }: { action: string; failure: Us
   </div>;
 }
 
-// No row is this object, so the list finds nothing to scroll to.
-const NO_ROW = Object.freeze({});
-/**
- * The list's scrollToEnd does not scroll at once: it waits for the list's next commit, and then
- * for the layout to settle after a data change (up to 800 ms). A follow asked for while the reader
- * was at the end can so land after the reader paged or scrolled away, and pull them back. Any newer
- * scroll request supersedes a waiting one; a request for no row supersedes it without moving.
- */
-function dropPendingListScroll(list: LegendListRef | null): void {
-  void list?.scrollToItem({ item: NO_ROW, animated: false });
-}
-
 const TRANSCRIPT_LINES = 400;
 const PROMPT_POLL_MS = 2000;
-// failed prompt reads in a row before the card says it may be out of date: one is a hiccup
+/**
+ * herdr can say blocked before the agent has drawn its question: while the pane waits and no read
+ * has found the question yet, the next reads come this soon, this many times, before the poll's 2 s.
+ */
+const BLOCKED_PROMPT_READ_MS = 250;
+const BLOCKED_PROMPT_READS = 6;
+/**
+ * How long herdr's status may still say working after a turn's final answer is drawn: it trailed the
+ * transcript by 100–400 ms at the Claude Code turn ends measured. Twice the longest, and still short
+ * enough that a turn the agent begins by itself shows its Working head within a second.
+ */
+const ANSWER_STATUS_LAG_MS = 800;
+/**
+ * How long a Claude turn stays "Working…" after herdr's status rests before its answer is read: the
+ * transcript trailed the status by up to about 1 s at the turn ends measured (#2550).
+ */
+const ANSWER_READ_WAIT_MS = 2_000;
 const PROMPT_STALE_READS = 2;
-/** Scrolling this close to the top asks for the page before it. */
+/** The prompt each pane's chat last read (by paneStorageId): a chat drawn again (back from the
+ * Terminal lens) shows its card before paint, as it shows its turns, while its first read revalidates
+ * it. Only while herdr still says the pane waits, and for the session it was read in: one answered in
+ * the terminal, or asked by the pane's session before, is not drawn again. Another herdr's pane IDs
+ * forget it (lib/paneLifetime.ts). */
+const lastPrompts = new Map<string, { machineId: string; session: string | null; prompt: InteractivePrompt }>();
+paneLifetimes.onRetire((machineId) => {
+  for (const [key, kept] of lastPrompts) if (kept.machineId === machineId) lastPrompts.delete(key);
+});
+const keptPrompt = (kept: { session: string | null; prompt: InteractivePrompt } | undefined, session: string | null): InteractivePrompt | null =>
+  kept !== undefined && kept.session === session ? kept.prompt : null;
 const LOAD_OLDER_PX = 400;
+// a kept row with no time to bound the search: at most this many earlier pages are read to find it
+const RESTORE_PAGES = 10;
 
 export interface ChatViewProps {
-  /** A fresh successful read for this displayed finish may acknowledge it. */
   presentationKey?: string;
   finishEpoch?: string;
   finishId?: number;
   paneId: string;
-  /** Only the active pane owns the chat-local Mod+F shortcut. */
   active?: boolean;
-  /** false while the pane sits off-tab (a cached or retained pane): no reads, no conversation-watch */
   visible?: boolean;
   pageScroll?: { current: ((direction: -1 | 1) => void) | null };
   refreshKey: number;
-  /** bumped by a conversation push; coalesced to at most one read a second */
   invalidationKey?: number;
-  /** only a mounted, visible chat asks the bridge to watch its native conversation */
   onConversationWatch?: (paneId: string, enabled: boolean) => void;
-  /** the bridge pushes this pane's transcript changes; without, the chat reads every 2s as before */
   conversationPushes?: boolean;
-  /** while the chat shows herdr's scrollback, the pane's terminal output invalidates it */
   onTerminalOutput?: (listener: (() => void) | null) => void;
-  /** bumped when a composer message goes out, before the transcript holds it */
   sentKey?: number;
-  /** bumped once this browser's own message from the box was accepted at once, with the navigation
-   * generation it went out at: the chat follows it to the end unless the reader navigated since */
+  unsentKey?: number;
+  pendingRows?: readonly Pick<PendingMessage, "id" | "state">[];
   localSend?: { key: number; navigationGeneration: number };
-  /** the reader's navigation generation, shared with the sender: scrolling or paging back, a jump, a
-   * restored place, a replaced history and leaving the pane raise it */
   navigation?: { current: number };
   connected: boolean;
   ended: boolean;
   agent: string | null;
   agentStatus?: AgentStatus;
+  backgroundWait?: boolean;
+  agentSession?: string | null;
   onMetadata?: (paneId: string, metadata: ConversationMetadata | null) => void;
-  /** what the last read says of the conversation, for the composer's greeting; null while nothing is known (loading, a failed read, the chat gone) */
   onRead?: (paneId: string, read: ChatRead | null) => void;
-  /** the composer shows its greeting: the chat's own "nothing yet" line stays out */
   greeted?: boolean;
-  /** the agent's waiting prompt, for the composer to answer too */
-  onPrompt?: (paneId: string, prompt: InteractivePrompt | null) => void;
-  /** with no prompt waiting, the next prompt the agent suggests (Claude's grey input text) */
+  onPrompt?: (paneId: string, prompt: InteractivePrompt | null, answered?: boolean) => void;
   onSuggestion?: (paneId: string, suggestion: string | null) => void;
-  /** a cancelled send the agent put back in its input box: the composer fills it again, and it is no sent turn here either */
   onRestored?: (paneId: string, restored: string | null) => void;
-  /** bumped after the composer answered: read the prompt again now */
   promptRefreshKey?: number;
-  /** a typed pick of an approval's option, waiting in the card for Confirm */
+  approvalReflowRevision?: number;
+  approvalReflowPromptId?: string;
+  refreshingApproval?: boolean;
+  onApprovalReflowRead?: (paneId: string, revision: number) => void;
   pendingAnswer?: { promptId: string; answer: TypedAnswer } | null;
-  /** the pick is done with (sent, cancelled): named by its pane and prompt, so another's pick is left alone; with no prompt, whichever pick the pane has */
   onPendingAnswerDone?: (paneId: string, promptId?: string) => void;
-  /** where the prompt card is drawn: on the composer's column, over the input card (PaneTerminal
-   * owns the place). The chat still owns the prompt, so the card is rendered from here into it */
   promptDock?: HTMLElement | null;
-  /** a prompt was answered from its card; `toMessageBox`: the keyboard's focus was in the card and may go on to the message box */
   onPromptAnswered?: (toMessageBox: boolean) => void;
-  /** the pane's own name, as App's header shows it: the log is named by it, never by the pane id */
   title?: string | null;
-  /** shows the pane's terminal for a command sent from here (a peek over this chat), where a command the chat cannot follow runs; none: the pane has no terminal to show */
   onOpenTerminal?: (text: string) => void;
-  /** a peek shows the pane's terminal over this chat: the chat stays mounted and reading, but presents nothing and pages nothing */
   covered?: boolean;
-  /** the peek that comes back to the chat by itself, watched here: the transcript and the outcomes say when its screen closed */
   peek?: TerminalPeek | null;
-  /** the agent recorded that the peek's command screen closed (lib/terminalPeek.ts commandScreenClosed) */
   onCommandScreenClosed?: (peek: TerminalPeek) => void;
-  /** the outcome ids each prompt read lists: a send notes them, to know its own outcome among later ones */
   onOutcomes?: (paneId: string, ids: readonly string[]) => void;
   /** this connection may type into the pane (it is no watching device or observer): only then can a message be rewound to */
   interactive?: boolean;
-  /** a message's "Rewind in terminal" (Claude Code, grok, agy): the pane opens its terminal with a hint to run the agent's own rewind; nothing is sent */
-  onRewindInTerminal?: () => void;
-  /** the pane's folder: a tool card's file reads from it (`app/src/a.ts`), while its title and what it opens stay the path as written */
+  /** this device may only watch (its pairing's permission, not a window that lets another type): the prompt card answers nothing */
+  watching?: boolean;
+  /** the pane's composer is there to take a quote of a selection: a secret prompt stands in its place */
+  quotable?: boolean;
   cwd?: string | null;
+  promptContext?: string | null;
+  searchRequest?: number;
 }
 
-
-
-/** a user turn's words, as its bubble shows them */
-const userText = (turn: ConversationTurn): string => turn.parts.filter((part): part is Extract<ConversationPart, { kind: "text" }> => part.kind === "text").map((part) => part.text).join("\n\n");
+function matchTop(row: HTMLElement, words: string): number | null {
+  const found = drawnMatch<Node>(row, words);
+  if (found === null) return null;
+  const range = document.createRange();
+  range.setStart(found.start, found.startOffset);
+  range.setEnd(found.end, found.endOffset);
+  return range.getBoundingClientRect().top - row.getBoundingClientRect().top;
+}
 
 interface ChatState {
   activity?: ConversationResponse["activity"];
@@ -224,774 +204,110 @@ interface ChatState {
   conversationSource?: ConversationResponse["source"];
   turns: ConversationTurn[];
   messages: TranscriptMessage[];
+  scrollback?: string;
   truncated: boolean;
+  hint?: ConversationResponse["hint"];
+  unavailable?: ConversationResponse["unavailable"];
 }
 
 const EMPTY_STATE: ChatState = { source: "conversation", turns: [], messages: [], truncated: false };
+const NO_ROWS: readonly Pick<PendingMessage, "id" | "state">[] = [];
 
-/** One row of the timeline: a loaded turn in its browser slot, or a provisional sent row keyed by its outcome. */
 type ChatRow = { key: string; beforeUser: boolean } & (
   | { turn: ConversationTurn; index: number; outcome: CommandOutcome | null }
   | { turn: null; outcome: CommandOutcome }
 );
 
-/** The view of a structured (not scrollback) answer. */
 function conversationState(conversation: ConversationResponse): ChatState {
   return { source: "conversation", conversationSource: conversation.source, turns: conversation.turns, messages: [], truncated: false, activity: conversation.activity };
 }
-
-
-function plainText(markdown: string): string {
-  return markdown
-    .replace(/```[^\n]*\n([\s\S]*?)```/g, "$1")
-    .replace(/\[([^\]]+)\]\((?:https?:\/\/|mailto:)[^)]+\)/gi, "$1")
-    .replace(/(?:\*\*|__|~~|`)(.*?)(?:\*\*|__|~~|`)/g, "$1")
-    .replace(/^#{1,3}\s+/gm, "")
-    .replace(/^>\s?/gm, "");
-}
-
-/** A quiet text button that copies and says "Copied" for a moment. */
-function CopyButton({ text, label, className = "icon-button chat-copy", children, onResult }: { text: string; label: string; className?: string; children?: React.ReactNode; onResult: (ok: boolean) => void }) {
-  const t = useT();
-  const [copied, setCopied] = useState(false);
-  const copy = async (): Promise<void> => {
-    const ok = await copyText(text);
-    setCopied(ok);
-    onResult(ok);
-    if (ok) window.setTimeout(() => setCopied(false), 1500);
-  };
-  return (
-    <button type="button" className={copied ? `${className} is-copied` : className} onClick={() => void copy()} aria-label={copied ? t("Copied") : label} title={copied ? t("Copied") : label}>
-      {copied ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
-      {children}
-    </button>
-  );
-}
-
-function ChecklistView({ rows }: { rows: ChecklistRow[] }) {
-  return <ul className="chat-checklist">{rows.map((row, index) => (
-    <li key={index} className={row.heading ? "chat-checklist-phase" : row.done ? "is-done" : row.active ? "is-active" : undefined}>
-      {!row.heading && <span className="chat-checklist-box" aria-hidden="true">{row.done ? "✓" : "•"}</span>}{row.label}
-    </li>
-  ))}</ul>;
-}
-
-const TODO_ICONS: Record<TodoStatus, ComponentType<LucideProps>> = {
-  completed: CircleCheck, in_progress: CircleDot, pending: Circle, blocked: CircleAlert, dropped: CircleSlash,
-};
-const TODO_LABELS: Record<TodoStatus, string> = {
-  completed: "done", in_progress: "in progress", pending: "to do", blocked: "blocked", dropped: "dropped",
-};
-
-/** A todo list by phase: one row per item, its state as an icon (and in words, for screen readers). */
-function TodoList({ items }: { items: TodoItem[] }) {
-  const groups: { phase: string | null; items: TodoItem[] }[] = [];
-  for (const item of items) {
-    const group = groups[groups.length - 1];
-    if (group && group.phase === item.phase) group.items.push(item); else groups.push({ phase: item.phase, items: [item] });
-  }
-  return <div className="todo-list">{groups.map((group, index) => (
-    <div key={index} className="todo-group">
-      {group.phase !== null && <p className="todo-phase">{group.phase}</p>}
-      <ul>{group.items.map((item, row) => {
-        const Icon = TODO_ICONS[item.status];
-        return <li key={row} className={`todo-item is-${item.status}`}>
-          <Icon className="todo-icon" aria-hidden="true" />
-          <span className="todo-label">{item.label}<span className="sr-only"> ({TODO_LABELS[item.status]})</span>{item.note && <span className="todo-note">{item.note}</span>}</span>
-        </li>;
-      })}</ul>
-    </div>
-  ))}</div>;
-}
-
-function ompEditLineClass(line: string): string | undefined {
-  if (line.startsWith("+-") || line.startsWith("-") || /^(CUT|REM)\b/.test(line)) return "chat-diff-del";
-  if (line.startsWith("+")) return "chat-diff-add";
-  if (/^(PUT|MV)/.test(line) || line.startsWith("[")) return "chat-diff-head";
-  return undefined;
-}
-
-/** A file a tool call names: it opens in the viewer where one can, and reads as text elsewhere. */
-function ToolFile({ path, suffix }: { path: string; suffix?: string }) {
-  const t = useT();
-  const open = useContext(OpenFileContext);
-  // shorter to read only: the title, the viewer and every copy keep the path as written (a copy
-  // of the whole label takes data-raw-path: lib/markdownClipboard.ts)
-  const shown = toolPathLabel(path, useContext(ToolPathRootContext));
-  if (open === null) return <p className="chat-tool-file" title={path}><span data-raw-path={path}>{shown}</span>{suffix}</p>;
-  return <p className="chat-tool-file"><button type="button" className="chat-tool-file-link" title={t("Open {path}", { path })} data-raw-path={path} onClick={() => open(path)}>{shown}</button>{suffix}</p>;
-}
-
-/** An edit's old and new text as one diff: the unchanged lines once, the changes in place. */
-function EditDiff({ before, after }: { before: string; after: string }) {
-  const lines = lineDiff(before, after);
-  return <pre className="chat-diff">{lines.map((line, index) =>
-    <span key={index} className={line.kind === "add" ? "chat-diff-add" : line.kind === "del" ? "chat-diff-del" : undefined}>{line.kind === "add" ? "+ " : line.kind === "del" ? "- " : "  "}{line.text}{"\n"}</span>)}</pre>;
-}
-
-/** A Codex patch as a diff: each file it touches a header that opens it, then its lines coloured. */
-function PatchView({ patch }: { patch: string }) {
-  const sections: Array<{ file: string | null; action: string; lines: string[] }> = [];
-  for (const line of patch.split("\n")) {
-    const file = /^\*\*\* (Update|Add|Delete) File: (.+)$/.exec(line);
-    if (file !== null) { sections.push({ file: file[2]!.trim(), action: file[1]!, lines: [] }); continue; }
-    if (/^\*\*\* (Begin|End) Patch/.test(line)) continue;
-    if (sections.length === 0) sections.push({ file: null, action: "", lines: [] });
-    sections.at(-1)!.lines.push(line);
-  }
-  // the blank line a patch ends on is not part of any file
-  for (const section of sections) while (section.lines.at(-1)?.trim() === "") section.lines.pop();
-  const lineClass = (line: string): string | undefined =>
-    line.startsWith("@@") || line.startsWith("*** Move to:") ? "chat-diff-head" : line.startsWith("+") ? "chat-diff-add" : line.startsWith("-") ? "chat-diff-del" : undefined;
-  return <div className="chat-tool-io">{sections.map((section, index) => <div key={index}>
-    {section.file !== null && <ToolFile path={section.file} suffix={section.action === "Update" ? undefined : ` (${section.action.toLowerCase()})`} />}
-    {section.lines.length > 0 && <pre className="chat-diff">{section.lines.map((line, at) => <span key={at} className={lineClass(line)}>{line}{"\n"}</span>)}</pre>}
-  </div>)}</div>;
-}
-
-function ToolInputView({ part }: { part: ToolPartType }) {
-  const open = useContext(OpenFileContext);
-  const t = useT();
-  if (part.arguments_omitted) return <pre className="chat-tool-io">{t("Arguments omitted (too large)")}</pre>;
-  // a todo call shows the list as it stood after it, when the agent answered with it
-  const after = isTodoTool(part.name) ? parseTodoAnswer(part.output) : null;
-  if (after !== null && after.length > 0) return <TodoList items={after} />;
-  const patch = patchText(part.input);
-  if (patch !== null) return <PatchView patch={patch} />;
-  let parsed: Record<string, unknown>;
-  try { parsed = JSON.parse(part.input) as Record<string, unknown>; }
-  catch { return <pre className="chat-tool-io">{part.input}</pre>; }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return <pre className="chat-tool-io">{part.input}</pre>;
-  // a question the agent asked: what it asked and offered, not its JSON (the answer is the output)
-  const asked = askedQuestions(part.name, parsed);
-  if (asked !== null) return <ol className="chat-ask-questions">{asked.map((question, index) => <li key={index} className="chat-ask-question">
-    {question.header !== null && <p className="chat-ask-header">{question.header}</p>}
-    <p className="chat-ask-text">{question.question}</p>
-    {question.multi && <p className="chat-ask-meta">{t("More than one could be picked")}</p>}
-    {question.options.length > 0 && <ol className="chat-ask-options">{question.options.map((option, at) => <li key={at}>
-      <p className="chat-ask-label">{option.label}{question.recommended === at && <> <span className="chat-ask-meta">({t("Recommended")})</span></>}</p>
-      {option.description !== null && <p className="chat-ask-description">{option.description}</p>}
-      {option.preview !== null && <pre className="chat-ask-preview">{option.preview}</pre>}
-    </li>)}</ol>}
-  </li>)}</ol>;
-  // an OmO or omp `task` call: the tasks it starts, not its JSON or a checklist nobody ticks
-  const spawned = part.name === "task" ? taskCallItems(parsed) : null;
-  if (spawned !== null) return <ol className="chat-task-calls">{spawned.map((item, index) => <li key={index} className="chat-task-call">
-    <p className="chat-task-call-head"><span className="chat-task-call-title">{item.title}</span>{item.agent !== null && <span className="chat-task-call-agent">{item.agent}</span>}</p>
-    {item.prompt.length > 0 && <pre className="chat-tool-io chat-task-call-prompt">{item.prompt}</pre>}
-  </li>)}</ol>;
-  const str = (key: string): string | undefined => typeof parsed[key] === "string" ? parsed[key] : undefined;
-  const command = str("command") ?? str("cmd");
-  if (command !== undefined) return <div className="chat-tool-io"><pre>{linkFilePaths(command, open)}</pre>{(str("cwd") ?? str("description")) !== undefined && <p className="chat-tool-io-meta">{str("cwd") ?? str("description")}</p>}</div>;
-  const oldString = str("old_string");
-  const newString = str("new_string");
-  if (oldString !== undefined || newString !== undefined) return <div className="chat-tool-io">{str("file_path") !== undefined && <ToolFile path={str("file_path")!} />}<EditDiff before={oldString ?? ""} after={newString ?? ""} /></div>;
-  // several edits to one file: each its own diff, in order
-  if (Array.isArray(parsed["edits"]) && parsed["edits"].every((item) => item !== null && typeof item === "object")) {
-    const edits = parsed["edits"] as Array<Record<string, unknown>>;
-    return <div className="chat-tool-io">{str("file_path") !== undefined && <ToolFile path={str("file_path")!} />}{edits.map((item, index) =>
-      <EditDiff key={index} before={typeof item["old_string"] === "string" ? item["old_string"] : ""} after={typeof item["new_string"] === "string" ? item["new_string"] : ""} />)}</div>;
-  }
-  // SendUserFile: the files it names, openable where the viewer already opens any other path
-  const sendUserFile = sendUserFileCall(parsed);
-  if (sendUserFile !== null) return <div className="chat-tool-io">
-    {sendUserFile.caption.length > 0 && <p className="chat-tool-io-meta">{sendUserFile.caption}</p>}
-    {sendUserFile.files.map((file, index) => <ToolFile key={`${index}:${file}`} path={file} />)}
-  </div>;
-  const editScript = str("input");
-  if (editScript !== undefined) return <pre className="chat-tool-io chat-diff">{editScript.split("\n").map((line, index) => <span key={index} className={ompEditLineClass(line)}>{line}{"\n"}</span>)}</pre>;
-  const content = str("content");
-  if (content !== undefined) return <div className="chat-tool-io">{(str("file_path") ?? str("path")) !== undefined && <ToolFile path={(str("file_path") ?? str("path"))!} />}<pre>{content}</pre></div>;
-  const path = str("file_path") ?? str("path");
-  if (path !== undefined) return <div className="chat-tool-io"><ToolFile path={path} suffix={str("pattern") !== undefined ? ` — /${str("pattern")}/` : undefined} /></div>;
-  for (const [key, toRows] of [["list", phaseRows], ["todos", todoRows], ["plan", planRows], ["tasks", taskRows]] as const) {
-    const value = parsed[key];
-    if (Array.isArray(value)) {
-      const rows = toRows(value);
-      if (rows.length > 0) return <ChecklistView rows={rows} />;
-    }
-  }
-  return <pre className="chat-tool-io">{part.input}</pre>;
-}
-
-/** A cut output's rest, fetched when asked for: the page carries the first few thousand characters. */
-function useWholeOutput(ref: string | undefined): { text: string | null; state: "idle" | "loading" | "failed"; load: () => void } {
-  const paneId = useContext(ChatPaneContext);
-  const machineId = useMachineId();
-  const history = useContext(ChatHistoryContext);
-  const url = ref === undefined || paneId === null ? null : machinePath(machineId, `pane/conversation/tool-output?${new URLSearchParams({ pane_id: paneId, ref }).toString()}`);
-  const memory = useContext(ChatRowMemoryContext);
-  const saved = ref === undefined ? undefined : memory?.outputs.get(ref);
-  const result = useScopedOutput(saved === undefined ? url : null, history);
-  useLayoutEffect(() => {
-    if (ref !== undefined && result.text !== null && memory && memory.outputs.get(ref) !== result.text) {
-      memory.outputs.set(ref, result.text);
-    }
-  }, [ref, memory, result.text]);
-  return saved === undefined ? result : { text: saved, state: "idle", load: result.load };
-}
-
-/** A chat thumbnail: a tap opens the message's pictures over the page (ImageLightbox), this one first. */
-function ImageThumb({ image, onOpen }: { image: GalleryImage; onOpen: () => void }) {
-  const t = useT();
-  // the focus is placed on the thumbnail before the viewer opens, so the viewer's focus trap
-  // records it as the opener and gives the focus back here on close (Safari does not focus a
-  // clicked button on its own)
-  return <button type="button" className="chat-user-image" title={t("Open image")} onClick={(event) => { event.currentTarget.focus({ preventScroll: true }); onOpen(); }}>
-    <ReservedImage src={image.src} alt={image.name} slot />
-  </button>;
-}
-
-/** The thumbnails of a message's pictures; a press opens ChatView's viewer on them. */
-function ImageGallery({ images, className }: { images: GalleryImage[]; className: string }) {
-  const openViewer = useContext(ImageViewerContext);
-  return <div className={className}>
-    {images.map((image, index) => <ImageThumb key={image.src} image={image} onOpen={() => openViewer(images, index)} />)}
-  </div>;
-}
-
-/** Images a tool returned (pi reads a picture into the result); opened with the row. */
-function ToolImages({ paneId, part }: { paneId: string; part: ToolPartType }) {
-  const t = useT();
-  const machineId = useMachineId();
-  if (part.images === undefined || part.images.length === 0) return null;
-  const images = part.images.map((image, index): GalleryImage => ({
-    src: machinePath(machineId, `pane/conversation/image?${new URLSearchParams({ pane_id: paneId, ref: image.ref }).toString()}`),
-    // a tool's picture carries no file name: it is named by its place and the tool that read it
-    name: t("Image {n} from {tool}", { n: index + 1, tool: part.name }),
-    file: attachmentFileName(image.media_type, index),
-  }));
-  return <ImageGallery images={images} className="chat-tool-images" />;
-}
-
-/**
- * One row of a work block: `▸ Ran bun test`, expanding to the call's input and output. A tool the
- * verb table knows reads as verb + object, and its id moves to the title and the opened detail;
- * any other keeps its id in front, as the agent names it.
- */
-function WorkRow({ paneId, part, stateKey, state }: { paneId: string; part: ToolPartType; stateKey: string; state?: TodoAttempt["state"] }) {
-  const t = useT();
-  // the files an output names open from it ("saved /tmp/shot/t0.png")
-  const openFile = useContext(OpenFileContext);
-  const [chosen, setOpen] = useChatRowToggle(stateKey, false);
-  const open = chosen === true;
-  const whole = useWholeOutput(part.output_ref);
-  const summary = part.arguments_omitted ? t("Arguments omitted (too large)") : todoCallSummary(part) ?? part.summary;
-  // reads the call's input: once per call, not on every poll of the transcript
-  const { verb, narration } = useMemo(() => workRowLabel({ name: part.name, input: part.input }, summary), [part.name, part.input, summary]);
-  // the list is the answer of a todo call: its raw text would say it twice
-  const output = isTodoTool(part.name) && parseTodoAnswer(part.output) !== null ? "" : whole.text ?? part.output;
-  // an attempt inside a todo run says how it went, in the transcript's words; a failure already says "failed"
-  const stateWord = state === undefined || part.error ? null
-    : state === "ok" ? t("succeeded") : state === "pending" ? t("pending") : state === "error" ? t("failed") : t("outcome not recorded");
-  return <div className={`work-row${part.error ? " is-error" : ""}`}>
-    <button type="button" className="work-row-head" aria-expanded={open} title={narration || verb !== null ? `${part.name} · ${summary}` : undefined} onClick={() => setOpen(!open)}>
-      <span className="work-row-caret" aria-hidden="true">{open ? <ChevronDown /> : <ChevronRight />}</span>
-      {!narration && (verb !== null ? <span className="work-row-name is-verb">{t(verb)}</span> : <span className="work-row-name">{part.name}</span>)}
-      {/* the spaces are for a screen reader: the row is read as words, not "Ranbun test" */}
-      {!narration && part.error && verb === null && <>{" "}<span className="work-row-failed">{t("failed")}</span></>}
-      {summary.length > 0 && summary !== part.name && <>{" "}<span className="work-row-summary">{summary}</span></>}
-      {/* after a verb, or the agent's own sentence, the word follows it: "Ran pnpm test failed", not "Ran failed pnpm test" */}
-      {part.error && (narration || verb !== null) && <>{" "}<span className="work-row-failed">{t("failed")}</span></>}
-      {stateWord !== null && <>{" "}<span className={state === "error" ? "work-row-failed" : `work-row-state is-${state}`}>{stateWord}</span></>}
-    </button>
-    {open && <div className="work-row-detail">{verb !== null && <p className="work-row-tool">{part.name}</p>}<ToolInputView part={part} /><ToolImages paneId={paneId} part={part} />{output.length > 0 && <section className="chat-tool-output"><h4>{t(part.error ? "Error" : "Output")}</h4><pre className={`chat-tool-io${whole.text !== null ? " is-whole" : ""}`}>{linkFilePaths(output, openFile)}</pre>
-      {part.output_ref !== undefined && whole.text === null && <button type="button" className="btn btn-ghost chat-tool-more" disabled={whole.state === "loading"} onClick={whole.load}>
-        {t(whole.state === "loading" ? "Loading the whole output…" : whole.state === "failed" ? "Couldn't load the whole output — retry" : "Show the whole output ({size} characters)", { size: formatTokens(part.output_size ?? 0) })}
-      </button>}</section>}</div>}
-  </div>;
-}
-
-/**
- * Todo updates the agent made one after another, as one row: the list they leave and how many there
- * were, opening to every attempt in order. The list is the latest one that completed; a later call
- * still waiting or one that failed is counted beside it, never taken for the list.
- */
-function TodoGroupRow({ paneId, group, stateKeyOf }: { paneId: string; group: TodoGroup; stateKeyOf: (part: ToolPartType) => string }) {
-  const t = useT();
-  const [chosen, setOpen] = useChatRowToggle(`todo-group:${group.id}`, false);
-  const open = chosen === true;
-  const { current } = group;
-  const items = current?.items ?? null;
-  const done = items?.filter((item) => item.status === "completed").length ?? 0;
-  const status = current === null ? t("no update completed")
-    : items === null ? t("latest list unreadable")
-      : current.state === "ok" ? t("{done}/{total} done", { done, total: items.length })
-        : t("{done}/{total} done, outcome not recorded", { done, total: items.length });
-  const caption = current === null ? t("No update has completed, so there is no current list.")
-    : items === null ? t(current.state === "ok" ? "The latest successful update's list can't be read. An earlier list is not shown in its place." : "The latest update's list can't be read. An earlier list is not shown in its place.")
-      : current.state === "ok" ? t("Current list") : t("Latest list. The transcript does not record whether this update succeeded.");
-  // its failures are counted in words on its head; each failed attempt marks itself inside
-  return <div className="work-row work-todo-group" data-todo-group={group.id}>
-    <button type="button" className="work-row-head" aria-expanded={open} onClick={() => setOpen(!open)}>
-      <span className="work-row-caret" aria-hidden="true">{open ? <ChevronDown /> : <ChevronRight />}</span>
-      <span className="work-row-name is-verb">{t("Plan")}</span>
-      {" "}<span className="work-row-summary">{t("{n} updates", { n: group.attempts.length })} · {status}</span>
-      {/* the counts beside it are never the part a narrow row cuts */}
-      {group.pending > 0 && <>{" "}<span className="work-row-state is-pending">{t("{n} pending", { n: group.pending })}</span></>}
-      {group.failed > 0 && <>{" "}<span className="work-row-failed">{t("{n} failed", { n: group.failed })}</span></>}
-    </button>
-    {open && <div className="work-row-detail work-todo-detail">
-      <p className="work-todo-caption">{caption}</p>
-      {items !== null && (items.length > 0 ? <TodoList items={items} /> : <p className="work-todo-caption">{t("The list is empty.")}</p>)}
-      <section className="work-todo-attempts" aria-label={t("Every update, in order")}>
-        <h4>{t("Every update, in order")}</h4>
-        {group.attempts.map((attempt) => <WorkRow key={stateKeyOf(attempt.part)} stateKey={stateKeyOf(attempt.part)} paneId={paneId} part={attempt.part} state={attempt.state} />)}
-      </section>
-    </div>}
-  </div>;
-}
-
-function ThinkingRow({ text, stateKey }: { text: string; stateKey: string }) {
-  const t = useT();
-  const [chosen, setOpen] = useChatRowToggle(stateKey, false);
-  const open = chosen === true;
-  return <div className="work-row work-row-thinking">
-    <button type="button" className="work-row-head" aria-expanded={open} onClick={() => setOpen(!open)}>
-      <span className="work-row-caret" aria-hidden="true">{open ? <ChevronDown /> : <ChevronRight />}</span>
-      <span className="work-row-name">{t("thinking")}</span>
-    </button>
-    {open && <div className="work-row-detail work-thinking-text">{text}</div>}
-  </div>;
-}
-
-/**
- * Everything the agent did on the way — tool calls, reasoning and the narration
- * between them — under one header ("Worked for 7s · 1 edit"). Rows stay one line
- * each until opened; the narration between them is answer prose while the turn runs, dim after.
- */
-/**
- * A live work block's head with no rows yet, where the block will be: a turn that has written
- * nothing the block draws (Claude Code's spinner, hidden thinking, or only words so far). The block
- * the first row draws takes its place without a change of look; nothing to open yet, so its caret
- * holds only the room.
- */
-function PendingWorkHead({ title, className = "" }: { title: string; className?: string }) {
-  return <div className={`work-block is-live is-pending ${className}`} role="status">
-    <div className="work-block-head"><span className="work-row-caret" aria-hidden="true" /><span className="work-block-title">{title}</span></div>
-  </div>;
-}
-
-function WorkBlockView({ paneId, parts, turnParts, rowKey, duration, live, waiting, defaultOpen, showThinking, pendingHead }: { paneId: string; parts: ConversationPart[]; turnParts: ConversationPart[]; rowKey: string; duration: string | null; live: boolean; waiting: boolean; defaultOpen: boolean; showThinking: boolean; pendingHead: boolean }) {
-  const t = useT();
-  const [chosenOpen, setOpen] = useChatRowToggle("work", null);
-  const open = chosenOpen ?? defaultOpen;
-  // reading or working inside the block is a choice to keep it: the fold at the end of the turn
-  // must not take the rows from under the reader's focus or close the row they opened
-  const keepOpen = () => { if (chosenOpen === null) setOpen(true); };
-  // runs of todo updates, found in the turn's own order before anything is hidden
-  const groups = useMemo(() => todoGroups(turnParts, rowKey), [turnParts, rowKey]);
-  const grouped = new Set([...groups.values()].flatMap((group) => group.attempts.slice(1).map((attempt) => attempt.part)));
-  const toolKey = (part: ConversationPart) => `tool:${parts.indexOf(part)}`;
-  const visible = visibleWorkParts(parts, showThinking);
-  if (visible.length === 0) return live && !waiting && pendingHead ? <PendingWorkHead title={t("Working…")} /> : null;
-  const summary = workSummary(parts);
-  const failed = workFailed(parts);
-  // a blocked agent is not working: the open block takes the sidebar's words for it
-  const title = waiting ? t("Needs you") : live ? t("Working…") : duration !== null ? t("Worked for {duration}", { duration }) : t("Worked");
-  return <section className={`work-block${live ? " is-live" : ""}${waiting ? " is-waiting" : ""}${open ? "" : " is-folded"}`}>
-    <button type="button" className="work-block-head" aria-expanded={open} onClick={() => setOpen(!open)}>
-      <span className="work-row-caret" aria-hidden="true">{open ? <ChevronDown /> : <ChevronRight />}</span>
-      <span className="work-block-title">{title}</span>
-      {summary.length > 0 && <span className="work-block-summary">· {summary}</span>}
-      {/* its own span: the counts before it are cut on a narrow screen, a failure never is */}
-      {failed > 0 && <span className="work-block-failed">· {t("{n} failed", { n: failed })}</span>}
-    </button>
-    {/* the rows open and fold at the block's measured height; folded and settled, they are not drawn */}
-    <AnimatedHeight open={open} animateContent={false}>
-      <div className="work-block-rows" onFocus={keepOpen} onClick={keepOpen}>{visible.map((part, index) =>
-        part.kind === "thinking" ? <ThinkingRow key={index} stateKey={`thinking:${parts.indexOf(part)}`} text={part.text} />
-          : part.kind === "text" ? <div key={index} className="work-narration"><Markdown>{part.text}</Markdown></div>
-            : part.kind === "tool" ? groups.has(part) ? <TodoGroupRow key={groups.get(part)!.id} paneId={paneId} group={groups.get(part)!} stateKeyOf={toolKey} />
-              : grouped.has(part) ? null : <WorkRow key={index} stateKey={toolKey(part)} paneId={paneId} part={part} /> : null)}
-      </div>
-    </AnimatedHeight>
-  </section>;
-}
-
-/** Skill evidence stays visible even when the surrounding work block is folded. */
-function SkillActivityList({ parts }: { parts: ConversationPart[] }) {
-  const t = useT();
-  const skills = turnSkills(parts);
-  if (skills.length === 0) return null;
-  return <div className="chat-skills" role="group" aria-label={t("Skill activity")}>
-    {skills.map((skill) => <ChatDetails memoryKey={`skill:${skill.evidence}:${skill.path ?? skill.name}`} className={`chat-skill${skill.status === "failed" ? " is-error" : ""}`} key={`${skill.evidence}:${skill.path ?? skill.name}`}>
-      <summary><BookOpen aria-hidden="true" /><span className="chat-skill-name">{skill.name}</span><span className="chat-skill-status">{
-        skill.evidence === "invocation"
-          ? skill.status === "failed" ? t("Skill invocation failed") : skill.status === "requested" ? t("Skill requested") : t("Skill invoked")
-          : skill.status === "failed" ? t("Skill read failed") : skill.status === "requested" ? t("Reading skill requested") : t("Skill instructions loaded")
-      }</span><ChevronDown className="chat-skill-caret" aria-hidden="true" /></summary>
-      <div className="chat-skill-detail"><p>{skill.evidence === "invocation" ? t("Recorded by the agent's Skill tool. This does not mean the skill's work is complete.") : t("The transcript records loading this skill's instructions. This does not confirm every step was followed.")}</p>
-        {skill.path && <code>{skill.path}</code>}
-      </div>
-    </ChatDetails>)}
-  </div>;
-}
-
-/** The goal as this turn left it: like a skill, visible while the work block is folded. */
-function GoalActivity({ goal }: { goal: GoalState }) {
-  const t = useT();
-  const word: Record<GoalStatus, string> = {
-    active: t("in progress"), paused: t("paused"), blocked: t("blocked"), complete: t("complete"), budget_limited: t("out of budget"),
-  };
-  const spent = [
-    goal.timeUsedSeconds !== null && goal.timeUsedSeconds > 0 ? formatGoalTime(goal.timeUsedSeconds) : null,
-    goal.tokensUsed !== null && goal.tokensUsed > 0 ? t("{n} tokens", { n: formatTokens(goal.tokensUsed) }) : null,
-  ].filter((item) => item !== null).join(" · ");
-  return <ChatDetails memoryKey="goal" className={`chat-goal is-${goal.status}`}>
-    <summary><Target aria-hidden="true" /><span className="chat-goal-label">{t("Goal")}</span><span className="chat-goal-objective">{goal.objective}</span>
-      <span className="chat-goal-status">{word[goal.status]}</span><ChevronDown className="chat-skill-caret" aria-hidden="true" /></summary>
-    <div className="chat-goal-detail">
-      <p className="chat-goal-text">{goal.objective}</p>
-      {goal.blockedReason !== null && <p className="chat-goal-reason">{goal.blockedReason}</p>}
-      {spent.length > 0 && <p className="chat-goal-spent">{t("Used so far: {spent}", { spent })}</p>}
-    </div>
-  </ChatDetails>;
-}
-
-/** Image files a message mentions as `@path`, the way this app attaches them: shown as thumbnails. */
-const IMAGE_MENTION = /(?:^|\s)@(\S+\.(?:png|jpe?g|gif|webp))(?=\s|$)/gi;
-
-function UserImages({ paneId, parts, text }: { paneId: string; parts: ConversationPart[]; text: string }) {
-  const t = useT();
-  const machineId = useMachineId();
-  const pasted = parts.filter((part): part is Extract<ConversationPart, { kind: "image" }> => part.kind === "image");
-  const mentioned = [...new Set([...text.matchAll(IMAGE_MENTION)].map((match) => match[1]!))];
-  if (pasted.length === 0 && mentioned.length === 0) return null;
-  // one gallery for the message: its pasted pictures first, then the files it mentioned
-  const images: GalleryImage[] = [
-    ...pasted.map((part, index): GalleryImage => ({
-      src: machinePath(machineId, `pane/conversation/image?${new URLSearchParams({ pane_id: paneId, ref: part.ref }).toString()}`),
-      name: t("Attached image"),
-      file: attachmentFileName(part.media_type, index),
-    })),
-    ...mentioned.map((path): GalleryImage => ({ src: fileUrl(path, paneId, machineId), name: path, file: mentionFileName(path) })),
-  ];
-  return <ImageGallery images={images} className="chat-user-images" />;
-}
-
-/**
- * The user's words as a raised card. A long message (lib/userMessageFold.ts) is capped at the
- * lines `--chat-fold-lines` names; where the cap cuts it (measured on that message alone, never on
- * every row) the last line fades into the card and "Show full message" opens it. Opened, it stays
- * open while its row leaves and re-enters the list (useChatRowToggle).
- */
-function UserMessage({ text, skills = null }: { text: string; skills?: SkillMatcher | null }) {
-  const t = useT();
-  const canFold = useMemo(() => shouldFoldUserMessage(text), [text]);
-  const [chosen, setOpen] = useChatRowToggle("fold", false);
-  const open = chosen === true;
-  const capped = canFold && !open;
-  const body = useRef<HTMLDivElement>(null);
-  const [clipped, setClipped] = useState(false);
-  useLayoutEffect(() => {
-    const node = body.current;
-    if (!capped || node === null) { setClipped(false); return; }
-    const measure = (): void => setClipped(node.scrollHeight > node.clientHeight);
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [capped]);
-  const card = useRef<HTMLDivElement>(null);
-  const folding = useRef(false);
-  const toggle = (): void => {
-    folding.current = open;
-    setOpen(!open);
-  };
-  // "Show less" sits at the bottom of a long message: after folding, bring the card's top back
-  // into view rather than leave the reader far below it (as a code block's fold does)
-  useLayoutEffect(() => {
-    if (!folding.current) return;
-    folding.current = false;
-    const node = card.current;
-    const view = node?.closest(".chat-view");
-    if (node && view && node.getBoundingClientRect().top < view.getBoundingClientRect().top) node.scrollIntoView({ block: "start" });
-  }, [open]);
-  return <div ref={card} className={`chat-bubble${capped ? " is-capped" : ""}${clipped ? " is-folded" : ""}`}>
-    <div ref={body} className="chat-bubble-body"><Markdown skills={skills}>{text}</Markdown></div>
-    {(open || clipped) && <div className="chat-bubble-foot">
-      <button type="button" className="chat-bubble-fold" aria-expanded={open} onClick={toggle}>{open ? t("Show less") : t("Show full message")}</button>
-    </div>}
-  </div>;
-}
-
-/** Where a chip's action goes: the waiting card, or the pane's terminal for the command sent. Null: nothing to go to (no card up, no terminal). */
-interface OutcomeActions {
-  answer: (() => void) | null;
-  terminal: ((text: string) => void) | null;
-  commands?: readonly SlashCommand[];
-}
-
-function terminalOnlyOutcome(outcome: CommandOutcome, actions: OutcomeActions | null): boolean {
-  return !outcome.result_text && !outcome.unattached_skills?.length
-    && typedTerminalCommand(actions?.commands ?? [], outcome.text) !== null;
-}
-
-function TerminalCommandRow({ outcome, actions }: { outcome: CommandOutcome; actions: OutcomeActions | null }) {
-  const t = useT();
-  return <article className="chat-turn chat-turn-user chat-terminal-command" data-outcome-id={outcome.id}>
-    <SquareTerminal aria-hidden="true" />
-    <code title={outcome.text}>{outcomeCommand(outcome.text)}</code>
-    <span>· {t("Ran in terminal")}</span>
-    {actions?.terminal && <button type="button" className="chat-outcome-action" onClick={() => actions.terminal?.(outcome.text)}>{t("Open Terminal")}</button>}
-  </article>;
-}
-
-const OUTCOME_ICONS: Record<OutcomeState, ComponentType<LucideProps>> = {
-  accepted: Circle, "interaction-required": CircleAlert, "result-observed": CircleCheck, "terminal-required": SquareTerminal, unknown: CircleQuestionMark,
-};
-
-/**
- * What became of a command sent from here (lib/outcomeChip.ts), under its bubble: the state in
- * words with the card or the terminal to go to, and a changed screen folded under it as an
- * unconfirmed preview. The words are a live region: a chip that moves on is announced.
- */
-function OutcomeChip({ outcome, actions }: { outcome: CommandOutcome; actions: OutcomeActions | null }) {
-  const t = useT();
-  const chip = outcomeChip(outcome);
-  const Icon = OUTCOME_ICONS[chip.state];
-  const terminal = actions?.terminal ?? null;
-  const action = chip.action === "answer" ? actions?.answer ?? null : chip.action === "terminal" && terminal !== null ? () => terminal(outcome.text) : null;
-  // a recognized result shows what the agent printed; the unconfirmed preview of the same screen goes
-  const preview = outcome.result_text ? "" : outcome.preview ?? "";
-  const [dismissed, setDismissed] = useChatRowToggle(`outcome-result:${outcome.id}`, false);
-  const result = outcomeResultText(outcome, dismissed === true);
-  const note = outcomeNote(t, outcome);
-  return <div className="chat-outcome" data-outcome-state={chip.state}>
-    <div className="chat-outcome-row">
-      <span className="chat-outcome-state" role="status"><Icon aria-hidden="true" />{outcomeLabel(t, chip)}</span>
-      {action !== null && <button type="button" className="chat-outcome-action" onClick={action}>{chip.action === "answer" ? t("Answer") : t("Open Terminal")}</button>}
-    </div>
-    {/* why it went as plain text, read with the state it explains */}
-    {note !== null && <p className="chat-outcome-note">{note}</p>}
-    {/* opened at the transcript's end, the screen text would sit under the input card: it is brought into view, clear of it */}
-    {preview !== "" && <ChatDetails memoryKey={`outcome-preview:${outcome.id}`} className="chat-outcome-preview" onToggle={(event) => { if (event.currentTarget.open) event.currentTarget.scrollIntoView({ block: "nearest" }); }}>
-      <summary><ChevronDown className="chat-outcome-caret" aria-hidden="true" /><span role="status">{t("Terminal output changed after {command}, not confirmed", { command: outcomeCommand(outcome.text) })}</span></summary>
-      <pre className="chat-outcome-preview-text">{preview}</pre>
-    </ChatDetails>}
-    {/* the agent's own lines, verbatim; Dismiss only hides them here and sends nothing to the pane */}
-    {result !== null && <section className="chat-outcome-result" role="status" aria-label={t("What {command} printed", { command: outcomeCommand(outcome.text) })}>
-      <pre className="chat-outcome-result-text" tabIndex={0}>{result}</pre>
-      <button type="button" className="chat-outcome-action" onClick={() => setDismissed(true)}>{t("Dismiss")}</button>
-    </section>}
-  </div>;
-}
-
-/**
- * A command sent from here that the transcript has no turn for: its bubble as a sent turn would
- * be, placed by send time, with its chip. A turn that records the command takes the chip over and
- * this row goes (lib/outcomeChip.ts), so a command never shows twice.
- */
-function OutcomeRow({ outcome, actions, skills = null }: { outcome: CommandOutcome; actions: OutcomeActions | null; skills?: SkillMatcher | null }) {
-  const t = useT();
-  const [copyFailed, setCopyFailed] = useChatRowToggle("copy-failed", false);
-  if (terminalOnlyOutcome(outcome, actions)) return <TerminalCommandRow outcome={outcome} actions={actions} />;
-  return <article className="chat-turn chat-turn-user chat-turn-sent" data-outcome-id={outcome.id}>
-    <div className="chat-user-row">
-      <UserMessage text={outcome.text} skills={skills} />
-      <div className="chat-turn-meta"><TurnTime ts={outcome.created_at} /><CopyButton text={outcome.text} label={t("Copy message")} onResult={(ok) => setCopyFailed(!ok)} /></div>
-    </div>
-    {copyFailed && <p className="chat-copy-error" role="alert">{t("Couldn't copy. Select the text and copy it manually.")}</p>}
-    <OutcomeChip outcome={outcome} actions={actions} />
-  </article>;
-}
-
-interface TurnProps {
-  paneId: string;
-  turn: ConversationTurn;
-  /** the turn's stable row in the timeline (ChatRow.key): what its folded todo runs are named by */
-  rowKey: string;
-  /** the last turn while the agent runs: its work block reads "Working…" */
-  live: boolean;
-  /** ...and "Needs you" while the agent is blocked */
-  waiting: boolean;
-  showThinking: boolean;
-  /** the pane's skill names: an answer's text chips them */
-  skills?: SkillMatcher | null;
-  /** omo only: the user's own `$skill:x` and the `[skill: x]` omo leaves where one stood are chipped too */
-  userSkills?: SkillMatcher | null;
-  /** a user turn that records a command sent from here: what became of it is drawn under the bubble */
-  outcome?: CommandOutcome | null;
-  outcomeActions?: OutcomeActions | null;
-  /** Claude Code, grok, agy: the message offers to open the terminal, where the agent's own rewind is run (lib/rewindAction.ts) */
-  onRewindInTerminal?: (() => void) | null;
-}
-
-const TASK_RESULT_ICONS: Record<OmoTaskResult["status"], ComponentType<LucideProps>> = { completed: CircleCheck, failed: CircleX, cancelled: CircleSlash };
-
-/** One OmO background task that ended: what it was and how it went, and what it found on request. */
-function TaskResultRow({ task }: { task: OmoTaskResult }) {
-  const t = useT();
-  const Icon = TASK_RESULT_ICONS[task.status];
-  const word: Record<OmoTaskResult["status"], string> = { completed: t("done"), failed: t("failed"), cancelled: t("cancelled") };
-  const meta = [
-    task.agent, task.model, task.duration_ms === null ? null : formatElapsed(task.duration_ms),
-    task.turns === null ? null : t(task.turns === 1 ? "{n} turn" : "{n} turns", { n: task.turns }),
-    task.tool_calls === null ? null : t(task.tool_calls === 1 ? "{n} tool call" : "{n} tool calls", { n: task.tool_calls }),
-    task.tokens === null || task.tokens === 0 ? null : t("{n} tokens", { n: formatTokens(task.tokens) }),
-  ].filter((item) => item !== null).join(" · ");
-  // the answer is drawn once the row is opened: a wake can carry many tasks, each with a long answer
-  const [opened, setOpened] = useChatRowToggle(`task-loaded:${task.id}`, false);
-  return <ChatDetails memoryKey={`task:${task.id}`} className={`chat-task-result is-${task.status}`} onToggle={(event) => { if (event.currentTarget.open) setOpened(true); }}>
-    <summary>
-      <Icon className="chat-task-result-icon" aria-hidden="true" />
-      <span className="chat-task-result-main">
-        <span className="chat-task-result-title">{task.title}</span>
-        {meta.length > 0 && <span className="chat-task-result-meta">{meta}</span>}
-      </span>
-      <span className="chat-task-result-status">{word[task.status]}</span>
-      <ChevronDown className="chat-skill-caret" aria-hidden="true" />
-    </summary>
-    {opened && <div className="chat-task-result-body">
-      {task.result.length > 0 ? <Markdown>{taskResultMarkdown(task.result)}</Markdown> : <p className="chat-task-result-note">{t("The task reported no result")}</p>}
-      {task.result_cut === true && <p className="chat-task-result-note">{t("This is the first part of a longer result")}</p>}
-    </div>}
-  </ChatDetails>;
-}
-
-/** A Claude agent team's teammate reporting back: who, and what it said on request. Idle is that it
- *  is free again, not a verdict on its task. */
-function TeammateMessageRow({ message, stateKey }: { message: TeammateMessage; stateKey: string }) {
-  const t = useT();
-  const [opened, setOpened] = useChatRowToggle(`teammate-loaded:${stateKey}`, false);
-  return <ChatDetails memoryKey={`teammate:${stateKey}`} className="chat-task-results chat-task-result chat-teammate-message" onToggle={(event) => { if (event.currentTarget.open) setOpened(true); }}>
-    <summary>
-      <Layers className="chat-task-result-icon" aria-hidden="true" />
-      <span className="chat-task-result-main">
-        <span className="chat-task-result-title">{message.name}</span>
-        {message.summary && <span className="chat-task-result-meta chat-teammate-preview">{message.summary}</span>}
-      </span>
-      <span className="chat-task-result-status">{message.status === "idle" ? t("Teammate idle") : t("Teammate message")}</span>
-      <ChevronDown className="chat-skill-caret" aria-hidden="true" />
-    </summary>
-    {opened && <div className="chat-task-result-body">
-      {message.text ? <Markdown>{message.text}</Markdown> : <p className="chat-task-result-note">{t("The teammate is available; no result was included")}</p>}
-      <ChatDetails memoryKey={`teammate-raw:${stateKey}`} className="chat-teammate-raw">
-        <summary>{t("Original delivery")}</summary>
-        <pre>{message.raw}</pre>
-      </ChatDetails>
-    </div>}
-  </ChatDetails>;
-}
-
-/** what a runtime notice was: a background result by name, anything else by its own first line */
-function noticeLabel(t: ReturnType<typeof useT>, notice: Extract<ConversationPart, { kind: "notice" }>): string {
-  if (notice.source === undefined || notice.source === "async-result") return t("Background result delivered");
-  if (notice.source.startsWith("peer:")) {
-    const name = notice.source.slice(5);
-    return name ? t("Message from another session: {name}", { name }) : t("Message from another session");
-  }
-  const first = notice.text.split("\n").find((line) => line.trim().length > 0)?.trim() ?? notice.source;
-  return first.length > 96 ? `${first.slice(0, 95)}…` : first;
-}
-
-// a turn that did not change keeps its object across polls: skip re-rendering it
-const Turn = memo(function Turn({ paneId, turn, rowKey, live, waiting, showThinking, skills = null, userSkills = null, outcome = null, outcomeActions = null, onRewindInTerminal = null }: TurnProps) {
-  const t = useT();
-  // under the turn, not in its meta row: that row fades out once the pointer and focus leave
-  const [copyFailed, setCopyFailed] = useChatRowToggle("copy-failed", false);
-  const copyError = copyFailed && <p className="chat-copy-error" role="alert">{t("Couldn't copy. Select the text and copy it manually.")}</p>;
-  const copied = (ok: boolean): void => setCopyFailed(!ok);
-  const time = turn.ts === null ? null : <TurnTime ts={turn.ts} />;
-  const compact = turn.parts.find((part): part is Extract<ConversationPart, { kind: "compact" }> => part.kind === "compact");
-  if (compact !== undefined) {
-    return <ChatDetails memoryKey="compact" className="chat-compact">
-      <summary>{t("Conversation compacted")}{time !== null && <> · {time}</>}</summary>
-      <div className="chat-compact-text"><Markdown>{compact.text}</Markdown></div>
-    </ChatDetails>;
-  }
-  // OmO's background tasks reported back: a card of what ended, each result on request
-  const ended = turn.parts.find((part): part is Extract<ConversationPart, { kind: "task_result" }> => part.kind === "task_result");
-  if (ended !== undefined) {
-    const heading = ended.tasks.length === 1 ? t("Background task ended") : t("{n} background tasks ended", { n: ended.tasks.length });
-    return <section className="chat-task-results" aria-label={heading}>
-      <p className="chat-task-results-head"><Layers aria-hidden="true" /><span>{heading}</span>{time !== null && <> · {time}</>}</p>
-      {ended.tasks.map((task) => <TaskResultRow key={task.id} task={task} />)}
-    </section>;
-  }
-  // the runtime spoke, not the user: a quiet divider like a compaction, the text on request
-  const notice = turn.parts.find((part): part is Extract<ConversationPart, { kind: "notice" }> => part.kind === "notice");
-  if (notice !== undefined) {
-    return <ChatDetails memoryKey="notice" className="chat-compact chat-notice">
-      <summary><span className="chat-notice-label">{noticeLabel(t, notice)}</span>{time !== null && <> · {time}</>}</summary>
-      <pre className="chat-compact-text chat-notice-text">{notice.text}</pre>
-    </ChatDetails>;
-  }
-  if (turn.role === "user") {
-    if (outcome !== null && terminalOnlyOutcome(outcome, outcomeActions)) return <TerminalCommandRow outcome={outcome} actions={outcomeActions} />;
-    const text = userText(turn);
-    // a teammate's delivery is recorded as a user prompt, but nobody typed it here
-    const teammateParts = teammateMessageParts(text);
-    if (teammateParts !== null) return <section className="chat-turn chat-teammate-messages" aria-label={t("Claude teammate messages")}>
-      {teammateParts.map((part, index) => part.kind === "teammate"
-        ? <TeammateMessageRow key={index} message={part} stateKey={String(index)} />
-        : <UserMessage key={index} text={part.text} skills={userSkills} />)}
-      <div className="chat-turn-meta">{time}<CopyButton text={text} label={t("Copy message")} onResult={copied} /></div>
-      {copyError}
-    </section>;
-    return <article className="chat-turn chat-turn-user">
-      <UserImages paneId={paneId} parts={turn.parts} text={text} />
-      {/* one row: with a mouse the time and copy sit beside the bubble, on touch under it */}
-      <div className="chat-user-row">
-        {text.length > 0 && <UserMessage text={text} skills={userSkills} />}
-        <div className="chat-turn-meta">{time}{text.length > 0 && <CopyButton text={text} label={t("Copy message")} onResult={copied} />}
-          {text.length > 0 && onRewindInTerminal !== null && (
-            <button type="button" className="icon-button chat-copy chat-rewind" aria-label={t("Rewind in terminal")} title={t("Rewind in terminal")} onClick={onRewindInTerminal}><Undo2 aria-hidden="true" /></button>
-          )}
-        </div>
-      </div>
-      {copyError}
-      {outcome !== null && <OutcomeChip outcome={outcome} actions={outcomeActions} />}
-      {/* the skill this message invoked (omp, omo, pi): the runtime recorded its instructions with it */}
-      <SkillActivityList parts={turn.parts} />
-    </article>;
-  }
-  const { work, answer } = splitTurn(turn.parts);
-  const answerText = answer.map((part) => part.text).join("\n\n");
-  const goal = turnGoal(turn.parts);
-  return <article className="chat-turn chat-turn-agent">
-    <SkillActivityList parts={turn.parts} />
-    {goal !== null && <GoalActivity goal={goal} />}
-    {/* the pending head stands only above no answer: one above words would leave a gap when the turn ends */}
-    {(work.length > 0 || (live && answer.length === 0)) && <WorkBlockView paneId={paneId} parts={work} turnParts={turn.parts} rowKey={rowKey} duration={formatWorkDuration(turn.ts, turn.end_ts ?? null)} live={live} waiting={waiting} defaultOpen={workStartsOpen(live, turn.parts)} showThinking={showThinking} pendingHead={answer.length === 0} />}
-    {answer.map((part, index) => <Markdown key={index} skills={skills}>{part.text}</Markdown>)}
-    {answerText.length > 0 && <div className="chat-turn-meta chat-agent-meta">
-      {/* a mouse reads one copy glyph and the words "Plain text"; touch reads the two formats */}
-      <CopyButton className="chat-meta-btn" text={answerText} label={t("Copy as markdown")} onResult={copied}><span className="chat-meta-fmt">MD</span></CopyButton>
-      <CopyButton className="chat-meta-btn chat-meta-plain" text={plainText(answerText)} label={t("Copy as plain text")} onResult={copied}><span className="chat-meta-fmt">TXT</span><span className="chat-meta-word">{t("Plain text")}</span></CopyButton>
-      {time}
-    </div>}
-    {copyError}
-  </article>;
-});
 
 function fallbackTurn(message: TranscriptMessage): ConversationTurn {
   return { role: message.role === "user" ? "user" : "assistant", ts: null, parts: [{ kind: "text", text: message.text }] };
 }
 
-/**
- * The transcript shown without a native conversation: herdr's scrollback as turns (a pane with no
- * agent), or the terminal output on request (an agent whose conversation could not be read). The
- * commands sent from here keep their outcomes as in the native timeline: a chip on the scrollback
- * turn that records one, a provisional sent row for one no turn records.
- */
-export function ChatFallback({ paneId, agent, visible, messages, outcomes, restored, actions, skills }: {
+export function ChatFallback({ paneId, agent, visible, messages, scrollback, outcomes, restored, actions, skills, unavailable, onOpenTerminal }: {
   paneId: string; agent: string | null; visible: boolean; messages: readonly TranscriptMessage[]; outcomes: readonly CommandOutcome[];
+  scrollback?: string;
+  unavailable?: ConversationResponse["unavailable"];
+  onOpenTerminal?: () => void;
   restored: string | null; actions: OutcomeActions | null; skills: SkillMatcher | null;
 }) {
   const turns = useMemo(() => messages.filter((message) => message.role !== "status").map(fallbackTurn), [messages]);
   const rows = useMemo(() => outcomeRows(turns, outcomes, { restored }), [turns, outcomes, restored]);
+  if (agent === null && scrollback !== undefined) return <>
+    {scrollback.trim() !== "" && <TerminalSnapshot text={scrollback} />}
+    {rows.map((row) => row.outcome !== null && <OutcomeChip key={`outcome:${row.outcome.id}`} outcome={row.outcome} actions={actions} snapshot={scrollback} />)}
+  </>;
   return <>
-    {agent !== null && <TerminalFallback key={paneId} paneId={paneId} visible={visible} />}
+    {agent !== null && unavailable !== undefined && <UnavailableReason agent={agent} reason={unavailable} onOpenTerminal={onOpenTerminal} />}
+    {agent !== null && <TerminalFallback key={paneId} paneId={paneId} visible={visible} explained={unavailable !== undefined} />}
     {rows.map((row) => row.kind === "sent"
       ? <OutcomeRow key={`outcome:${row.outcome.id}`} outcome={row.outcome} actions={actions} skills={skills} />
       : <Turn key={row.index} paneId={paneId} turn={turns[row.index]!} rowKey={`fallback:${row.index}`} live={false} waiting={false} showThinking={false} outcome={row.outcome} outcomeActions={actions} />)}
   </>;
 }
 
+function UnavailableReason({ agent, reason, onOpenTerminal }: { agent: string; reason: NonNullable<ConversationResponse["unavailable"]>; onOpenTerminal?: () => void }) {
+  const t = useT();
+  const listed = agentName(agent);
+  const name = listed === agent ? agentDisplayLabel(agent) : listed;
+  const words = (() => {
+    switch (reason) {
+      case "not_found": return t("{agent} has not recorded a conversation Ovis can find for this pane yet. Before the first message this is normal; if it stays, use the terminal.", { agent: name });
+      case "no_reader": return t("Ovis can't read {agent} conversations yet. Use the terminal to work with it.", { agent: name });
+      case "unreadable": return t("Ovis couldn't find or read the file {agent} keeps this conversation in. Use the terminal.", { agent: name });
+      case "no_integration": return t("{agent} chat needs herdr's {agent} integration, which is not installed on this PC. Settings → Agents shows the command that installs it; then start {agent} again in this pane.", { agent: name });
+      case "no_folder": return t("herdr has not said which folder this pane is in, so Ovis can't find its conversation. Use the terminal.");
+    }
+  })();
+  return <p className="chat-inline-state chat-unavailable-reason" role="status">
+    {words}
+    {onOpenTerminal && <> <button type="button" className="chat-outcome-action" onClick={onOpenTerminal}>{t("Open Terminal")}</button></>}
+  </p>;
+}
+
+function TerminalSnapshot({ text }: { text: string }) {
+  const t = useT();
+  const [copyFailed, setCopyFailed] = useState(false);
+  const section = useRef<HTMLElement>(null);
+  // a new read replaces the whole text and would drop a selection in it: while one touches the snapshot, the
+  // text on screen is pinned and the newer read waits; otherwise each read renders at once, so the chat's
+  // follow of its end measures the new height in the same commit
+  const [pinned, setPinned] = useState<string | null>(null);
+  const followOnRelease = useRef(false);
+  useEffect(() => {
+    const update = () => {
+      const selection = document.getSelection();
+      const node = section.current;
+      const held = selection !== null && !selection.isCollapsed && node !== null && selection.containsNode(node, true);
+      if (!held) {
+        const view = node?.closest<HTMLElement>(".chat-view");
+        followOnRelease.current = view != null && view.scrollHeight - view.scrollTop - view.clientHeight <= 2;
+      }
+      setPinned((current) => held ? current ?? node?.querySelector("pre")?.textContent ?? null : null);
+    };
+    document.addEventListener("selectionchange", update);
+    return () => document.removeEventListener("selectionchange", update);
+  }, []);
+  const shown = pinned ?? text;
+  useLayoutEffect(() => {
+    if (pinned !== null || !followOnRelease.current) return;
+    followOnRelease.current = false;
+    const view = section.current?.closest<HTMLElement>(".chat-view");
+    if (view) layoutScroll(view, () => { view.scrollTop = view.scrollHeight; });
+  }, [pinned]);
+  return <section ref={section} className="chat-terminal-snapshot" aria-label={t("Terminal")} data-newer-read={shown !== text ? "" : undefined}>
+    <div className="chat-terminal-snapshot-head"><span><SquareTerminal aria-hidden="true" />{t("Terminal")}</span>
+      <CopyButton className="chat-meta-btn" text={shown} label={t("Copy as plain text")} onResult={(ok) => setCopyFailed(!ok)}><span>{t("Copy")}</span></CopyButton>
+    </div>
+    <pre>{shown}</pre>
+    {copyFailed && <p className="chat-copy-error" role="alert">{t("Couldn't copy. Select the text and copy it manually.")}</p>}
+  </section>;
+}
+
 /** Optional terminal output must never hold initial display or transcript polling. */
-function TerminalFallback({ paneId, visible }: { paneId: string; visible: boolean }) {
+function TerminalFallback({ paneId, visible, explained = false }: { paneId: string; visible: boolean; explained?: boolean }) {
   const { fetchPaneTranscript } = useMachineApi();
   const t = useT();
   const [open, setOpen] = useState(false);
@@ -1006,7 +322,7 @@ function TerminalFallback({ paneId, visible }: { paneId: string; visible: boolea
       try {
         const result = await fetchPaneTranscript(paneId, TRANSCRIPT_LINES);
         if (cancelled) return;
-        setText(toTranscriptMessages(result.text).filter((message) => message.role !== "status").map((message) => message.text).join("\n\n"));
+        setText(result.text);
         setError(null);
       } catch (cause) {
         if (!cancelled) setError(userFailure(cause));
@@ -1018,49 +334,74 @@ function TerminalFallback({ paneId, visible }: { paneId: string; visible: boolea
     return () => { cancelled = true; window.clearTimeout(timer); };
   }, [paneId, open, visible, fetchPaneTranscript, retryKey]);
   return <details className="chat-terminal-fallback" open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
-    <summary>{t("Conversation unavailable — show terminal output")}</summary>
-    {text !== null && <pre>{text}</pre>}
+    {/* a snapshot of the terminal's last lines, read again every few seconds: not the live terminal the header's Terminal opens */}
+    <summary>{explained ? t("Show a terminal output preview") : t("Conversation unavailable — show a terminal output preview")}</summary>
+    {text !== null && <TerminalSnapshot text={text} />}
     {text === null && error === null && <p className="chat-inline-state" role="status">{t("Loading…")}</p>}
     {error !== null && <FailureLine action={t("Couldn't load the terminal output")} failure={error} onRetry={() => setRetryKey((key) => key + 1)} />}
   </details>;
 }
 
-// the app re-renders on every pane-status and poll; an unchanged transcript sits those out
-export const ChatView = memo(function ChatView({ paneId, presentationKey, finishEpoch, finishId, active = true, visible: paneVisible = true, pageScroll, refreshKey, invalidationKey = 0, onConversationWatch, conversationPushes = false, onTerminalOutput, sentKey = 0, localSend, navigation, connected, ended, agent, agentStatus, onMetadata, onRead, greeted = false, onPrompt, onSuggestion, onRestored, promptRefreshKey = 0, pendingAnswer = null, onPendingAnswerDone, promptDock = null, onPromptAnswered, title = null, onOpenTerminal, covered = false, peek = null, onCommandScreenClosed, onOutcomes, interactive = false, onRewindInTerminal, cwd = null }: ChatViewProps) {
+export const ChatView = memo(function ChatView({ paneId, presentationKey, finishEpoch, finishId, active = true, visible: paneVisible = true, pageScroll, refreshKey, invalidationKey = 0, onConversationWatch, conversationPushes = false, onTerminalOutput, sentKey = 0, unsentKey = 0, pendingRows = NO_ROWS, localSend, navigation, connected, ended, agent, agentStatus, backgroundWait = false, agentSession = null, onMetadata, onRead, greeted = false, onPrompt, onSuggestion, onRestored, promptRefreshKey = 0, approvalReflowRevision = 0, approvalReflowPromptId, refreshingApproval = false, onApprovalReflowRead, pendingAnswer = null, onPendingAnswerDone, promptDock = null, onPromptAnswered, title = null, onOpenTerminal, covered = false, peek = null, onCommandScreenClosed, onOutcomes, interactive = false, watching = false, quotable = false, cwd = null, promptContext = null, searchRequest = 0 }: ChatViewProps) {
   const t = useT();
   const { fetchPaneConversation, peekPaneConversation, fetchPanePromptState, fetchPaneTranscript } = useMachineApi();
   const { settings } = useSettings();
+  const pagePrompts = HISTORY_PROMPTS;
+  const autoTabNames = useRef(settings.autoTabNames);
+  autoTabNames.current = settings.autoTabNames;
   const machineId = useMachineId();
-  const skillMatcher = useSkillMatcher(paneId, agent);
+  useEffect(() => {
+    pinPaneConversation(paneId, machineId);
+    return () => unpinPaneConversation(paneId, machineId);
+  }, [paneId, machineId]);
   const commands = usePaneCommands(paneId, agent);
-  // polls pause while the page or the pane is hidden and pick up at once when it is back
+  const skillMatcher = useMemo(() => createSkillMatcher(commands, skillSyntax(agent)), [commands, agent]);
   const pageVisible = usePageVisible();
   const visible = paneVisible && pageVisible;
-  /** the answer last laid out: an unchanged poll (a 304) hands back this very object */
+  const canAnnounce = active && visible && !covered && connected && !ended;
+  const canAnnounceRef = useRef(canAnnounce);
+  const [replyRead, setReplyRead] = useState(false);
+  useLayoutEffect(() => {
+    canAnnounceRef.current = canAnnounce;
+    if (!canAnnounce) setReplyRead(false);
+  }, [canAnnounce]);
   const lastAnswer = useRef<ConversationResponse | null>(null);
   const [conversationRefresh] = useState(() => new ConversationRefresh());
   const onMetadataRef = useRef(onMetadata);
   onMetadataRef.current = onMetadata;
   const [state, setState] = useState<ChatState>(EMPTY_STATE);
-  /** the answer shown states settings read off the agent's own screen (ConversationResponse.screen) */
   const [screenRead, setScreenRead] = useState(false);
   // Native Grok/Agy events can arrive while Herdr still reports ready/done. This is display
   // feedback only: sending, queuing and stopping retain the server's input authority.
-  const activity = state.activity ?? (agentStatus === "working" ? "working" : "idle");
-  const reducedMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
-  const smoothFollow = followGlides({ working: activity !== "idle" && agentStatus !== "blocked", reducedMotion });
-  const workStatus = state.activity !== undefined && agentStatus !== "blocked" ? activity === "idle" ? "idle" : "working" : agentStatus;
+  const [answerWait, setAnswerWait] = useState<{ pane: string; page: ConversationTurn[] } | null>(null);
+  const pageEnd = state.turns.at(-1);
+  const awaitingAnswer = answerWait !== null && answerWait.pane === paneId && (agentStatus === "idle" || agentStatus === "done")
+    && (answerWait.page === state.turns || (pageEnd?.role === "assistant" && !endedOnAnswer(pageEnd)));
+  // A settled turn can leave a background tool in the transcript without a final answer (Antigravity).
+  const settledBackgroundWait = backgroundWait && paneStatus({ agent_status: agentStatus, background_wait: true }) === "waiting" && state.activity !== "thinking";
+  const shownStatus = settledBackgroundWait ? "idle" : awaitingAnswer ? "working" : agentStatus;
+  const activity = settledBackgroundWait ? "idle" : state.activity ?? (shownStatus === "working" ? "working" : "idle");
+  const workStatus = state.activity !== undefined && agentStatus !== "blocked" ? activity === "idle" ? "idle" : "working" : shownStatus;
   const [error, setError] = useState<UserFailure | null>(null);
   const [errorStatus, setErrorStatus] = useState<number | null>(null);
-  /** reads failed in a row: a slow PC is waited for this many times before the chat alarms */
   const [failures, setFailures] = useState(0);
+  const [stale, setStale] = useState(false);
   const [newMessages, setNewMessages] = useState(false);
-  /** scrolled up from the end: the way back is offered even when nothing new came */
   const [away, setAway] = useState(false);
   const [viewer, setViewer] = useState<{ images: GalleryImage[]; index: number } | null>(null);
   const openViewer = useCallback((images: GalleryImage[], index: number) => setViewer({ images, index }), []);
+  const openMarkdownImage = useCallback((image: GalleryImage) => openViewer([image], 0), [openViewer]);
   const closeViewer = useCallback(() => setViewer(null), []);
-  /** an answer for this pane arrived (or failed): until then, and while a replaced history is read again, an empty chat is only loading */
+  const fileNames = useFileNameLookup(paneId, cwd, finishId);
+  const [searching, setSearching] = useState(false);
+  const seenSearchRequest = useRef(searchRequest);
+  useEffect(() => {
+    if (seenSearchRequest.current === searchRequest) return;
+    seenSearchRequest.current = searchRequest;
+    if (searchRequest > 0) setSearching(true);
+  }, [searchRequest]);
+  useEffect(() => { if (!paneVisible || covered) setSearching(false); }, [paneVisible, covered]);
+  const closeSearch = useCallback(() => setSearching(false), []);
   const [loaded, setLoaded] = useState(false);
   const presentationRef = useRef(presentationKey); presentationRef.current = presentationKey;
   const finishRef = useRef({ epoch: finishEpoch, id: finishId, status: agentStatus });
@@ -1072,73 +413,108 @@ export const ChatView = memo(function ChatView({ paneId, presentationKey, finish
   const [readPresentation, setReadPresentation] = useState<string>();
   const [endPresentation, setEndPresentation] = useState<{ state: ChatState; key: string | undefined } | null>(null);
   const [prompt, setPrompt] = useState<InteractivePrompt | null>(null);
-  // Each prompt that appears is an occurrence of its own, and gets a card of its own. The prompt's
-  // id is a hash of what it says, so the same question asked twice shares it: the read below keeps
-  // one object while one prompt stays on screen, and that object is what tells them apart.
+  const [answeredPrompt, setAnsweredPrompt] = useState<string | null>(null);
+  const sessionRef = useRef(agentSession);
+  sessionRef.current = agentSession;
+  const promptNow = useRef(prompt);
+  promptNow.current = prompt;
+  const cardLifetime = paneLifetimes.generation(machineId);
+  const heldCardText = heldCardTextFor(paneStorageId(machineId, paneId));
+  const trackCardText = (promptId: string, lifetime: string | null | undefined, text: string, cardGone = false): void => {
+    const key = paneStorageId(machineId, paneId);
+    // typed for a herdr that has gone since: recovery offers it, the pane that took its ID never gets it
+    if (paneLifetimes.generation(machineId) !== lifetime) {
+      if (text.trim() !== "") paneLifetimes.keep(machineId, paneId, "message", text);
+      return;
+    }
+    if (cardGone || promptNow.current?.id !== promptId) {
+      if (text.trim() !== "") composerDrafts.restorePending(composerDraftKey(key), text);
+      return;
+    }
+    const typed = { machineId, paneId, session: sessionRef.current, promptId, text };
+    setCardText(key, typed);
+  };
   const promptOccurrence = useRef<{ of: InteractivePrompt | null; count: number }>({ of: null, count: 0 });
-  if (prompt !== null && promptOccurrence.current.of !== prompt) promptOccurrence.current = { of: prompt, count: promptOccurrence.current.count + 1 };
-  // turns the transcript holds on a path /tree walked away from: no page can reach them, so the
-  // only way to say they exist is to be told, and to say it where the reader would look for them
+  if (prompt === null) promptOccurrence.current.of = null;
+  else if (promptOccurrence.current.of?.id !== prompt.id) promptOccurrence.current = { of: prompt, count: promptOccurrence.current.count + 1 };
   const [abandoned, setAbandoned] = useState<{ count: number; branches: number; summary: string | null } | null>(null);
+  const [transcriptBytes, setTranscriptBytes] = useState<number | null>(null);
   // the suggestion is handed up from each read, with the pane that read it: never kept here,
   // where a pane switch or a send upstream could leave it stale
   const onSuggestionRef = useRef(onSuggestion);
   onSuggestionRef.current = onSuggestion;
-  // restored is handed up the same way, and also kept here: while it holds, the send it names
-  // is filtered out of the rendered turns (the terminal shows no sent turn for it either)
   const onRestoredRef = useRef(onRestored);
   onRestoredRef.current = onRestored;
   const [restored, setRestored] = useState<string | null>(null);
-  // the pane's tracked command sends, read with the prompt (lib/outcomeChip.ts draws them)
   const [outcomes, setOutcomes] = useState<CommandOutcome[]>([]);
+  const [outcomesRead, setOutcomesRead] = useState(false);
+  const outcomesNow = useRef(outcomes);
+  outcomesNow.current = outcomes;
+  const [historyMove, setHistoryMove] = useState<HistoryMove & { history: string | undefined } | null>(null);
+  const moveMade = useRef<CommandOutcome | null>(null);
+  const enteredMoves = useRef<Set<string> | null>(null);
+  const shownAt = useRef(0);
   const onOutcomesRef = useRef(onOutcomes);
   onOutcomesRef.current = onOutcomes;
-  /** the outcomes whose catalog change this chat has already answered with a fresh command read */
   const catalogNoted = useRef(new Set<string>());
-  // a read begun before the latest send answers for the turn before it: its suggestion is dropped
   const sentKeyRef = useRef(sentKey);
   sentKeyRef.current = sentKey;
   const [promptPollKey, setPromptPollKey] = useState(0);
   const ownNavigation = useRef(0);
   const navigationRef = navigation ?? ownNavigation;
-  /** the reader chose a place: a local send already on its way no longer takes them to the end */
   const navigated = (): void => { navigationRef.current += 1; };
-  // a local send accepted before this chat mounted (another pane, another lens) is not followed here
   const seenLocalSend = useRef(localSend?.key ?? 0);
   const scroller = useRef<HTMLDivElement>(null);
   const timeline = useRef<LegendListRef>(null);
   const ChatTimeline = useChatTimeline();
   const stickToBottom = useRef(true);
-  // Explicit paging stays away even inside the ordinary near-bottom tolerance.
+  const restoring = useRef<ChatPosition | null>(null);
+  const restorePages = useRef(0);
+  const manualLayout = useRef(false);
+  const selecting = useRef(false);
   const pagingAway = useRef(false);
+  const openedAway = useRef(false);
   const lastScrollTop = useRef(0);
-  // When the reader last used upward scroll input.
-  const scrollInputAt = useRef(-Infinity);
+  const lastScrollGeometry = useRef<{ readonly node: HTMLDivElement; readonly height: number; readonly viewport: number } | null>(null);
+  const scrollUpInputAt = useRef(-Infinity);
+  const scrollDownInputAt = useRef(-Infinity);
+  const scrollbarInputAt = useRef(-Infinity);
+  const markScrollInput = useCallback((direction: -1 | 1): void => {
+    restoring.current = null;
+    const now = performance.now();
+    scrollUpInputAt.current = direction < 0 ? now : -Infinity;
+    scrollDownInputAt.current = direction > 0 ? now : -Infinity;
+    scrollbarInputAt.current = -Infinity;
+  }, []);
+  const scrollGesture = useCallback((direction: -1 | 1): void => {
+    markScrollInput(direction);
+    if (direction < 0) dropPendingListScroll(timeline.current);
+  }, [markScrollInput]);
   const pointerDragAt = useRef(-Infinity);
+  const scrollInputRead = useRef(-Infinity);
   // A primary press on the transcript's scrollbar, while held: where it went down, and whether the
   // transcript moved up since. No pointermove comes while its thumb is dragged.
   const scrollbarPress = useRef<{ y: number; movedUp: boolean } | null>(null);
   const onScrollRef = useRef<() => void>(() => undefined);
+  const followed = useCallback((top: number) => { lastScrollTop.current = top; }, []);
   const signature = useRef("");
-  // Older pages sit above the newest one. Once any shows, the newest page is
-  // polled from its start at that moment, so the two always meet.
   const [older, setOlder] = useState<ConversationTurn[]>([]);
   const olderCount = useRef(0);
   const incarnation = useRef(0);
   const slots = useRef(createChatRowSlots({ machineId, paneId, historyId: null, incarnation: 0 }, 0));
-  /** the page before everything shown; null at the conversation's beginning, undefined when unknown */
+  const slotsHistory = useRef<string | null>(null);
   const [olderCursor, setOlderCursor] = useState<string | null | undefined>(undefined);
   const [olderState, setOlderState] = useState<"idle" | "loading" | "failed">("idle");
   const heldFrom = useRef<string | null>(null);
   const loadingOlder = useRef(false);
-  /** bumped whenever the older pages are dropped: a load still in flight for them is ignored */
   const olderGeneration = useRef(0);
   const history = useRef<string | undefined>(undefined);
   const [historyId, setHistoryId] = useState<string | undefined>(undefined);
   const shownPane = useRef(paneId);
   const prependAnchor = useRef<{ key: string; offset: number } | null>(null);
-  /** where the reader left this pane before (lib/chatScrollMemory.ts), until the first answer puts it back */
-  const restoring = useRef<ChatPosition | null>(null);
+  const revealing = useRef<{ match: ConversationSearchMatch; done: (result: RevealResult) => void } | null>(null);
+  const [revealTick, setRevealTick] = useState(0);
+  const newestFailed = useRef(false);
   const stopRestore = useRef<(() => void) | null>(null);
   const [pollKey, setPollKey] = useState(0);
   /**
@@ -1147,12 +523,16 @@ export const ChatView = memo(function ChatView({ paneId, presentationKey, finish
    * applies again (a slash command Claude logs as no user turn continues the very same turn).
    */
   const [sentOver, setSentOver] = useState<{ turn: ConversationTurn; page: ConversationTurn[] } | null>(null);
-  /** the newest page as rendered: an earlier page loaded above it does not move the transcript */
+  const [cancelledAtSend, setCancelledAtSend] = useState<TurnIdentity | null>(null);
+  const lastStopped = useRef<TurnIdentity | null>(null);
+  const [goingCancel, setGoingCancel] = useState<{ id: string; turn: TurnIdentity } | null>(null);
+  const goingId = pendingRows.find((row) => row.state === "sending")?.id ?? null;
   const heldPage = useRef<ConversationTurn[]>([]);
   const seenSent = useRef(sentKey);
+  const seenUnsent = useRef(unsentKey);
   const seenStatus = useRef<{ pane: string; status: AgentStatus | undefined }>({ pane: paneId, status: agentStatus });
+  const seenSession = useRef({ pane: paneId, session: agentSession });
   const seenConnected = useRef(connected);
-  /** the socket has been connected since this pane showed: only then is a connected edge a reconnect */
   const wasConnected = useRef(connected);
   const seenInvalidation = useRef({ pane: paneId, key: invalidationKey });
 
@@ -1162,25 +542,28 @@ export const ChatView = memo(function ChatView({ paneId, presentationKey, finish
     incarnation.current += 1;
     prependAnchor.current = null;
     slots.current = createChatRowSlots({ machineId, paneId, historyId: history.current ?? null, incarnation: incarnation.current }, 0);
+    slotsHistory.current = history.current ?? null;
   };
 
-  /** What an answer says beside its turns: where older pages start, its metadata, abandoned turns. */
   const showAnswerDetails = (conversation: ConversationResponse): void => {
     if (heldFrom.current === null) setOlderCursor(conversation.source === "scrollback" ? undefined : conversation.cursor);
-    // a scrollback stand-in carries metadata only as the agent's own status line states it
     onMetadataRef.current?.(paneId, conversation.metadata ?? null);
     setScreenRead(conversation.screen === true);
     setAbandoned(conversation.abandoned ?? null);
+    setTranscriptBytes(conversation.transcript_bytes ?? null);
   };
 
-  /** Lays out the state built from an answer and marks that answer as the one shown. */
-  const showAnswer = (conversation: ConversationResponse, next: ChatState): void => {
+  const showAnswer = (conversation: ConversationResponse, next: ChatState, moved: readonly ConversationTurn[] = []): void => {
+    setStale(false);
     if (next.source === "conversation") {
       const count = olderCount.current + next.turns.length;
-      if (slots.current.scope.historyId !== (history.current ?? null) || lastAnswer.current?.source === "scrollback") {
+      if (slotsHistory.current !== (history.current ?? null) || lastAnswer.current?.source === "scrollback") {
         slots.current = createChatRowSlots({ machineId, paneId, historyId: history.current ?? null, incarnation: ++incarnation.current }, count);
+        slotsHistory.current = history.current ?? null;
       } else if (count > slots.current.rows.length) {
-        slots.current = appendChatRowSlots(slots.current, count - slots.current.rows.length);
+        const previous = lastAnswer.current;
+        const shown = previous !== null && previous.history_id === conversation.history_id ? previous.turns : [];
+        slots.current = growChatRowSlots(slots.current, olderCount.current - moved.length, shown, moved, next.turns);
       } else if (count < slots.current.rows.length) {
         slots.current = { ...slots.current, rows: slots.current.rows.slice(0, count) };
       }
@@ -1192,24 +575,25 @@ export const ChatView = memo(function ChatView({ paneId, presentationKey, finish
       setState(next);
     }
     setError(null); setErrorStatus(null); setFailures(0); setLoaded(true);
-    // only an answer laid out in full is skipped when it comes back unchanged: a read
-    // cancelled mid-way (a pane switch, the page hidden during a gap fill) is redone
     lastAnswer.current = conversation;
   };
 
   useLayoutEffect(() => {
     shownPane.current = paneId;
     stopRestore.current?.();
-    restoring.current = readChatPosition(paneStorageId(machineId, paneId)) ?? null;
-    history.current = undefined; setHistoryId(undefined);
-    pagingAway.current = false; stickToBottom.current = true; signature.current = ""; setState(EMPTY_STATE); setNewMessages(false); setAway(false); setLoaded(false); setError(null); setErrorStatus(null); setFailures(0); setPrompt(null); setAbandoned(null); setRestored(null); setOutcomes([]); setScreenRead(false);
+    const saved = readChatPosition(paneStorageId(machineId, paneId));
+    restoring.current = saved?.atEnd === false ? saved : null;
+    restorePages.current = 0;
+    history.current = undefined; setHistoryId(undefined); enteredMoves.current = null; shownAt.current = Date.now();
+    pagingAway.current = restoring.current !== null;
+    stickToBottom.current = !pagingAway.current;
+    signature.current = ""; setState(EMPTY_STATE); setNewMessages(false); setAway(pagingAway.current); setLoaded(false); setError(null); setErrorStatus(null); setFailures(0); setPrompt(agentStatus === "blocked" ? keptPrompt(lastPrompts.get(paneStorageId(machineId, paneId)), agentSession) : null); setAbandoned(null); setRestored(null); setOutcomes([]); setOutcomesRead(false); setScreenRead(false);
     dropOlder();
     lastAnswer.current = null;
     setSentOver(null);
+    setCancelledAtSend(null); setGoingCancel(null); lastStopped.current = null;
     wasConnected.current = connected;
-    // Stale while revalidating: the last answer read for this pane draws before paint, and the
-    // mount read still asks the server; an unchanged answer (a 304) is this object and is skipped.
-    const cached = peekPaneConversation(paneId);
+    const cached = peekPaneConversation(paneId, pagePrompts);
     if (cached !== undefined && cached.source !== "scrollback" && loadedChatTimeline() !== null) {
       history.current = cached.history_id; setHistoryId(cached.history_id);
       showAnswerDetails(cached);
@@ -1217,35 +601,49 @@ export const ChatView = memo(function ChatView({ paneId, presentationKey, finish
     }
   }, [paneId, machineId]);
 
-
   useEffect(() => {
     if (seenSent.current === sentKey) return;
     seenSent.current = sentKey;
-    // sent into a run (a queued message sent now): that turn is the one running, not one to finish
     const page = heldPage.current;
     const last = page[page.length - 1];
     setSentOver(last?.role === "assistant" && agentStatus !== "working" && agentStatus !== "blocked" ? { turn: last, page } : null);
+    setCancelledAtSend(lastStopped.current);
   }, [sentKey, agentStatus]);
+  useEffect(() => {
+    if (seenUnsent.current === unsentKey) return;
+    seenUnsent.current = unsentKey;
+    setCancelledAtSend(null);
+  }, [unsentKey]);
 
-  // Status edges still read immediately, including on a bridge without conversation pushes.
-  // They share the same serialized reader as pushes, sends and the periodic backstop.
+  useEffect(() => {
+    if (goingId !== null && lastStopped.current !== null) setGoingCancel({ id: goingId, turn: lastStopped.current });
+  }, [goingId]);
+  useEffect(() => {
+    if (goingCancel !== null && pendingRows.some((row) => row.id === goingCancel.id && row.state !== "sending")) setGoingCancel(null);
+  }, [goingCancel, pendingRows]);
+
   useEffect(() => {
     const seen = seenStatus.current;
     seenStatus.current = { pane: paneId, status: agentStatus };
     if (seen.pane === paneId && statusEdgeRead(seen.status, agentStatus)) setPollKey((key) => key + 1);
   }, [paneId, agentStatus]);
+  useEffect(() => {
+    const seen = seenSession.current;
+    seenSession.current = { pane: paneId, session: agentSession };
+    if (seen.pane === paneId && seen.session !== agentSession) { setPrompt(null); setPromptPollKey((key) => key + 1); }
+    if (seen.pane === paneId && seen.session !== agentSession) setPollKey((key) => key + 1);
+  }, [paneId, agentSession]);
 
   useEffect(() => {
     if (!visible) return;
     let cancelled = false;
-    /** The turns between the held start and where the newest page now starts, a page at a time; null when they cannot be joined. */
-    const turnsBetween = async (held: string | null, start: string): Promise<ConversationTurn[] | null> => {
+    const turnsBetween = async (held: string | null, start: string, signal: AbortSignal): Promise<ConversationTurn[] | null> => {
       const pages: ConversationTurn[][] = [];
       let before = start;
       try {
         for (let step = 0; step < 32 && before !== held; step++) {
           if (cancelled) return null;
-          const page = await fetchPaneConversation(paneId, { before, ...(held === null ? {} : { since: held }) });
+          const page = await fetchPaneConversation(paneId, { before, ...(held === null ? {} : { since: held }), prompts: pagePrompts, signal });
           if (page.cursor === held) {
             pages.unshift(page.turns);
             return pages.flat();
@@ -1254,57 +652,100 @@ export const ChatView = memo(function ChatView({ paneId, presentationKey, finish
           pages.unshift(page.turns);
           before = page.cursor;
         }
-      } catch {
+      } catch (cause) {
+        if (!(cause instanceof ApiError) || cause.status !== 409) throw cause;
         return null;
       }
       return before === held ? pages.flat() : null;
     };
-    const read = async (): Promise<void> => {
+    const read = async (signal: AbortSignal): Promise<void> => {
       const readKey = presentationRef.current;
       const finish = finishRef.current;
       const previousAnswer = lastAnswer.current ?? undefined;
-      const page = { ...(heldFrom.current === null ? {} : { from: heldFrom.current }), fresh: readKey !== validatedPresentation.current };
-      let generation = olderGeneration.current;
+      const page = { ...(heldFrom.current === null ? {} : { from: heldFrom.current }), history_id: previousAnswer?.history_id, prompts: pagePrompts, fresh: readKey !== validatedPresentation.current, signal };
+       let generation = olderGeneration.current;
+      newestFailed.current = false;
       try {
         let conversation;
         try {
           conversation = await fetchPaneConversation(paneId, page);
         } catch (cause) {
           // a new session or a Codex backtrack replaced the transcript the older pages came from
-          if (heldFrom.current === null || !(cause instanceof ApiError) || cause.status !== 409) throw cause;
+          if (!(cause instanceof ApiError) || cause.status !== 409) throw cause;
           if (cancelled || generation !== olderGeneration.current) return;
-          dropOlder(); setState(EMPTY_STATE); setLoaded(false); signature.current = ""; lastAnswer.current = null;
-          generation = olderGeneration.current;
-          conversation = await fetchPaneConversation(paneId);
+          try {
+            conversation = await fetchPaneConversation(paneId, { prompts: pagePrompts, signal });
+          } finally {
+            if (!cancelled && generation === olderGeneration.current) {
+              dropOlder(); signature.current = ""; lastAnswer.current = null;
+              if (conversation === undefined) setState(EMPTY_STATE);
+              generation = olderGeneration.current;
+            }
+          }
         }
         if (cancelled || generation !== olderGeneration.current) return;
+        if (conversation.recovery === "waiting" && lastAnswer.current?.source === "copilot-transcript") {
+          setStale(true); setLoaded(true); setError(null); setErrorStatus(null); setFailures(0); setReadPresentation(undefined);
+          return;
+        }
         if (conversation !== previousAnswer) validatedPresentation.current = readKey;
+        // a tab herdr still names by its number takes its label from the first message (#2019)
+        if (autoTabNames.current) learnFromConversation(machineId, paneId, conversation);
         const proved = finish.status !== "done" || (readKey === presentationRef.current && finishRef.current.status === "done"
           && finish.epoch !== undefined && finish.id !== undefined
           && conversationFinishEvidence.accept(seenKey(machineId, finish.epoch, paneId), finish.id, conversation, previousAnswer));
-        // the timeline's chunk is in hand before any turn is: the list mounts once, with the refs bound
         if (conversation.source !== "scrollback" && loadedChatTimeline() === null) {
           await loadChatTimeline();
           if (cancelled || generation !== olderGeneration.current) return;
         }
         if (history.current !== conversation.history_id) {
-          if (history.current !== undefined) navigated();
-          dropOlder(); generation = olderGeneration.current;
+          // the same turns under a new ID (gjc rewrote its file): the rows, what the reader opened and
+          // where they read stay, so it is no navigation.
+          const continued = olderCount.current === 0 && history.current !== undefined && conversation.history_id !== undefined
+            && continuesHistory(lastAnswer.current, conversation);
+          if (continued) {
+            slotsHistory.current = conversation.history_id ?? null;
+            olderGeneration.current += 1; loadingOlder.current = false; setOlderState("idle");
+            const storageId = paneStorageId(machineId, paneId);
+            const kept = readChatPosition(storageId);
+            if (kept !== undefined && kept.historyId === (history.current ?? null)) rememberChatPosition(storageId, { ...kept, historyId: conversation.history_id ?? null });
+            if (restoring.current !== null && restoring.current.historyId === history.current) restoring.current = { ...restoring.current, historyId: conversation.history_id ?? null };
+          }
+          else {
+            if (history.current !== undefined) {
+              navigated();
+              // the sends to the history left behind are no receipts of this one: the last prompt poll holds them,
+              // and the server lists them until herdr names the new session, which can be a poll after this read
+              moveMade.current = null;
+              setHistoryMove({ history: conversation.history_id, held: outcomesNow.current, entered: new Set(enteredMoves.current), seenAt: Date.now() });
+            }
+            dropOlder();
+          }
+          generation = olderGeneration.current;
           history.current = conversation.history_id; setHistoryId(conversation.history_id);
-          pagingAway.current = false; stickToBottom.current = true; setNewMessages(false); setAway(false);
+          if (!continued) {
+            pagingAway.current = conversation.source !== "scrollback" && restoring.current?.historyId === (conversation.history_id ?? null);
+            stickToBottom.current = !pagingAway.current;
+            setNewMessages(false); setAway(pagingAway.current);
+          }
         }
-        // a 304 hands back the answer already shown: nothing to compare or lay out again
-        if (conversation === lastAnswer.current) { setError(null); setErrorStatus(null); setFailures(0); setReadPresentation(proved ? readKey : undefined); return; }
-        // The newest page moved past the held start: the turns in between join the older
-        // pages and the newest page is held from its new start, so no poll reads more than a page.
+        if (conversation.source === "scrollback" && restoring.current !== null) {
+          // a pane that shows no transcript now has no row to come back to: it follows its end
+          restoring.current = null; pagingAway.current = false; stickToBottom.current = true; setAway(false);
+        }
+        if (conversation === lastAnswer.current) {
+          if (canAnnounceRef.current && conversation.source !== "scrollback") setReplyRead(true);
+          setStale(false); setError(null); setErrorStatus(null); setFailures(0); setReadPresentation(proved ? readKey : undefined);
+          return;
+        }
         const previous = lastAnswer.current;
         const held = heldFrom.current ?? (previous?.source !== "scrollback" && previous?.history_id === conversation.history_id ? previous?.cursor : undefined);
         let moved: ConversationTurn[] = [];
         if (held !== undefined && conversation.source !== "scrollback" && typeof conversation.cursor === "string" && conversation.cursor !== held) {
-          const between = await turnsBetween(held, conversation.cursor);
+          const between = await turnsBetween(held, conversation.cursor, signal);
           if (cancelled || generation !== olderGeneration.current) return;
           if (between === null) {
-            dropOlder(); setState(EMPTY_STATE); setLoaded(false); signature.current = ""; lastAnswer.current = null;
+            dropOlder(); setState(EMPTY_STATE); setLoaded(false); forgetWaitingBaseline(waitingKey(machineId, paneId)); signature.current = ""; lastAnswer.current = null;
             setPollKey((key) => key + 1); return;
           }
           else { moved = between; heldFrom.current = conversation.cursor; }
@@ -1316,7 +757,7 @@ export const ChatView = memo(function ChatView({ paneId, presentationKey, finish
         showAnswerDetails(conversation);
         let next: ChatState;
         if (conversation.source !== "scrollback") next = conversationState(conversation);
-        else if (agent !== null) next = { source: "scrollback", turns: [], messages: [], truncated: false };
+        else if (agent !== null) next = { source: "scrollback", turns: [], messages: [], truncated: false, hint: conversation.hint, unavailable: conversation.unavailable };
         else {
           // The reader has rejected this history. Hide it before the separate terminal
           // request, which may wait or fail; a transport error must not revive those turns.
@@ -1325,14 +766,17 @@ export const ChatView = memo(function ChatView({ paneId, presentationKey, finish
               ? { source: "scrollback", turns: [], messages: [], truncated: false } : previous);
             signature.current = ""; lastAnswer.current = null;
           }
-          const result = await fetchPaneTranscript(paneId, TRANSCRIPT_LINES);
+          const result = await fetchPaneTranscript(paneId, TRANSCRIPT_LINES, signal);
           if (cancelled || generation !== olderGeneration.current) return;
-          next = { source: "scrollback", turns: [], messages: toTranscriptMessages(result.text).filter((message) => message.role !== "status"), truncated: result.truncated === true };
+          next = { source: "scrollback", turns: [], messages: toTranscriptMessages(result.text).filter((message) => message.role !== "status"), scrollback: result.text, truncated: result.truncated === true, hint: conversation.hint, unavailable: conversation.unavailable };
         }
-        showAnswer(conversation, next);
+        showAnswer(conversation, next, moved);
+        if (canAnnounceRef.current && conversation.source !== "scrollback") setReplyRead(true);
         setReadPresentation(proved ? readKey : undefined);
       } catch (cause) {
-        if (cancelled || generation !== olderGeneration.current) return;
+        if (cancelled || generation !== olderGeneration.current || (cause instanceof DOMException && cause.name === "AbortError")) return;
+        newestFailed.current = true;
+        setStale(false);
         setLoaded(true);
         setError(userFailure(cause));
         setErrorStatus(cause instanceof ApiError ? cause.status : null);
@@ -1340,45 +784,47 @@ export const ChatView = memo(function ChatView({ paneId, presentationKey, finish
       }
     };
     conversationRefresh.setRead(read);
-    onConversationWatch?.(paneId, true);
     return () => {
       cancelled = true;
       // Older pages queued behind this reader must not start for a hidden/replaced screen.
       olderGeneration.current += 1;
       loadingOlder.current = false; setOlderState("idle");
-      onConversationWatch?.(paneId, false);
+      setStale(false);
       conversationRefresh.stop();
     };
-  }, [paneId, fetchPaneConversation, fetchPaneTranscript, conversationRefresh, visible, onConversationWatch, agent]);
+  }, [paneId, pagePrompts, fetchPaneConversation, fetchPaneTranscript, conversationRefresh, visible, agent]);
 
-  // Sends, status/history repairs and visibility return read immediately without cancelling
-  // the answer in flight. The reader is installed before this effect requests its first read.
+  // Terminal peek keeps the transcript mounted for the return to Chat, but covers its cards.
+  useEffect(() => {
+    if (!visible || covered || ended) return;
+    onConversationWatch?.(paneId, true);
+    return () => onConversationWatch?.(paneId, false);
+  }, [paneId, visible, covered, ended, onConversationWatch]);
+
   useEffect(() => {
     if (visible) conversationRefresh.refresh();
-  }, [paneId, presentationKey, refreshKey, pollKey, visible, fetchPaneConversation, fetchPaneTranscript, conversationRefresh, onConversationWatch, agent]);
+  }, [paneId, pagePrompts, presentationKey, refreshKey, pollKey, visible, canAnnounce, fetchPaneConversation, fetchPaneTranscript, conversationRefresh, onConversationWatch, agent]);
 
-  // Mount/visibility return already read immediately; only a changed push key invalidates.
   useEffect(() => {
     const seen = seenInvalidation.current;
     seenInvalidation.current = { pane: paneId, key: invalidationKey };
     if (seen.pane === paneId && seen.key !== invalidationKey && visible) conversationRefresh.invalidate();
   }, [paneId, invalidationKey, visible, conversationRefresh]);
 
-  useEffect(() => { conversationRefresh.setPushes(conversationPushes); }, [conversationPushes, conversationRefresh]);
-
-  // A scrollback stand-in has no native file for the server to watch, and neither have settings
-  // read off the agent's screen (a conversation not begun). Their source is the pane's own
-  // screen, so terminal output is the invalidation, under the same 1s bound: a model switched in
-  // the terminal shows once the agent draws it.
   useEffect(() => {
-    if ((state.source !== "scrollback" && !screenRead) || !visible || onTerminalOutput === undefined) return;
+    conversationRefresh.setWaiting(stale);
+  }, [stale, conversationRefresh]);
+
+  useEffect(() => {
+    conversationRefresh.setPushes(conversationPushes && (agent !== "copilot" || state.source !== "scrollback"));
+  }, [conversationPushes, state.source, conversationRefresh, agent]);
+
+  useEffect(() => {
+    if ((state.source !== "scrollback" && !screenRead && !stale) || !visible || onTerminalOutput === undefined) return;
     onTerminalOutput(() => conversationRefresh.invalidate());
     return () => onTerminalOutput(null);
-  }, [state.source, screenRead, visible, onTerminalOutput, conversationRefresh]);
+  }, [state.source, screenRead, stale, visible, onTerminalOutput, conversationRefresh]);
 
-  // Catch writes made offline as soon as the existing socket is connected again. The first
-  // connection after the pane shows (a fresh attach) is no reconnect: while the mount read is
-  // still in flight, that read already answers for it, and a second full read would only repeat it.
   useEffect(() => {
     const before = seenConnected.current;
     seenConnected.current = connected;
@@ -1386,86 +832,135 @@ export const ChatView = memo(function ChatView({ paneId, presentationKey, finish
     if (connected) wasConnected.current = true;
     if (!connected || before || !visible) return;
     if (!reconnect && conversationRefresh.reading) return;
-    conversationRefresh.refresh();
+    conversationRefresh.restart();
   }, [connected, visible, conversationRefresh]);
 
-  const loadOlder = useCallback(async (): Promise<void> => {
+  const loadOlder = useCallback(async (from?: { before: string; prompts: number }): Promise<ConversationResponse | null> => {
     const node = scroller.current;
-    if (node === null || loadingOlder.current || typeof olderCursor !== "string") return;
-    const before = olderCursor;
+    const before = from?.before ?? olderCursor;
+    if (node === null || loadingOlder.current || stale || typeof before !== "string") return null;
     const generation = olderGeneration.current;
+    let laid: ConversationResponse | null = null;
     loadingOlder.current = true;
     setOlderState("loading");
-    await conversationRefresh.page(async () => {
+    await conversationRefresh.page(async (signal) => {
       try {
         if (shownPane.current !== paneId || olderGeneration.current !== generation) return;
-        const page = await fetchPaneConversation(paneId, { before });
+        const page = await fetchPaneConversation(paneId, { before, prompts: from?.prompts ?? pagePrompts, signal });
         if (shownPane.current !== paneId || olderGeneration.current !== generation) return;
+        if (autoTabNames.current) learnFromConversation(machineId, paneId, page);
         if (page.history_id !== history.current) {
-          dropOlder(); setState(EMPTY_STATE); setLoaded(false); signature.current = ""; lastAnswer.current = null;
+          dropOlder(); setState(EMPTY_STATE); setLoaded(false); forgetWaitingBaseline(waitingKey(machineId, paneId)); signature.current = ""; lastAnswer.current = null;
           setPollKey((key) => key + 1); return;
         }
-        // a bridge without pages answers with its newest turns: nothing older to add
         if (page.source === "scrollback" || page.cursor === undefined) { setOlderCursor(undefined); setOlderState("idle"); return; }
+        if (page.cursor === before) { setOlderState("failed"); return; }
         const first = heldFrom.current === null;
         heldFrom.current ??= before;
-        const top = node.getBoundingClientRect().top;
-        const anchor = [...node.querySelectorAll<HTMLElement>("[data-chat-row]")]
-          .filter((row) => row.getBoundingClientRect().bottom > top)
-          .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top)[0];
-        if (anchor?.dataset.chatRow) prependAnchor.current = { key: anchor.dataset.chatRow, offset: anchor.getBoundingClientRect().top - top };
+        if (restoring.current === null) {
+          const top = node.getBoundingClientRect().top;
+          const anchor = [...node.querySelectorAll<HTMLElement>("[data-chat-row]")]
+            .filter((row) => row.getBoundingClientRect().bottom > top)
+            .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top)[0];
+          if (anchor?.dataset.chatRow) prependAnchor.current = { key: anchor.dataset.chatRow, offset: anchor.getBoundingClientRect().top - top };
+        }
         slots.current = prependChatRowSlots(slots.current, page.turns.length);
         olderCount.current += page.turns.length;
         setOlder((turns) => [...page.turns, ...turns]);
         setOlderCursor(page.cursor);
         setOlderState("idle");
-        // the newest page may have slid since it was read: poll it from the held start now
+        laid = page;
         if (first) setPollKey((key) => key + 1);
       } catch (cause) {
         if (shownPane.current !== paneId || olderGeneration.current !== generation) return;
         if (cause instanceof ApiError && cause.status === 409) {
-          dropOlder(); setState(EMPTY_STATE); setLoaded(false); signature.current = ""; lastAnswer.current = null;
+          dropOlder(); setState(EMPTY_STATE); setLoaded(false); forgetWaitingBaseline(waitingKey(machineId, paneId)); signature.current = ""; lastAnswer.current = null;
           setPollKey((key) => key + 1);
         }
         else setOlderState("failed");
       } finally {
         if (olderGeneration.current === generation) loadingOlder.current = false;
       }
+    }).catch((cause: unknown) => {
+      // A page still queued when its screen closes is cancelled before its callback runs, so its
+      // finally never clears the loading flags: clear them here, or Load older stays disabled
+      if (!(cause instanceof DOMException && cause.name === "AbortError")) throw cause;
+      if (olderGeneration.current === generation) { loadingOlder.current = false; setOlderState("idle"); }
     });
-  }, [fetchPaneConversation, olderCursor, paneId, conversationRefresh]);
+    return laid;
+  }, [fetchPaneConversation, olderCursor, paneId, pagePrompts, conversationRefresh, stale]);
 
-  // Reconcile the estimated prepend with the actual reader row, through the list's
-  // own scroll command. No scrollHeight delta or second virtualizer owns the position.
   useLayoutEffect(() => {
     const anchor = prependAnchor.current;
     if (anchor === null) return;
     prependAnchor.current = null;
     const index = slots.current.rows.findIndex((row) => row.key === anchor.key);
-    if (index >= 0) void timeline.current?.scrollToIndex({ index, viewPosition: 0, viewOffset: anchor.offset, animated: false });
+    if (index >= 0) void timeline.current?.scrollToIndex({ index, viewPosition: 0, viewOffset: anchor.offset, animated: false, layoutScroll: true });
   }, [older]);
 
   // Prompts belong to the visible screen, not the native transcript: a Codex directory-trust
   // menu can appear while idle without any file mutation. Keep their independent 2s poll.
   const [promptStale, setPromptStale] = useState(false);
   const failedPromptReads = useRef(0);
-  const pollPrompt = connected && !ended && agent !== null;
+  const [readApprovalReflow, setReadApprovalReflow] = useState(0);
+  const readApprovalReflowRef = useRef(0);
+  const promptGone = ended || agent === null;
+  const pollPrompt = connected && !promptGone;
+  const blocked = agentStatus === "blocked";
   useEffect(() => {
-    if (!pollPrompt) { setPrompt(null); setPromptStale(false); failedPromptReads.current = 0; setRestored(null); onSuggestionRef.current?.(paneId, null); onRestoredRef.current?.(paneId, null); return; }
+    const promptKey = paneStorageId(machineId, paneId);
+    // (the same question asked by another session is another question: its card does not get the text)
+    const keepCardText = (shown: string | null, session: string | null): void => {
+      const typed = getMemoryCardText(promptKey);
+      if (typed === undefined || (typed.promptId === shown && typed.session === session)) return;
+      setCardText(promptKey, null);
+      if (typed.text.trim() !== "") composerDrafts.restorePending(composerDraftKey(promptKey), typed.text);
+    };
+    if (promptGone) { lastPrompts.delete(promptKey); keepCardText(null, null); setPrompt(null); }
+    if (!pollPrompt) { setPromptStale(false); failedPromptReads.current = 0; setRestored(null); onSuggestionRef.current?.(paneId, null); onRestoredRef.current?.(paneId, null); return; }
     if (!visible) return;
+    const controller = new AbortController();
     let cancelled = false;
     let timer = 0;
-    // a restart (the page shown again, a refused answer) keeps the notice and the count of failed reads: only a read that answers clears them
+    let quickReads = blocked ? BLOCKED_PROMPT_READS : 0;
+    const needsReflowRead = () => approvalReflowRevision !== 0 && readApprovalReflowRef.current !== approvalReflowRevision;
+    let reflowRetries = needsReflowRead() ? BLOCKED_PROMPT_READS : 0;
+    const finishReflowRead = () => {
+      if (!needsReflowRead()) return;
+      readApprovalReflowRef.current = approvalReflowRevision;
+      setReadApprovalReflow(approvalReflowRevision);
+    };
     const readPrompt = async (): Promise<void> => {
-      // the same prompt keeps its object: the composer and the card only change with it
       const sent = sentKeyRef.current;
+      const session = sessionRef.current;
+      const lifetime = paneLifetimes.generation(machineId);
+      let quick = false;
       try {
-        const next = await fetchPanePromptState(paneId);
+        const next = await fetchPanePromptState(paneId, controller.signal);
         if (!cancelled) {
           failedPromptReads.current = 0;
           setPromptStale(false);
-          setPrompt((current) => current?.id === next.prompt?.id ? current : next.prompt);
-          // unchanged outcomes keep their objects: the turns carrying them are not re-rendered
+          // a read begun under a herdr that has gone since draws no card and keeps nothing for the new one
+          if (paneLifetimes.generation(machineId) === lifetime) {
+            // The old card, a blank frame and a fallback menu can all precede Claude's redraw.
+            // Bound the wait so a resize that doesn't change the ID still lets the user answer.
+            if (needsReflowRead() && reflowRetries > 0
+              && (next.prompt === null || next.prompt.fallback === true || next.prompt.id === approvalReflowPromptId)) {
+              reflowRetries -= 1;
+              quick = true;
+              return;
+            }
+            keepCardText(next.prompt?.id ?? null, session);
+            setPrompt((current) => polledPrompt(current, next.prompt));
+            if (next.prompt === null) lastPrompts.delete(promptKey); else lastPrompts.set(promptKey, { machineId, session, prompt: next.prompt });
+            finishReflowRead();
+          }
+          if (next.prompt === null && quickReads > 0) { quickReads -= 1; quick = true; } else quickReads = 0;
+          setAnsweredPrompt(null);
           setOutcomes((current) => JSON.stringify(current) === JSON.stringify(next.outcomes) ? current : next.outcomes);
+          setOutcomesRead(true);
+          enteredMoves.current ??= new Set(next.outcomes.filter((outcome) => isSessionChange(outcome)
+            && Date.parse(outcome.created_at) < shownAt.current).map((outcome) => outcome.id));
           onOutcomesRef.current?.(paneId, next.outcomes.map((outcome) => outcome.id));
           noteCatalogChanges(next.outcomes, catalogNoted.current, () => invalidatePaneCommands(paneId, machineId));
           if (sentKeyRef.current === sent) {
@@ -1478,20 +973,37 @@ export const ChatView = memo(function ChatView({ paneId, presentationKey, finish
       // a read that failed (a network error, a server hiccup) says nothing about the screen: the card,
       // the suggestion and the restored send stay as they are until the next read answers. Reads that
       // keep failing let the card say so (#1335): answering stays safe, the server re-reads first
-      // a read the restart cancelled counts for neither side: the new poll's count is its own
-      catch { if (!cancelled) { failedPromptReads.current += 1; if (failedPromptReads.current >= PROMPT_STALE_READS) setPromptStale(true); } }
-      finally { if (!cancelled) timer = window.setTimeout(() => void readPrompt(), PROMPT_POLL_MS); }
+      catch {
+        if (!cancelled) {
+          setOutcomesRead(true);
+          failedPromptReads.current += 1;
+          if (failedPromptReads.current >= PROMPT_STALE_READS) {
+            setPromptStale(true);
+            // Restore the normal stale-card path: the answer still checks the live prompt.
+            finishReflowRead();
+          }
+        }
+      }
+      finally { if (!cancelled) timer = window.setTimeout(() => void readPrompt(), quick ? BLOCKED_PROMPT_READ_MS : PROMPT_POLL_MS); }
     };
-    void readPrompt();
-    return () => { cancelled = true; window.clearTimeout(timer); };
-  }, [pollPrompt, paneId, machineId, promptPollKey, promptRefreshKey, fetchPanePromptState, visible]);
+    // The geometry frame can precede the PTY resize and Claude's redraw. Coalesce resize bursts
+    // before reading again; the answer endpoint still checks against the live screen.
+    if (needsReflowRead()) {
+      timer = window.setTimeout(() => void readPrompt(), BLOCKED_PROMPT_READ_MS);
+    } else void readPrompt();
+    return () => { cancelled = true; controller.abort(); window.clearTimeout(timer); };
+  }, [pollPrompt, promptGone, paneId, machineId, promptPollKey, promptRefreshKey, approvalReflowRevision, approvalReflowPromptId, fetchPanePromptState, visible, blocked]);
 
   useEffect(() => {
-    onPrompt?.(paneId, prompt);
+    onPrompt?.(paneId, prompt, prompt !== null && answeredPrompt === prompt.id);
     return () => onPrompt?.(paneId, null);
-  }, [onPrompt, paneId, prompt]);
+  }, [onPrompt, paneId, prompt, answeredPrompt]);
 
-  // a pane left behind keeps no suggestion and no restored send
+  // The effect above gives the composer its new card before it can send an answer again.
+  useEffect(() => {
+    if (readApprovalReflow !== 0 && readApprovalReflow === approvalReflowRevision) onApprovalReflowRead?.(paneId, readApprovalReflow);
+  }, [approvalReflowRevision, onApprovalReflowRead, paneId, readApprovalReflow]);
+
   useEffect(() => () => { onSuggestionRef.current?.(paneId, null); onRestoredRef.current?.(paneId, null); }, [paneId]);
 
   // away from the page, the prompt is not read: it can be answered in the terminal and asked
@@ -1500,14 +1012,15 @@ export const ChatView = memo(function ChatView({ paneId, presentationKey, finish
     if (!visible) onPendingAnswerDone?.(paneId);
   }, [visible, onPendingAnswerDone, paneId]);
 
-  // Following is intent; only measured content at the endpoint proves presentation. In
-  // particular scrollToEnd may still be pending, or superseded by another navigation.
   const measureEnd = (): void => {
     const node = scroller.current;
     if (!node) return;
+    if (!visible || (restoring.current !== null && state.source === "conversation")) { setEndPresentation(null); return; }
     // Every measurement path must respect a pending restore/minimap/page navigation.
-    // Only genuinely short content cannot be moved away from its end.
-    if (pagingAway.current && node.scrollHeight > node.clientHeight) {
+    // Only genuinely short content cannot be moved away from its end, unless the reader opened
+    // something in it: the records that make it longer must not pull that away (readOpened).
+    if (!pagingAway.current) openedAway.current = false;
+    if (pagingAway.current && (node.scrollHeight > node.clientHeight || openedAway.current)) {
       setEndPresentation(null);
       return;
     }
@@ -1521,30 +1034,38 @@ export const ChatView = memo(function ChatView({ paneId, presentationKey, finish
       ? before?.state === state && before.key === presentationKey ? before : { state, key: presentationKey }
       : null);
     if (atEnd) {
+      if (!stickToBottom.current) manualLayout.current = false;
       pagingAway.current = false; stickToBottom.current = true;
-      scrollInputAt.current = -Infinity; pointerDragAt.current = -Infinity;
+      if (Math.max(scrollUpInputAt.current, scrollDownInputAt.current, pointerDragAt.current, scrollbarInputAt.current) <= scrollInputRead.current) {
+        scrollUpInputAt.current = -Infinity; scrollDownInputAt.current = -Infinity; pointerDragAt.current = -Infinity;
+        scrollbarInputAt.current = -Infinity;
+      }
       setAway(false); setNewMessages(false);
     }
   };
   const measureEndRef = useRef(measureEnd);
   measureEndRef.current = measureEnd;
 
-  // Before paint and without animation: an opened conversation starts at its end
-  // instead of scrolling there from the top.
+  const turns = useMemo(() => older.length > 0 ? [...older, ...state.turns] : state.turns, [older, state.turns]);
+  const blank = !ended && chatIsBlank({ loaded, failed: error !== null, transcript: state.source === "conversation", turns: turns.length, older: typeof olderCursor === "string", abandoned: abandoned?.count ?? 0, prompt: prompt !== null, agent });
+  const showActivity = connected && loaded && !ended && !blocked && prompt === null && !(greeted && blank);
+  const showBackgroundWait = showActivity && settledBackgroundWait;
+  const fallbackWaitVisible = state.source !== "conversation" && showBackgroundWait;
   useLayoutEffect(() => {
     const node = scroller.current;
-    if (node !== null && stickToBottom.current) {
-      if (state.source === "conversation") timeline.current?.scrollToEnd({ animated: false });
-      else node.scrollTop = node.scrollHeight;
+    if (node !== null && stickToBottom.current && !selecting.current) {
+      if (state.source === "conversation") timeline.current?.scrollToEnd({ animated: false, layoutScroll: true });
+      else layoutScroll(node, () => { node.scrollTop = node.scrollHeight; });
     }
-  }, [state, prompt, agentStatus, connected, ended]);
+  }, [state, prompt, agentStatus, connected, ended, fallbackWaitVisible]);
 
   // A resized composer, a raised keyboard or a narrower window shrinks the view
   // without a scroll event; a reader at the end stays at the end, at once. So does a
   // conversation that rewraps inside an unchanged view: its width or its type changed
   // (Settings → Chat width, Chat font size, Chat font). One that only grew taller did so under
   // the reader's hand (a folded block opened, a whole output asked for): following the end there
-  // would jump past what was just opened. New messages follow in the layout effect above.
+  // would jump past what was just opened. New messages follow in the layout effect above, and a
+  // footer that grew (a sent message's bubble) in ChatTimeline.
   useEffect(() => {
     const node = scroller.current;
     if (node === null) return;
@@ -1557,36 +1078,32 @@ export const ChatView = memo(function ChatView({ paneId, presentationKey, finish
         const next = `${entry.contentRect.width}|${style.fontSize}|${style.fontFamily}`;
         if (next !== lane) { lane = next; follow = true; }
       }
-      if (follow && stickToBottom.current) {
-        // The list's scrollToEnd lands a frame later (see dropPendingListScroll), so the frame
-        // painted now would show the conversation's last lines under a composer that grew a line.
-        // This callback runs before that paint: put the view at the end here, then let the list
-        // settle its own scroll state.
-        node.scrollTop = node.scrollHeight;
-        if (timeline.current) timeline.current.scrollToEnd({ animated: false });
+      if (follow && stickToBottom.current && !selecting.current) {
+        // Put the view at the DOM end before paint. A deferred scroll to the list's measured
+        // end could undo that write if some of the transcript is still unmeasured.
+        dropPendingListScroll(timeline.current);
+        layoutScroll(node, () => { node.scrollTop = node.scrollHeight; });
+        followed(node.scrollTop);
       }
       measureEndRef.current();
     });
     observer.observe(node);
     if (node.firstElementChild !== null) observer.observe(node.firstElementChild);
-    // The list can mount/position its rows after the parent's layout without resizing a
-    // short scroll container. Those commits, including retry recovery, also prove geometry.
     const content = new MutationObserver(() => measureEndRef.current());
     content.observe(node, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["style"] });
     return () => { observer.disconnect(); content.disconnect(); };
-  }, [state.source, ChatTimeline]);
+  }, [state.source, ChatTimeline, followed]);
   // One of the app's faces arrived (font-display: swap; a unicode-range chunk on the first Korean
   // answer): the conversation rewraps with no width, size or family string changed, so the
   // observer above takes it for one that only grew taller. A reader at the end stays at the end.
   const faces = useFacesArrived();
   useLayoutEffect(() => {
     const node = scroller.current;
-    if (node !== null && stickToBottom.current) {
-      if (timeline.current) timeline.current.scrollToEnd({ animated: false });
-      else node.scrollTo({ top: node.scrollHeight, behavior: "instant" });
+    if (node !== null && stickToBottom.current && !selecting.current) {
+      if (timeline.current) timeline.current.scrollToEnd({ animated: false, layoutScroll: true });
+      else layoutScroll(node, () => node.scrollTo({ top: node.scrollHeight, behavior: "instant" }));
     }
   }, [faces]);
-  // a tap or a drag down the transcript puts a phone's keyboard away to read (lib/keyboard.ts)
   useEffect(() => {
     const node = scroller.current;
     return node === null ? undefined : dismissKeyboardOn(node);
@@ -1596,26 +1113,29 @@ export const ChatView = memo(function ChatView({ paneId, presentationKey, finish
     if (!visible) return;
     let pointer: { x: number; y: number } | null = null;
     let touchY: number | undefined;
+    // Upward wheel and touch gestures cancel queued following before the scroll event (#2594).
+    // Paging keys record their direction; the scroll event confirms they moved the transcript.
     const mark = (event: Event): void => {
       const node = scroller.current;
       if (event instanceof KeyboardEvent) {
         if (!active || event.isComposing || event.keyCode === 229) return;
-        if (event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable]")) return;
-        if (event.key === "ArrowUp" || event.key === "PageUp" || event.key === "Home" || (event.key === " " && event.shiftKey)) scrollInputAt.current = performance.now();
+        if (event.target instanceof Element) {
+          if (event.target.closest("input, textarea, select, [contenteditable]")) return;
+          // Space activates the focused control, including a retry of the pending restore.
+          if (event.key === " " && event.target.closest("button, summary, [role='button'], [role='tab']")) return;
+        }
+        if (event.key === "ArrowUp" || event.key === "PageUp" || event.key === "Home" || (event.key === " " && event.shiftKey)) markScrollInput(-1);
+        else if (event.key === "ArrowDown" || event.key === "PageDown" || event.key === "End" || event.key === " ") markScrollInput(1);
         return;
       }
       if (event instanceof PointerEvent && (event.type === "pointerup" || event.type === "pointercancel")) {
-        // A thumb let go away from where it was pressed was dragged: the reader moved it, however
-        // long it rested first. One let go where it went down only rested while the layout moved the
-        // transcript. A scroll still on its way counts from now; one already shown stops following now.
         const press = scrollbarPress.current;
+        if (event.type === "pointercancel") scrollbarInputAt.current = -Infinity;
         const dragged = press !== null && event.type === "pointerup" && event.clientY !== press.y;
         if (node !== null && node.scrollTop < lastScrollTop.current) {
-          scrollInputAt.current = Math.max(scrollInputAt.current, dragged ? performance.now() : pointerDragAt.current);
-          // the reader dragged the thumb away: a local send already on its way no longer takes them to the end
+          scrollUpInputAt.current = Math.max(scrollUpInputAt.current, dragged ? performance.now() : pointerDragAt.current);
           if (dragged) navigated();
         } else if (node !== null && dragged && press.movedUp && node.scrollHeight - node.clientHeight - node.scrollTop > READER_ALLOWANCE_PX) {
-          // however far the drag went, and whether or not the layout allowance already stopped following
           navigated();
           if (stickToBottom.current) {
             pagingAway.current = true;
@@ -1627,33 +1147,35 @@ export const ChatView = memo(function ChatView({ paneId, presentationKey, finish
       }
       // a press released where this page saw no pointerup has no button down by the next pointer
       // event, and a new press is a new gesture
-      if (event instanceof PointerEvent && (event.type === "pointerdown" || event.buttons === 0)) scrollbarPress.current = null;
+      if (event instanceof PointerEvent && (event.type === "pointerdown" || (event.buttons === 0 && scrollbarPress.current !== null))) {
+        scrollbarPress.current = null;
+        scrollbarInputAt.current = -Infinity;
+      }
       if (node === null || !(event.target instanceof Node) || !node.contains(event.target)) return;
-      if (event instanceof WheelEvent && event.deltaY < 0) scrollInputAt.current = performance.now();
+      if (event instanceof WheelEvent && event.deltaY !== 0) scrollGesture(event.deltaY < 0 ? -1 : 1);
       if (event instanceof PointerEvent) {
         if (event.type === "pointerdown") {
           pointer = { x: event.clientX, y: event.clientY };
           pointerDragAt.current = -Infinity;
-          // A scrollbar press may scroll before the browser delivers any pointermove.
-          if (event.target === node && event.clientX >= node.getBoundingClientRect().left + node.clientWidth) {
-            pointerDragAt.current = performance.now();
-            scrollbarPress.current = event.button === 0 ? { y: event.clientY, movedUp: false } : null;
+          // Track and arrow presses can scroll in either direction, even after pointerup.
+          if (event.button === 0 && event.target === node && event.clientX >= node.getBoundingClientRect().left + node.clientWidth) {
+            restoring.current = null;
+            scrollbarInputAt.current = performance.now();
+            scrollbarPress.current = { y: event.clientY, movedUp: false };
           }
         }
         else if (pointer !== null && event.buttons !== 0 && (event.clientX !== pointer.x || event.clientY !== pointer.y)) pointerDragAt.current = performance.now();
       }
       if ((event.type === "touchstart" || event.type === "touchmove") && event instanceof TouchEvent) {
         const y = event.touches[0]?.clientY;
-        if (event.type === "touchmove" && y !== undefined && touchY !== undefined && y > touchY) scrollInputAt.current = performance.now();
+        if (event.type === "touchmove" && y !== undefined && touchY !== undefined && y !== touchY) scrollGesture(y > touchY ? -1 : 1);
         touchY = y;
       }
     };
     const options = { capture: true, passive: true } as const;
     const types = ["wheel", "touchstart", "touchmove", "pointerdown", "pointermove", "pointerup", "pointercancel", "keydown"] as const;
     for (const type of types) document.addEventListener(type, mark, options);
-    // a press whose release this page may not see: the window lost focus, the page was hidden, or the
-    // chat was hidden or left
-    const letGo = (): void => { scrollbarPress.current = null; };
+    const letGo = (): void => { scrollbarPress.current = null; scrollbarInputAt.current = -Infinity; };
     const hidden = (): void => { if (document.visibilityState === "hidden") letGo(); };
     window.addEventListener("blur", letGo);
     document.addEventListener("visibilitychange", hidden);
@@ -1663,92 +1185,114 @@ export const ChatView = memo(function ChatView({ paneId, presentationKey, finish
       document.removeEventListener("visibilitychange", hidden);
       letGo();
     };
-  }, [active, visible]);
-  const onScroll = (): void => {
+  }, [active, visible, markScrollInput, scrollGesture]);
+  const onScroll = (listCorrected = false): void => {
     const node = scroller.current;
-    if (node === null) return;
+    if (node === null || !visible || (restoring.current !== null && state.source === "conversation")) return;
     const distanceFromBottom = node.scrollHeight - node.clientHeight - node.scrollTop;
-    const scrollingDown = node.scrollTop > lastScrollTop.current;
-    const scrollingUp = node.scrollTop < lastScrollTop.current;
+    const movedBy = node.scrollTop - lastScrollTop.current;
+    const scrollingDown = movedBy > 0;
+    const scrollingUp = movedBy < 0;
     lastScrollTop.current = node.scrollTop;
-    // A pointer press alone is not intent: a drag must also move the transcript up. A held scrollbar
-    // thumb's move is decided when it is let go (the pointerup above): while it rests, the layout
-    // may move the transcript too.
-    if (scrollingUp) {
-      if (scrollbarPress.current !== null) scrollbarPress.current.movedUp = true;
-      scrollInputAt.current = Math.max(scrollInputAt.current, pointerDragAt.current);
+    const geometry = lastScrollGeometry.current;
+    lastScrollGeometry.current = { node, height: node.scrollHeight, viewport: node.clientHeight };
+    const shrank = geometry?.node === node
+      && (geometry.height - node.scrollHeight > READER_ALLOWANCE_PX || node.clientHeight < geometry.viewport);
+    if (scrollingUp && scrollbarPress.current !== null) scrollbarPress.current.movedUp = true;
+    const directionalInput = scrollingDown ? scrollDownInputAt : scrollUpInputAt;
+    if (scrollingUp || scrollingDown) {
+      directionalInput.current = Math.max(directionalInput.current, pointerDragAt.current, scrollbarInputAt.current);
+      scrollbarInputAt.current = -Infinity;
+      scrollInputRead.current = Math.max(scrollInputRead.current, directionalInput.current);
     }
-    // An upward move right after upward input is reading intent beyond endpoint rounding; one without
-    // it (a growing composer shrinking the viewport before the bottom correction) keeps following
-    // within the layout allowance. The end presentation stays exact in measureEnd.
-    const byReader = performance.now() - scrollInputAt.current < SCROLL_INPUT_MS;
+    const byReader = performance.now() - directionalInput.current < SCROLL_INPUT_MS;
     const allowance = byReader ? READER_ALLOWANCE_PX : LAYOUT_ALLOWANCE_PX;
-    if (scrollingUp && byReader) navigated();
-    // Reaching the rounded endpoint clears reading intent unless still paging upward.
+    // On first open the list can scroll down to the old end before the transcript grows.
+    const stoppedShort = scrollingDown && timeline.current !== null;
+    // A held selection can be trimmed by a pixel even when the rounded transcript height is unchanged.
+    const selectionTrimmed = selecting.current && -movedBy <= READER_ALLOWANCE_PX;
+    const layoutMoved = !byReader && (listCorrected || stoppedShort || (scrollingUp && (shrank || selectionTrimmed)));
+    const readingUp = scrollingUp && (byReader || (!layoutMoved && distanceFromBottom > LAYOUT_ALLOWANCE_PX));
+    if (readingUp) navigated();
     if ((!pagingAway.current || scrollingDown) && distanceFromBottom <= 1) pagingAway.current = false;
-    if (scrollingUp && distanceFromBottom > allowance && stickToBottom.current) {
+    if (readingUp && distanceFromBottom > allowance && stickToBottom.current && !pagingAway.current) {
       pagingAway.current = true;
       dropPendingListScroll(timeline.current);
     }
-    // A downward automatic scroll may arrive before the next measured layout.
-    // Only upward movement can turn an existing follow intent into reading intent.
-    if (!stickToBottom.current || scrollingUp || pagingAway.current) {
-      stickToBottom.current = !pagingAway.current && distanceFromBottom <= allowance;
+    // A held scrollbar thumb may not send any pointermove: let pointerup resolve that gesture
+    // before correcting the view.
+    if (layoutMoved && stickToBottom.current && !pagingAway.current && !manualLayout.current && !selecting.current
+      && scrollbarPress.current === null && distanceFromBottom > READER_ALLOWANCE_PX) {
+      if (!listEndPadded(node)) {
+        layoutScroll(node, () => { node.scrollTop = node.scrollHeight; });
+        followed(node.scrollTop);
+      }
+      else if (scrollingUp && distanceFromBottom > LAYOUT_ALLOWANCE_PX) timeline.current?.scrollToEnd({ animated: false, layoutScroll: true });
+    }
+    if (!stickToBottom.current || readingUp || pagingAway.current) {
+      const following = !pagingAway.current && distanceFromBottom <= allowance;
+      if (following && !stickToBottom.current) manualLayout.current = false;
+      stickToBottom.current = following;
     }
     setAway(!stickToBottom.current);
     measureEnd();
-    if (loaded && restoring.current === null && state.source === "conversation") rememberPlace(node);
+    if (stopRestore.current !== null) return;
+    if (loaded && state.source === "conversation") rememberPlace(node);
     if (node.scrollTop < LOAD_OLDER_PX && olderState === "idle") void loadOlder();
   };
   onScrollRef.current = onScroll;
-  // the turn at the top of the view and its offset there, or the end while the reader follows it
   const rememberPlace = (node: HTMLDivElement): void => {
     if (stickToBottom.current) {
-      // End restoration ignores row anchors; only readers away from it need geometry.
       rememberChatPosition(paneStorageId(machineId, paneId), {
         historyId: history.current ?? null, turn: "", offset: 0, atEnd: true,
       });
       return;
     }
-    const top = node.getBoundingClientRect().top;
+    const { top, bottom } = node.getBoundingClientRect();
     let first: { key: string; top: number } | null = null;
     for (const row of node.querySelectorAll<HTMLElement>("[data-chat-row]")) {
       const rect = row.getBoundingClientRect();
-      if (rect.bottom > top && (first === null || rect.top < first.top)) first = { key: row.dataset.chatRow ?? "", top: rect.top };
+      if (rect.bottom > top && rect.top < bottom && (first === null || rect.top < first.top)) first = { key: row.dataset.chatRow ?? "", top: rect.top };
     }
     const row = first === null ? undefined : timelineRows.find((candidate) => candidate.key === first.key);
+    if (row === undefined || first === null) return;
     rememberChatPosition(paneStorageId(machineId, paneId), {
       historyId: history.current ?? null,
-      turn: row === undefined ? "" : row.turn === null ? `outcome|${row.outcome.id}` : chatTurnAnchor(row.turn),
-      offset: first === null ? 0 : first.top - top,
-      atEnd: row === undefined,
+      turn: row.turn === null ? `outcome|${row.outcome.id}` : chatTurnAnchor(row.turn),
+      offset: first.top - top,
+      atEnd: false,
     });
   };
-  const scrollToBottom = (): void => {
+  const readOpened = useCallback((): void => {
+    navigationRef.current += 1;
+    restoring.current = null;
+    if (!stickToBottom.current) return;
+    pagingAway.current = true; stickToBottom.current = false; openedAway.current = true;
+    dropPendingListScroll(timeline.current);
+    const node = scroller.current;
+    if (node !== null) node.scrollTo({ top: node.scrollTop, behavior: "instant" });
+    setAway(true);
+  }, [navigationRef]);
+  const scrollToBottom = (source: "reader" | "layout"): void => {
     const node = scroller.current;
     if (node === null) return;
-    // Away/new-message state clears in measureEnd once the end is really on screen (#1342).
+    restoring.current = null;
+    stopRestore.current?.();
     pagingAway.current = false; stickToBottom.current = true;
-    // A lens change can unmount us before the deferred list scroll emits its first event.
+    manualLayout.current = false;
     rememberPlace(node);
-    if (timeline.current) timeline.current.scrollToEnd({ animated: false });
+    if (timeline.current) timeline.current.scrollToEnd({ animated: false, layoutScroll: source === "layout" });
     else node.scrollTo({ top: node.scrollHeight, behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
     measureEnd();
   };
-  // This browser's own message, taken by the bridge at once: the reader goes back to the end and
-  // follows the turn there as it is written, unless they navigated after it went out. Each key is
-  // taken once; an upward scroll before the turn shows ends the follow as it always does.
   useLayoutEffect(() => {
     if (localSend === undefined || seenLocalSend.current === localSend.key) return;
     seenLocalSend.current = localSend.key;
-    if (localSend.navigationGeneration === navigationRef.current) scrollToBottom();
+    if (localSend.navigationGeneration === navigationRef.current) scrollToBottom("layout");
   }, [localSend]);
-  // leaving the pane (a retained pane stays mounted off-tab) or the chat lens is navigation: a
-  // receipt still on its way follows nothing
   useEffect(() => { if (!paneVisible) navigationRef.current += 1; }, [paneVisible, navigationRef]);
   useEffect(() => () => { navigationRef.current += 1; }, [navigationRef]);
   useLayoutEffect(() => {
-    // under a peek the page keys and the shortcuts page the terminal (TerminalViewportTools)
     if (!pageScroll || covered) return;
     const scroll = (direction: -1 | 1) => {
       const node = scroller.current;
@@ -1760,68 +1304,95 @@ export const ChatView = memo(function ChatView({ paneId, presentationKey, finish
       const distance = pageScrollDistance(node.clientHeight, rowHeight, PAGE_OVERLAP_ROWS);
       const before = node.scrollTop;
       node.scrollTo({ top: before + direction * distance, behavior: "instant" });
-      // paging back is navigation; paging toward the end keeps a follow on its way, as a wheel down does
-      if (direction < 0 && node.scrollTop !== before) navigated();
-      // A physical end may still report a positive subpixel gap, even with no movement.
-      if (direction > 0 && node.scrollHeight - node.clientHeight - node.scrollTop <= 1) {
-        pagingAway.current = false;
-        onScroll();
-        return;
-      }
-      // At the loaded top, PageUp still asks for the earlier page the scroll position cannot reach.
-      if (node.scrollTop === before) { if (direction < 0) onScroll(); return; }
-      lastScrollTop.current = before;
-      if (direction < 0) {
+      const moved = node.scrollTop !== before;
+      const gap = node.scrollHeight - node.clientHeight - node.scrollTop;
+      // PageUp may already be clamped at the start, with the scroll that got there still undelivered.
+      const pageUp = direction < 0 && (moved || (stickToBottom.current && gap > READER_ALLOWANCE_PX));
+      if (moved || (pageUp && before < lastScrollTop.current)) markScrollInput(direction);
+      if (pageUp) {
         pagingAway.current = true;
-        // A minimap tick and a restored place scroll through the list, which drops a follow
-        // still waiting there; this native page scroll does not, so drop it here, or it lands after.
         dropPendingListScroll(timeline.current);
       }
-      // Apply the intent before output or a deferred scroll event can restore following.
+      if (moved) lastScrollTop.current = before;
+      // A physical end may still report a positive subpixel gap, even with no movement.
+      if (direction > 0 && gap <= READER_ALLOWANCE_PX) pagingAway.current = false;
       onScroll();
     };
     pageScroll.current = scroll;
     return () => { if (pageScroll.current === scroll) pageScroll.current = null; };
   });
-  const turns = useMemo(() => older.length > 0 ? [...older, ...state.turns] : state.turns, [older, state.turns]);
-  // A cancelled send back in the agent's input box is no sent turn: the transcript still holds it
-  // (empty, blank, held and onRead keep the turns as read), but the rendered list drops it while
-  // the last turn is that very send — matching the terminal, which shows it only as typed text.
-  const shownTurns = useMemo(() => {
-    const last = turns[turns.length - 1];
-    if (restored === null || last?.role !== "user") return turns;
-    const sent = last.parts.filter((part): part is Extract<ConversationPart, { kind: "text" }> => part.kind === "text").map((part) => part.text).join("\n");
-    return sameMessage(sent, restored) ? turns.slice(0, -1) : turns;
-  }, [turns, restored]);
+  const stopped = useMemo(() => stoppedTurn(turns, restored), [turns, restored]);
+  if (stopped !== null) lastStopped.current = stopped;
+  const goneOut = goingCancel !== null && !pendingRows.some((row) => row.id === goingCancel.id && row.state !== "sending");
+  const hiddenTurn = stopped ?? (endsWithTurn(turns, cancelledAtSend) ? cancelledAtSend : null)
+    ?? (goneOut && endsWithTurn(turns, goingCancel.turn) ? goingCancel.turn : null);
+  const hiddenSend = restored ?? hiddenTurn?.text ?? null;
+  const shownTurns = useMemo(() => hiddenTurn !== null ? turns.slice(0, -1) : turns, [turns, hiddenTurn]);
   heldPage.current = state.turns;
   const finishedBeforeSend = sentOver !== null && sentOver.page === state.turns ? sentOver.turn : null;
   const lastShownTurn = state.source === "conversation" ? shownTurns.at(-1) : undefined;
+  const stats = useMemo(() => loaded && state.source === "conversation" ? sessionStats(shownTurns, olderCursor === null, transcriptBytes) : null,
+    [loaded, state.source, shownTurns, olderCursor, transcriptBytes]);
+  const statsView = useRef(Symbol("chat view")).current;
+  useEffect(() => { publishSessionStats(machineId, paneId, statsView, stats); }, [machineId, paneId, statsView, stats]);
+  useEffect(() => () => publishSessionStats(machineId, paneId, statsView, null), [machineId, paneId, statsView]);
+  // Claude Code's activity is herdr's status, which can rest before a read holds the turn's answer:
+  // the turn stays at work until one does. Before paint, so no frame shows it ended with no answer.
+  const answerEdge = useRef<{ pane: string; status: AgentStatus | undefined }>({ pane: paneId, status: agentStatus });
+  useLayoutEffect(() => {
+    const seen = answerEdge.current;
+    answerEdge.current = { pane: paneId, status: agentStatus };
+    if (seen.pane !== paneId || seen.status !== "working" || (agentStatus !== "idle" && agentStatus !== "done")) return;
+    if (state.conversationSource !== "claude-transcript" || state.activity !== undefined || lastShownTurn === undefined) return;
+    if (lastShownTurn.role === "assistant" && endedOnAnswer(lastShownTurn)) return;
+    setAnswerWait({ pane: paneId, page: state.turns });
+  }, [paneId, agentStatus]);
+  const awaitedPage = awaitingAnswer ? state.turns : null;
+  useEffect(() => {
+    if (answerWait === null) return;
+    const timer = window.setTimeout(() => setAnswerWait(null), ANSWER_READ_WAIT_MS);
+    return () => window.clearTimeout(timer);
+  }, [answerWait, awaitedPage]);
   const lastSplit = lastShownTurn !== undefined && isLiveWorkTurn(lastShownTurn, true, workStatus, finishedBeforeSend) ? splitTurn(lastShownTurn.parts) : null;
-  // the last turn runs and already says the agent works: its work block, or the head standing in
-  // for one while it has no answer yet
   const workBlockLive = lastSplit !== null && (visibleWorkParts(lastSplit.work, settings.showThinking).length > 0 || lastSplit.answer.length === 0);
-  // a running turn with words and no work rows: the activity is a line under its words, as before
   const answerOnlyLive = lastSplit !== null && !workBlockLive;
-  const empty = state.source === "conversation" ? turns.length === 0 : agent === null && state.messages.length === 0;
-  const blank = !ended && chatIsBlank({ loaded, failed: error !== null, transcript: state.source === "conversation", turns: turns.length, older: typeof olderCursor === "string", abandoned: abandoned?.count ?? 0, prompt: prompt !== null, agent });
-  // the scrollback standing in says nothing of the conversation: it has no history to compare
+  const answeredRow = lastShownTurn?.role === "assistant" && endedOnAnswer(lastShownTurn) ? slots.current.rows[shownTurns.length - 1]?.key ?? null : null;
+  const restedUnder = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if ((workStatus === "idle" || workStatus === "done") && answeredRow !== null) restedUnder.current = answeredRow;
+  }, [workStatus, answeredRow]);
+  const afterAnswer = workStatus === "working" && lastShownTurn !== finishedBeforeSend && answeredRow !== null;
+  const answerTurn = afterAnswer && restedUnder.current === answeredRow ? answeredRow : null;
+  const [lagOutFor, setLagOutFor] = useState<string | null>(null);
+  useEffect(() => {
+    if (answerTurn === null) { setLagOutFor(null); return; }
+    const timer = window.setTimeout(() => setLagOutFor(answerTurn), ANSWER_STATUS_LAG_MS);
+    return () => window.clearTimeout(timer);
+  }, [answerTurn, paneId]);
+  const answerLagOut = answerTurn !== null && lagOutFor === answerTurn;
+  const activityReserved = afterAnswer && !answerLagOut;
+  const activityClass = activityReserved ? "chat-activity-reserved" : "chat-activity";
+  const empty = state.source === "conversation" ? turns.length === 0 : agent === null && (state.scrollback ?? "").trim() === "";
   const known = loaded && error === null && !ended && state.source === "conversation";
   const held = turns.length + (abandoned?.count ?? 0);
-  // before paint: the greeting replaces the line below in the same frame, not one after it
   useLayoutEffect(() => {
     onRead?.(paneId, known ? { blank, turns: held, history: historyId } : null);
   }, [onRead, paneId, known, blank, held, historyId]);
-  // the chat left the screen (another lens): nothing is known of it until it is read again
   useLayoutEffect(() => () => onRead?.(paneId, null), [onRead, paneId]);
 
   const rowSlots = slots.current.rows;
   const timelineScope = JSON.stringify(slots.current.scope);
-  // another pane or PC: its pictures are not this one's
   useEffect(() => setViewer(null), [timelineScope]);
   const rowMemories = useMemo(() => new Map<string, ChatRowMemory>(), [timelineScope]);
-  // the turns with the commands sent from here: a chip on the turn that records one, a provisional
-  // sent row for one no turn records (yet), placed by send time (lib/outcomeChip.ts)
-  const withOutcomes = useMemo(() => outcomeRows(shownTurns, outcomes, { restored, beginningLoaded: olderCursor === null }), [shownTurns, outcomes, restored, olderCursor]);
+  const shownOutcomes = useMemo(() => {
+    if (historyMove === null || historyMove.history !== historyId) return outcomes;
+    if (moveMade.current === null) {
+      moveMade.current = moveCommand(outcomes, historyMove);
+      if (moveMade.current !== null) enteredMoves.current?.add(moveMade.current.id);
+    }
+    return afterMove(outcomes, historyMove, moveMade.current, shownTurns);
+  }, [outcomes, historyMove, historyId, shownTurns]);
+  const withOutcomes = useMemo(() => outcomeRows(shownTurns, shownOutcomes, { restored: hiddenSend, beginningLoaded: olderCursor === null }), [shownTurns, shownOutcomes, hiddenSend, olderCursor]);
   const timelineRows = useMemo((): ChatRow[] => {
     const rows = withOutcomes.map((row): ChatRow => {
       if (row.kind === "sent") return { key: `outcome:${row.outcome.id}`, turn: null, outcome: row.outcome, beforeUser: false };
@@ -1829,27 +1400,18 @@ export const ChatView = memo(function ChatView({ paneId, presentationKey, finish
       if (!slot) throw new Error("A loaded chat turn has no row identity");
       return { key: slot.key, turn: shownTurns[row.index]!, index: row.index, outcome: row.outcome, beforeUser: false };
     });
-    // a sent row opens an exchange as a user turn does
     return rows.map((row, index) => {
       const next = rows[index + 1];
       return { ...row, beforeUser: row.turn?.role === "assistant" && next !== undefined && (next.turn === null || next.turn.role === "user") };
     });
   }, [withOutcomes, shownTurns, rowSlots]);
-  // Back in a pane the reader left away from the end: the first answer read puts the turn they
-  // were on back where it sat, before paint. The list's index scroll starts from estimated heights,
-  // so the row is brought to its offset once measured, for a few frames at most; any scroll of the
-  // reader's own, or an earlier page loaded above (the prepend anchor), takes over at once.
-  useLayoutEffect(() => {
-    const saved = restoring.current;
-    if (saved === null || !loaded || error !== null || state.source !== "conversation") return;
-    restoring.current = null;
-    const index = chatRestoreIndex(saved, history.current ?? null, timelineRows.map((row) => row.turn === null ? `outcome|${row.outcome.id}` : chatTurnAnchor(row.turn)));
-    const list = timeline.current, node = scroller.current;
-    if (index === null || list === null || node === null) return;
+  const placeRow = (list: LegendListRef, node: HTMLDivElement, position: { readonly index: number; readonly offset: number; readonly layoutScroll?: boolean }): void => {
+    const { index, offset, layoutScroll } = position;
+    stopRestore.current?.();
     const key = timelineRows[index]!.key;
     pagingAway.current = true; stickToBottom.current = false; setAway(true);
     navigated();
-    void list.scrollToIndex({ index, viewPosition: 0, viewOffset: saved.offset, animated: false });
+    void list.scrollToIndex({ index, viewPosition: 0, viewOffset: offset, animated: false, layoutScroll });
     const olderAt = olderCount.current;
     let frame = 0, frames = 0, stable = 0;
     const stop = (): void => {
@@ -1862,9 +1424,9 @@ export const ChatView = memo(function ChatView({ paneId, presentationKey, finish
       if (++frames > 30 || timeline.current !== list || olderCount.current !== olderAt || prependAnchor.current !== null) { stop(); return; }
       const row = node.querySelector<HTMLElement>(`[data-chat-row="${CSS.escape(key)}"]`);
       if (row !== null) {
-        const delta = row.getBoundingClientRect().top - node.getBoundingClientRect().top - saved.offset;
-        if (Math.abs(delta) > 1) { stable = 0; void list.scrollToOffset({ offset: node.scrollTop + delta, animated: false }); }
-        else if (++stable >= 2) { stop(); return; }
+        const delta = row.getBoundingClientRect().top - node.getBoundingClientRect().top - offset;
+        if (Math.abs(delta) > 1) { stable = 0; void list.scrollToOffset({ offset: node.scrollTop + delta, animated: false, layoutScroll: true }); }
+        else if (++stable >= 2) { stop(); rememberPlace(node); return; }
       }
       frame = requestAnimationFrame(settle);
     };
@@ -1872,26 +1434,129 @@ export const ChatView = memo(function ChatView({ paneId, presentationKey, finish
     document.addEventListener("keydown", stop, true);
     stopRestore.current = stop;
     frame = requestAnimationFrame(settle);
-  }, [loaded, error, state.source, timelineRows]);
-  // Covers first layout, restored short chats and a fresh read that changes no scroll offset.
+  };
+  // A retained pane can scroll during its hidden layout. Only a visible chat supplies a place.
+  useLayoutEffect(() => {
+    if (visible) return;
+    stopRestore.current?.();
+    // a restore on its way keeps going; a chat at its end (reached without a scroll too, when the whole
+    // transcript came to fit) or with no transcript has no place to come back to
+    if (restoring.current !== null || stickToBottom.current || state.source !== "conversation") return;
+    const saved = readChatPosition(paneStorageId(machineId, paneId));
+    restoring.current = saved?.atEnd === false ? saved : null;
+    restorePages.current = 0;
+  }, [visible, machineId, paneId]);
+  // Where a kept row missing from the loaded rows can still come from: outcome rows come with the prompt
+  // state, turns with earlier pages, until the loaded turns reach back past the row's time.
+  const restoreReach = (saved: ChatPosition): "wait" | "older" | "gone" => {
+    const outcome = saved.turn.startsWith("outcome|");
+    if (outcome && (pollPrompt || !connected) && !outcomesRead) return "wait";
+    const at = outcome ? outcomes.find((item) => `outcome|${item.id}` === saved.turn)?.created_at : saved.turn.split("|")[1];
+    if ((outcome && at === undefined) || typeof olderCursor !== "string") return "gone";
+    const time = Date.parse(at ?? "");
+    const first = Date.parse(shownTurns.find((turn) => turn.ts !== undefined)?.ts ?? "");
+    if (Number.isFinite(time)) return Number.isFinite(first) && first < time ? "gone" : "older";
+    return restorePages.current < RESTORE_PAGES ? "older" : "gone";
+  };
+  useLayoutEffect(() => {
+    const saved = restoring.current;
+    if (saved === null || !visible || !loaded || error !== null || state.source !== "conversation") return;
+    const list = timeline.current, node = scroller.current;
+    if (node === null || list === null) return;
+    if (saved.historyId !== (history.current ?? null)) {
+      scrollToBottom("layout");
+      return;
+    }
+    const index = chatRestoreIndex(saved, history.current ?? null, timelineRows.map((row) => row.turn === null ? `outcome|${row.outcome.id}` : chatTurnAnchor(row.turn)));
+    if (index !== null) {
+      restoring.current = null;
+      placeRow(list, node, { index, offset: saved.offset, layoutScroll: true });
+    } else if (restoreReach(saved) !== "gone") {
+      // Remounts initially have only the newest page. Keep the place until its row is loaded.
+      dropPendingListScroll(list);
+      pagingAway.current = true; stickToBottom.current = false; setAway(true);
+    } else scrollToBottom("layout");
+  }, [visible, loaded, error, state.source, timelineRows, olderCursor, outcomesRead, pollPrompt, connected]);
+  useEffect(() => {
+    const saved = restoring.current;
+    if (!visible || !loaded || error !== null || state.source !== "conversation" || saved === null || olderState !== "idle" || restoreReach(saved) !== "older") return;
+    restorePages.current += 1;
+    void loadOlder();
+  }, [visible, loaded, error, state.source, olderState, olderCursor, loadOlder, outcomes, outcomesRead, pollPrompt, connected]);
+  useLayoutEffect(() => {
+    const pick = revealing.current;
+    const list = timeline.current, node = scroller.current;
+    if (pick === null) return;
+    revealing.current = null;
+    if (list === null || node === null) { pick.done("failed"); return; }
+    const index = pickedTurn(timelineRows.map((row) => row.turn), pick.match);
+    if (typeof index !== "number") { pick.done("missing"); return; }
+    placeRow(list, node, { index, offset: 0 });
+    const { turn, key } = timelineRows[index]!;
+    const folded = turn !== null ? foldedRequestsMatch(turn, pick.match.match) : null;
+    if (folded !== null) {
+      chatRowMemory(rowMemories, key).toggles.set(`failed:${folded}`, true);
+      const row = node.querySelector<HTMLDetailsElement>(`[data-chat-row="${CSS.escape(key)}"] details[data-failed-requests="${folded}"]`);
+      if (row !== null) row.open = true;
+    }
+    if (turn !== null && turn.role === "user" && shouldFoldUserMessage(userText(turn))) {
+      chatRowMemory(rowMemories, key).toggles.set("fold", true);
+      node.querySelector<HTMLButtonElement>(`[data-chat-row="${CSS.escape(key)}"] .chat-bubble.is-capped .chat-bubble-fold`)?.click();
+      const words = pick.match.match;
+      requestAnimationFrame(() => {
+        if (timeline.current !== list) return;
+        const row = node.querySelector<HTMLElement>(`[data-chat-row="${CSS.escape(key)}"]`);
+        const at = row === null ? null : matchTop(row, words);
+        if (at !== null && at > node.clientHeight / 3) placeRow(list, node, { index, offset: Math.round(node.clientHeight / 3 - at) });
+      });
+    }
+    pick.done("shown");
+  }, [timelineRows, revealTick]);
+  const revealTurn = async (match: ConversationSearchMatch): Promise<RevealResult> => {
+    restoring.current = null;
+    stopRestore.current?.();
+    const reveal = (): Promise<RevealResult> => new Promise((done) => {
+      revealing.current?.done("missing");
+      revealing.current = { match, done };
+      setRevealTick((tick) => tick + 1);
+    });
+    let read: readonly ConversationTurn[] = shownTurns;
+    const generation = olderGeneration.current;
+    const revealNewest = async (): Promise<RevealResult> => {
+      await conversationRefresh.refreshed();
+      if (olderGeneration.current !== generation) return "missing";
+      return newestFailed.current ? "failed" : reveal();
+    };
+    if (pickAhead(read, match)) return revealNewest();
+    if (pickSettled(read, match)) return reveal();
+    for (let before = olderCursor; typeof before === "string";) {
+      const page = await loadOlder({ before, prompts: LARGEST_PAGE });
+      if (olderGeneration.current !== generation) return "missing";
+      if (page === null) return "failed";
+      read = [...page.turns, ...read];
+      if (pickAhead(read, match)) return revealNewest();
+      if (pickSettled(read, match)) return reveal();
+      before = page.cursor;
+    }
+    return match.row !== undefined ? revealNewest() : reveal();
+  };
   useLayoutEffect(() => { measureEnd(); });
   useEffect(() => () => stopRestore.current?.(), []);
-  // the minimap's ticks name list rows: a sent row before a turn moves the turn's row down
   const minimap = useMemo(() => {
     const rowOfTurn = new Map(timelineRows.flatMap((row, index) => row.turn === null ? [] : [[row.index, index] as const]));
     return minimapTurns(shownTurns).map((tick) => ({ ...tick, row: rowOfTurn.get(tick.row) ?? tick.row }));
   }, [shownTurns, timelineRows]);
   const rowKeys = useMemo(() => timelineRows.map((row) => row.key), [timelineRows]);
-  // a tick takes the reader to its turn: reading there, follow left off
   const jumpToTurn = useCallback((index: number) => {
+    restoring.current = null;
+    stopRestore.current?.();
     pagingAway.current = true; stickToBottom.current = false; setAway(true);
     navigationRef.current += 1;
     void timeline.current?.scrollToIndex({ index, animated: false, viewPosition: 0 });
   }, [navigationRef]);
-  // the rail scrolls the chat from outside it, where the input listeners do not see the wheel
-  const minimapWheel = useCallback((deltaY: number) => { if (deltaY < 0) scrollInputAt.current = performance.now(); }, []);
-  // a chip's action: the card's first control (the card is drawn into the dock, outside the
-  // transcript), or the terminal lens where the command's screen is
+  const minimapWheel = useCallback((deltaY: number) => {
+    if (deltaY !== 0) scrollGesture(deltaY < 0 ? -1 : 1);
+  }, [scrollGesture]);
   const focusPrompt = useCallback(() => {
     const card = promptDock?.querySelector<HTMLElement>(".prompt-card");
     if (!card) return;
@@ -1899,10 +1564,6 @@ export const ChatView = memo(function ChatView({ paneId, presentationKey, finish
     control?.focus();
   }, [promptDock]);
   const promptUp = prompt !== null;
-  // A peek that comes back by itself (lib/terminalPeek.ts): once a prompt read lists the send's own
-  // outcome its time is kept (the bridge lists an outcome for a while only), and a local-command
-  // notice the agent wrote after it says the command's screen closed (read in every loaded turn: a
-  // burst of later turns can move it out of the newest page)
   const peekSentAt = useRef<{ peek: TerminalPeek; at: string } | null>(null);
   useEffect(() => {
     if (peek === null || onCommandScreenClosed === undefined) return;
@@ -1914,20 +1575,17 @@ export const ChatView = memo(function ChatView({ paneId, presentationKey, finish
     }
     if (commandScreenClosed(peek, agent, at, turns)) onCommandScreenClosed(peek);
   }, [peek, outcomes, turns, agent, onCommandScreenClosed]);
+  const openTerminal = useMemo(() => onOpenTerminal ? () => onOpenTerminal("") : undefined, [onOpenTerminal]);
   const outcomeActions = useMemo((): OutcomeActions => ({ answer: promptUp ? focusPrompt : null, terminal: onOpenTerminal ?? null, commands }), [promptUp, focusPrompt, onOpenTerminal, commands]);
-  // Nothing is typed: drafts and the agent's own rewind remain in the terminal.
-  const offered = rewindOffer({ agent, interactive, connected, ended, conversation: state.source === "conversation" });
-  const rewindInTerminal = offered === "terminal" ? onRewindInTerminal ?? null : null;
   const renderTurn = useCallback((row: ChatRow) => {
     if (row.turn === null) return <OutcomeRow outcome={row.outcome} actions={outcomeActions} skills={skillMatcher} />;
     const { turn } = row;
     const live = isLiveWorkTurn(turn, row.index === shownTurns.length - 1, workStatus, finishedBeforeSend);
     return <RenderBoundary resetKey={turnRevision(turn, true)} fallback={() => <p className="chat-inline-state chat-inline-error" data-pane-content-error>{t("This message can't be shown here. The terminal has it.")}</p>}>
-      <Turn paneId={paneId} turn={turn} rowKey={row.key} live={live} waiting={isWaitingWorkTurn(live, agentStatus)} showThinking={settings.showThinking} skills={skillMatcher} userSkills={skillMatcher} outcome={row.outcome} outcomeActions={outcomeActions}
-        onRewindInTerminal={turn.role === "user" ? rewindInTerminal : null} />
+      <Turn paneId={paneId} turn={turn} rowKey={row.key} live={live} waiting={isWaitingWorkTurn(live, agentStatus)} showThinking={settings.showThinking}
+        expandThinking={settings.expandThinking} foldWork={settings.foldWork} requestDetails skills={skillMatcher} userSkills={skillMatcher} outcome={row.outcome} outcomeActions={outcomeActions} />
     </RenderBoundary>;
-  }, [shownTurns.length, workStatus, finishedBeforeSend, t, paneId, agentStatus, settings.showThinking, skillMatcher, outcomeActions, rewindInTerminal]);
-  // displayPaneTitle falls back to the pane id for a pane with nothing else to call it
+  }, [shownTurns.length, workStatus, finishedBeforeSend, t, paneId, agentStatus, settings.showThinking, settings.expandThinking, settings.foldWork, skillMatcher, outcomeActions]);
   const shownTitle = title?.trim() ?? "";
   const logLabel = shownTitle !== "" && shownTitle !== paneId ? t("conversation of {pane}", { pane: shownTitle }) : t("Conversation");
   const header = <>
@@ -1947,52 +1605,92 @@ export const ChatView = memo(function ChatView({ paneId, presentationKey, finish
       )}
       {/* one button in every state: swapping it for a status line of another height would shift the reader */}
       {state.source === "conversation" && typeof olderCursor === "string" && (
-        <button type="button" className="btn btn-ghost chat-older" disabled={olderState === "loading"} onClick={() => void loadOlder()}>
+        <button type="button" className="btn btn-ghost chat-older" disabled={olderState === "loading" || stale} onClick={() => void loadOlder()}>
           {t(olderState === "loading" ? "Loading earlier messages…" : olderState === "failed" ? "Couldn't load earlier messages — retry" : "Earlier messages")}
         </button>
       )}
       {state.source === "conversation" && olderCursor === null && older.length > 0 && <p className="chat-endcap">{t("beginning of conversation")}</p>}
   </>;
   // the chat's one wait is a live region in the footer from the view's first render, clipped while
-  // empty (never display: none); its words land a frame after it (lib/useAnnouncedText.ts). The
-  // connection's word is the header chip's alone; a slow PC is waited for quietly before it alarms
+  // empty (never display: none); its words land a frame after it (lib/useAnnouncedText.ts).
   const waiting = error !== null && error.kind === "slow" && failures < SLOW_READS_BEFORE_ALARM;
+  // A message this browser sent that the pane has not written as a turn yet: Claude records the user
+  // turn only when its next turn starts, so without this the chat would show nothing at all.
+  const waitKey = waitingKey(machineId, paneId);
+  const sentWaiting = useWaitingSends(machineId, paneId, connected);
+  const turnsRead = loaded && error === null && !stale && state.source === "conversation";
+  // Use the latest transcript page and its stable row slots, not the mounted rows or paged history.
+  const answerIndex = finalAnswerIndex({ source: state.conversationSource, turns: state.turns });
+  const answerKey = answerIndex < 0 ? null : rowSlots[older.length + answerIndex]?.key ?? null;
+  const lastAnnounced = useRef<{ scope: string; key: string | null } | null>(null);
+  const [replyAnnouncement, setReplyAnnouncement] = useState<{ scope: string; key: string; text: string } | null>(null);
+  useEffect(() => {
+    if (!canAnnounce) {
+      lastAnnounced.current = null;
+      setReplyAnnouncement(null);
+      return;
+    }
+    // A cached render is not the opening baseline. A temporary read error is not a new opening.
+    if (!replyRead || !turnsRead) return;
+    const working = workStatus === "working" || workStatus === "waiting" || workStatus === "blocked";
+    const previous = lastAnnounced.current;
+    if (previous?.scope !== timelineScope) {
+      lastAnnounced.current = { scope: timelineScope, key: working ? null : answerKey };
+      setReplyAnnouncement(null);
+      return;
+    }
+    if (working || answerKey === null || answerKey === previous.key) return;
+    lastAnnounced.current = { scope: timelineScope, key: answerKey };
+    const text = state.turns[answerIndex]?.parts
+      .flatMap((part) => part.kind === "text" && part.phase === "final_answer" ? [part.text.trim()] : []).join(" ") ?? "";
+    const limit = 300;
+    setReplyAnnouncement({ scope: timelineScope, key: answerKey, text: text.length > limit ? `${text.slice(0, limit).trimEnd()}…` : text });
+  }, [answerIndex, answerKey, canAnnounce, replyRead, state.turns, timelineScope, turnsRead, workStatus]);
+  const replyWords = useAnnouncedText(canAnnounce && replyAnnouncement?.scope === timelineScope ? replyAnnouncement.text : null);
+  useLayoutEffect(() => {
+    settleWaitingSends(waitKey, state.turns, Date.now(), turnsRead, state.conversationSource);
+  }, [sentWaiting, state.conversationSource, state.turns, turnsRead, waitKey]);
   const waitWords = useAnnouncedText(!loaded && error === null ? t("Loading conversation…") : waiting ? t("Waiting for the PC…") : null);
   const retryRead = useCallback(() => { setFailures(0); conversationRefresh.refresh(); }, [conversationRefresh]);
   const footer = <>
       <p className={waitWords === null ? "visually-hidden" : "chat-inline-state"} role="status">{waitWords}</p>
+      {sentWaiting.length > 0 && state.source === "conversation" && <SentWaitingList sends={sentWaiting} paneKey={waitKey} agent={agent}
+        resting={workStatus === "idle" || workStatus === "done"} onOpenTerminal={openTerminal} />}
       {error !== null && !waiting && (errorStatus === 401
         ? <p className="chat-inline-state chat-inline-error" role="alert">{t("locked — the token gate is asking again")}</p>
         : <FailureLine action={t("Couldn't load the conversation")} failure={error} onRetry={retryRead} />)}
-      {loaded && error === null && agent === "grok" && state.source !== "conversation" && <p className="chat-inline-state" role="status">{t("Grok chat is unavailable. Open Terminal to see activity and tool calls.")}</p>}
-      {loaded && error === null && agent === "agy" && state.source !== "conversation" && <p className="chat-inline-state" role="status">{t("Antigravity chat is unavailable. Open Terminal to see activity and tool calls.")}</p>}
+      {stale && error === null && <p className="chat-inline-state" role="status">{t("Updates paused — waiting for the agent's next activity")}</p>}
+      {loaded && error === null && agent === "grok" && state.source !== "conversation" && state.unavailable === undefined && <p className="chat-inline-state" role="status">{t("Grok chat is unavailable. Open Terminal to see activity and tool calls.")}</p>}
+      {loaded && error === null && agent === "agy" && state.source !== "conversation" && state.unavailable === undefined && <p className="chat-inline-state" role="status">{t("Antigravity chat is unavailable. Open Terminal to see activity and tool calls.")}</p>}
+      {loaded && error === null && agent === "copilot" && state.source === "scrollback" && state.hint === "copilot_ui_server" && <p className="chat-inline-state" role="status">{t("Copilot chat is unavailable. On Linux, starting Copilot with copilot --ui-server --port=0 may help. Its local API has no authentication: any program on this PC can control that session.")}</p>}
       {/* The agent's activity, where no open work block says it: before the turn has an assistant or
           tool row (Claude Code's spinner writes nothing to the transcript), and while a native turn
           thinks (a work block's head says Working). Without native activity the pane status stands
-          in. One Working at a time. */}
-      {connected && !ended && activity !== "idle" && agentStatus !== "blocked" && prompt === null && (activity === "thinking" || !workBlockLive) && (workBlockLive
-        // under the running turn's own head, a second head would read as a second block
-        ? <p className="chat-activity chat-activity-line" role="status"><CircleDot aria-hidden="true" />{t("Thinking…")}</p>
-        // under a running turn's words: removing a line below them moves nothing when it ends
+          in. One Working at a time, so none before the first read: its rows may hold the running
+          turn's own head. None seen under an answer while the status may still be catching up with it. */}
+      {showActivity && activity !== "idle" && (activity === "thinking" || !workBlockLive) && (workBlockLive
+        ? <p className={`${activityClass} chat-activity-line`} role="status" aria-hidden={activityReserved || undefined}><CircleDot aria-hidden="true" />{t("Thinking…")}</p>
         : answerOnlyLive
-          ? <p className="chat-activity chat-activity-line" role="status"><CircleDot aria-hidden="true" />{activity === "thinking" ? t("Thinking…") : t("Working…")}</p>
-          // before the turn has a row at all, where its work block will be drawn
-          : <PendingWorkHead className="chat-activity" title={activity === "thinking" ? t("Thinking…") : t("Working…")} />)}
-      {loaded && empty && error === null && prompt === null && activity === "idle" && !(greeted && blank) && <div className="chat-empty"><AgentMark agent={agent ?? "agent"} size={32} /><p>{t("No conversation yet — say something below")}</p></div>}
+          ? <p className={`${activityClass} chat-activity-line`} role="status" aria-hidden={activityReserved || undefined}><CircleDot aria-hidden="true" />{activity === "thinking" ? t("Thinking…") : t("Working…")}</p>
+          : <PendingWorkHead className={activityClass} reserved={activityReserved} title={activity === "thinking" ? t("Thinking…") : t("Working…")} />)}
+      {showBackgroundWait && (
+        <p className={`${activityClass} chat-activity-line`} role="status" aria-hidden={activityReserved || undefined}><CircleDot aria-hidden="true" />{t("Waiting for background tasks…")}</p>
+      )}
+      {loaded && empty && error === null && prompt === null && activity === "idle" && !showBackgroundWait && !(greeted && blank) && sentWaiting.length === 0 && <div className="chat-empty"><AgentMark agent={agent ?? "agent"} size={32} /><p>{t("No conversation yet — say something below")}</p></div>}
       {ended && <p className="chat-endcap">{t("terminal ended")}</p>}
   </>;
-  const jump = newMessages ? <button type="button" className="btn chat-new-messages chat-virtual-jump" onClick={scrollToBottom}>{t("New messages")} <ArrowDown aria-hidden="true" /></button>
-    : away && <button type="button" className="btn chat-new-messages chat-virtual-jump is-icon" aria-label={t("Jump to latest")} title={t("Jump to latest")} onClick={scrollToBottom}><ArrowDown aria-hidden="true" /></button>;
-  return <ChatPaneContext.Provider value={paneId}><ChatHistoryContext.Provider value={historyId ?? ""}><ImageViewerContext.Provider value={openViewer}><ToolPathRootContext.Provider value={toolPathRoot(cwd)}>
+  const jump = newMessages ? <button type="button" className="btn chat-new-messages chat-virtual-jump" onClick={() => scrollToBottom("reader")}>{t("New messages")} <ArrowDown aria-hidden="true" /></button>
+    : away && <button type="button" className="btn chat-new-messages chat-virtual-jump is-icon" aria-label={t("Jump to latest")} title={t("Jump to latest")} onClick={() => scrollToBottom("reader")}><ArrowDown aria-hidden="true" /></button>;
+  return <ChatMarkdownImages paneId={paneId} cwd={cwd} connected={connected} onOpen={openMarkdownImage}><FileNameLookupContext.Provider value={fileNames}><ChatPaneContext.Provider value={paneId}><ChatHistoryContext.Provider value={historyId ?? ""}><ImageViewerContext.Provider value={openViewer}><ToolPathRootContext.Provider value={toolPathRoot(cwd)}>
     {/* a reader away from the end has not seen the answer a finish lands there: presented only at the end */}
     <div className="chat-frame" data-pane-content={active && visible && !covered && connected && !ended && loaded && error === null && !away && !newMessages
       && endPresentation?.state === state && endPresentation.key === presentationKey
       && (agentStatus !== "done" || conversationFinishPresented({ source: state.conversationSource, turns: state.turns }))
       && readPresentation === presentationKey && (state.source === "conversation" ? ChatTimeline !== null : agent === null) ? presentationKey : undefined}>
     <div className="chat-frame-body">
+    <p className="visually-hidden chat-announcement" aria-live={canAnnounce ? "polite" : "off"} aria-atomic="true">{replyWords && <span key={replyAnnouncement?.key}>{replyWords}</span>}</p>
     {state.source === "conversation" ? ChatTimeline === null
-      // its chunk is still loading: no turn is read until it arrives, so this is the loading state
-      ? <div className="chat-view chat-view-virtual" role="log" aria-live="polite" aria-label={logLabel}>
+      ? <div className="chat-view chat-view-virtual" role="log" aria-live="off" aria-label={logLabel}>
         <div className="chat-transcript chat-transcript-virtual">
           <div className="chat-virtual-header">{header}</div>
           <div className="chat-virtual-footer">{footer}</div>
@@ -2005,38 +1703,43 @@ export const ChatView = memo(function ChatView({ paneId, presentationKey, finish
       scroller={scroller}
       listRef={timeline}
       following={stickToBottom}
-      smoothFollow={smoothFollow}
+      manualLayout={manualLayout}
+      selecting={selecting}
       memories={rowMemories}
       header={header}
       footer={footer}
       label={logLabel}
       onScroll={onScroll}
+      onFollowed={followed}
+      onOpen={readOpened}
       renderRow={renderTurn}
-    /> : <div className="chat-view" ref={scroller} onScroll={onScroll} role="log" aria-live="polite" aria-label={logLabel}>
+    /> : <div className="chat-view" ref={scroller} onScroll={() => onScroll()} role="log" aria-live="off" aria-label={logLabel}>
       <div className="chat-transcript" data-conversation-source={state.conversationSource}>
-        <ChatFallback paneId={paneId} agent={agent} visible={visible} messages={state.messages} outcomes={outcomes} restored={restored} actions={outcomeActions} skills={skillMatcher} />
+        <ChatFallback paneId={paneId} agent={agent} visible={visible} messages={state.messages} scrollback={state.scrollback} outcomes={outcomes} restored={restored} actions={outcomeActions} skills={skillMatcher}
+          unavailable={state.hint !== undefined ? undefined : state.unavailable} onOpenTerminal={openTerminal} />
         {footer}
       </div>
     </div>}
     {state.source === "conversation" && <ChatMinimap turns={minimap} rowKeys={rowKeys} scroller={scroller} onJump={jumpToTurn} onWheel={minimapWheel} />}
     {jump}
+    {/* only a pane this device may send to takes quotes and comments: they go with its next message */}
+    {state.source === "conversation" && interactive && !ended && <ReplyCommentAction scroller={scroller} storageKey={replyCommentsKey(paneStorageId(machineId, paneId))} paneKey={quotable ? paneStorageId(machineId, paneId) : null} />}
     </div>
     </div>
   {/* The prompt card is not part of the transcript: it is drawn on the composer's column, over the
       input card, where PaneTerminal keeps its place. The prompt itself (its poll, the answer, the
       re-read) stays here. */}
   {prompt !== null && promptDock !== null && createPortal(
-    <PromptCard key={promptOccurrence.current.count} paneId={paneId} prompt={prompt} stale={promptStale} typedAnswer={pendingAnswer?.promptId === prompt.id ? pendingAnswer.answer : null} onTypedAnswerDone={() => onPendingAnswerDone?.(paneId, prompt.id)} onPromptChanged={() => setPromptPollKey((key) => key + 1)} onAnswered={(toMessageBox) => {
-      // the card reports only while it is the one shown; still, only its own prompt is cleared
+    <PromptCard key={promptOccurrence.current.count} paneId={paneId} prompt={prompt} context={promptContext} watching={watching} answered={answeredPrompt === prompt.id} refreshing={refreshingApproval} stale={promptStale} screenWords={screenWordsToShow(prompt, state.source === "conversation" ? state.turns : [])} typedAnswer={pendingAnswer?.promptId === prompt.id ? pendingAnswer.answer : null} onTypedAnswerDone={() => onPendingAnswerDone?.(paneId, prompt.id)} onPromptChanged={() => setPromptPollKey((key) => key + 1)} initialText={heldCardText?.promptId === prompt.id && heldCardText.session === agentSession ? heldCardText.text : undefined} onTextChange={(text, cardGone) => trackCardText(prompt.id, cardLifetime, text, cardGone)} onAnswered={(toMessageBox) => {
       onPromptAnswered?.(toMessageBox);
-      setPrompt((current) => current === prompt ? null : current);
-      // a form of several questions goes on to its next one: read it now, not at the next poll
+      setAnsweredPrompt(prompt.id);
+      lastPrompts.delete(paneStorageId(machineId, paneId));
       if (prompt.steps) setPromptPollKey((key) => key + 1);
-      // Refresh conversation and input state after an answer.
       setPollKey((key) => key + 1);
       setPromptPollKey((key) => key + 1);
       onPendingAnswerDone?.(paneId, prompt.id);
     }} />, promptDock)}
   {viewer !== null && <ImageLightbox images={viewer.images} index={viewer.index} onClose={closeViewer} />}
-  </ToolPathRootContext.Provider></ImageViewerContext.Provider></ChatHistoryContext.Provider></ChatPaneContext.Provider>;
+  {searching && <ConversationSearch paneId={paneId} agent={agent} historyId={historyId} title={title} onClose={closeSearch} onPick={revealTurn} />}
+  </ToolPathRootContext.Provider></ImageViewerContext.Provider></ChatHistoryContext.Provider></ChatPaneContext.Provider></FileNameLookupContext.Provider></ChatMarkdownImages>;
 });

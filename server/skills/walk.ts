@@ -1,8 +1,35 @@
 import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
+import type { Dirent } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { parse } from "jsonc-parser";
 import { SkillIgnore } from "../skill-ignore.ts";
-import type { SlashCommand } from "../../shared/protocol.ts";
+import { userHome } from "../user-home.ts";
+import type { CommandForm, SlashCommand } from "../../shared/protocol.ts";
+
+export const BARE_TERMINAL: CommandForm[] = [{ match: "bare", interaction: "terminal" }];
+export const BARE_NONE: CommandForm[] = [{ match: "bare", interaction: "none" }];
+export const BARE_UNKNOWN: CommandForm[] = [{ match: "bare", interaction: "unknown" }];
+export const BARE_OTHER_TERMINAL: CommandForm[] = [{ match: "bare", interaction: "terminal" }, { match: "other", interaction: "terminal" }];
+export const BARE_TERMINAL_OTHER_NONE: CommandForm[] = [{ match: "bare", interaction: "terminal" }, { match: "other", interaction: "none" }];
+export const BARE_TERMINAL_OTHER_UNKNOWN: CommandForm[] = [{ match: "bare", interaction: "terminal" }, { match: "other", interaction: "unknown" }];
+export const BARE_OTHER_UNKNOWN: CommandForm[] = [{ match: "bare", interaction: "unknown" }, { match: "other", interaction: "unknown" }];
+
+export const formMap = (names: readonly string[], form: CommandForm[]): Record<string, CommandForm[]> =>
+  Object.fromEntries(names.map((name) => [name, form]));
+
+export const stringList = (value: unknown, nonEmpty = false): string[] =>
+  Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && (!nonEmpty || item !== "")) : [];
+
+export const expandHome = (path: string, home: string): string =>
+  path === "~" ? home : path.startsWith("~/") ? join(home, path.slice(2)) : path;
+
+export const isDirectory = (path: string): boolean => {
+  try { return statSync(path).isDirectory(); } catch { return false; }
+};
+
+export function readJsoncObject(path: string, bounded = false): Record<string, unknown> {
+  try { return plainObject(parseJsonc(bounded ? readConfigText(path) : readFileSync(path, "utf8"))); } catch { return {}; }
+}
 
 export interface WalkRules {
   readonly depth: "one" | "recursive";
@@ -10,27 +37,25 @@ export interface WalkRules {
   readonly ignoreFiles: boolean;
   readonly requireDescription: boolean;
   readonly skipNames?: (name: string) => boolean;
-  /** Work remaining, shared by every walk given the same object. */
+  /** Look on below a folder whose SKILL.md was loaded, for skills nested in it (Letta's discovery does). */
+  readonly belowSkills?: boolean;
+  readonly uniqueFolders?: boolean;
   readonly budget?: WalkBudget;
 }
-/** Mutable allowances for one discovery; absent optional ignore files are only probes. */
 export interface WalkBudget {
   folders: number;
   entries: number;
   reads: number;
 }
-// Allows thousands of ordinary skills, including loaders that read metadata and body separately.
 export const createWalkBudget = (): WalkBudget => ({ folders: MAX_WALK_FOLDERS, entries: 32768, reads: 4096 });
 export interface WalkedSkill {
   readonly name: string;
   readonly description: string;
   readonly path: string;
   readonly fields: Readonly<Record<string, unknown>>;
-  /** the file's canonical (real) path: one file reached through a link has the same id; walkSkills always sets it */
   readonly id?: string;
 }
 
-/** The file's real path, links resolved: the `id` of a row read from that file. */
 export function canonicalFile(path: string): string {
   try { return realpathSync(path); } catch { return resolve(path); }
 }
@@ -39,14 +64,13 @@ export function canonicalFile(path: string): string {
 // left unclosed (a file cut at 64 KiB) was retried at every split of them, quadratic in its length.
 const FRONTMATTER = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---(?:\s*\r?\n|$)/;
 
-/** The YAML fields of `markdown`'s frontmatter; null without a well-formed header. */
 function parseFrontmatter(markdown: string): Readonly<Record<string, unknown>> | null {
   const header = markdown.match(FRONTMATTER)?.[1];
   if (!header) return null;
   try {
     const fields: unknown = Bun.YAML.parse(header);
     return typeof fields === "object" && fields !== null && !Array.isArray(fields) ? Object.fromEntries(Object.entries(fields)) : null;
-  } catch { return null; /* malformed YAML */ }
+  } catch { return null; }
 }
 
 // Discovery runs on the server's one thread for every menu: a skill file is read only up to this
@@ -63,7 +87,7 @@ export const MAX_WALK_FOLDERS = 4096;
  */
 function openRegular(path: string): number {
   if (!statSync(path).isFile()) throw new Error(`not a regular file: ${path}`);
-  const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOCTTY ?? 0));
   let regular = false;
   try { regular = fstatSync(fd).isFile(); } finally { if (!regular) closeSync(fd); }
   if (!regular) throw new Error(`not a regular file: ${path}`);
@@ -82,7 +106,6 @@ export function readConfigText(path: string, maxBytes = 1024 * 1024): string {
   } finally { closeSync(fd); }
 }
 
-/** The first MAX_SKILL_BYTES of a regular file; throws when `path` is no regular file. */
 export function readSkillText(path: string, budget?: WalkBudget): string {
   if (budget) {
     if (budget.reads <= 0) throw new Error("skill read budget exhausted");
@@ -97,7 +120,6 @@ export function readSkillText(path: string, budget?: WalkBudget): string {
   } finally { closeSync(fd); }
 }
 
-/** Reads only through the closing frontmatter delimiter, without reading the skill body. */
 export function readFrontmatter(path: string, budget?: WalkBudget): Readonly<Record<string, unknown>> | null {
   if (budget) {
     if (budget.reads <= 0) return null;
@@ -107,7 +129,6 @@ export function readFrontmatter(path: string, budget?: WalkBudget): Readonly<Rec
     const fd = openRegular(path);
     let markdown = "";
     try {
-      // one buffer, bounded: a header longer than MAX_SKILL_BYTES is no frontmatter
       const buffer = Buffer.alloc(MAX_SKILL_BYTES);
       let length = 0;
       while (length < buffer.length) {
@@ -120,15 +141,12 @@ export function readFrontmatter(path: string, budget?: WalkBudget): Readonly<Rec
       }
     } finally { closeSync(fd); }
     return parseFrontmatter(markdown);
-  } catch { return null; /* missing or unreadable */ }
+  } catch { return null; }
 }
 
 /**
- * A command's description, whole: the frontmatter's `description` as YAML reads it (a `>-` or `|`
- * block scalar included), else the `description:` line as written, else the body's first non-empty
- * line. Agents read a header that is not strict YAML (an unquoted colon, `argument-hint: [a] [b]`)
- * line by line, so a header YAML refuses still yields its description line. The menu shortens it
- * to one sentence itself and shows the whole text in the row's tooltip, so nothing is cut here.
+ * Agents read a header that is not strict YAML (an unquoted colon, `argument-hint: [a] [b]`)
+ * line by line, so a header YAML refuses still yields its description line.
  */
 export function description(markdown: string): string {
   const frontmatter = markdown.match(FRONTMATTER);
@@ -144,36 +162,42 @@ export function description(markdown: string): string {
   return body.split(/\r?\n/).find((line) => line.trim().length > 0)?.trim() ?? "";
 }
 
-/** `name:` from a SKILL.md's frontmatter, else its directory's name. */
 function skillName(markdown: string, directory: string): string {
-  const frontmatter = markdown.match(/^---[ \t]*\r?\n([\s\S]*?)\n---(?:\s*\n|$)/);
+  const frontmatter = markdown.match(FRONTMATTER);
   const named = frontmatter?.[1]?.match(/^name:\s*(.+?)\s*$/m)?.[1]?.trim().replace(/^(["'])(.*)\1$/, "$2");
   return named && /^[\p{L}\p{N}_:-]+$/u.test(named) ? named : directory;
 }
 export function walkSkills(root: string, rules: WalkRules): WalkedSkill[] {
   const result: WalkedSkill[] = [];
+  for (const skill of walkSkillSteps(root, rules)) if (skill) result.push(skill);
+  return result;
+}
+
+export function* walkSkillSteps(root: string, rules: WalkRules): Generator<WalkedSkill | null> {
   const budget = rules.budget ?? createWalkBudget();
-  if (budget.folders <= 0 || budget.entries <= 0 || budget.reads <= 0) return result;
+  if (budget.folders <= 0 || budget.entries <= 0 || budget.reads <= 0) return;
   const ignore = new SkillIgnore();
   const ancestors = new Set<string>();
-  const load = (path: string): void => {
+  const visited = rules.uniqueFolders ? new Set<string>() : null;
+  const load = (path: string): WalkedSkill | null => {
     const fields = readFrontmatter(path, budget) ?? {};
-    if (rules.requireDescription && (typeof fields.description !== "string" || !fields.description.trim())) return;
+    if (rules.requireDescription && (typeof fields.description !== "string" || !fields.description.trim())) return null;
     try {
-      // The original one-level loaders use their permissive name parser and short body fallback.
       const markdown = rules.requireDescription ? "" : readSkillText(path, budget);
       const name = rules.requireDescription
         ? typeof fields.name === "string" && fields.name ? fields.name : basename(dirname(path))
         : skillName(markdown, basename(dirname(path)));
-      result.push({ name, description: rules.requireDescription && typeof fields.description === "string" ? fields.description : description(markdown), path, fields, id: canonicalFile(path) });
-    } catch { return; /* unreadable skill */ }
+      return { name, description: rules.requireDescription && typeof fields.description === "string" ? fields.description : description(markdown), path, fields, id: canonicalFile(path) };
+    } catch { return null; }
   };
   if (rules.depth === "one") {
+    yield null;
+    if (budget.folders <= 0 || budget.entries <= 0 || budget.reads <= 0) return;
     budget.folders -= 1;
-    if (!existsSync(root)) return result;
+    if (!existsSync(root)) return;
     if (rules.ignoreFiles) {
       for (const filename of [".gitignore", ".ignore", ".fdignore"]) {
-        if (budget.reads <= 0) return result;
+        if (budget.reads <= 0) return;
         budget.reads -= 1;
         try { ignore.add(readFileSync(join(root, filename), "utf8")); }
         catch (error) {
@@ -181,26 +205,29 @@ export function walkSkills(root: string, rules: WalkRules): WalkedSkill[] {
         }
       }
     }
-    const entries = readdirSync(root, { withFileTypes: true }).slice(0, budget.entries);
-    budget.entries -= entries.length;
+    if (budget.entries <= 0 || budget.reads <= 0) return;
+    const found = readdirSync(root, { withFileTypes: true });
+    const entries = found.slice(0, budget.entries);
+    budget.entries -= found.length;
+    for (let index = 0; index < entries.length; index++) yield null;
     for (const entry of entries) {
       if (budget.reads <= 0) break;
       if (entry.name.startsWith(".") || rules.skipNames?.(entry.name)) continue;
       const directory = join(root, entry.name);
       try {
-        if (statSync(directory).isDirectory() && !ignore.ignores(entry.name + "/")) load(join(directory, "SKILL.md"));
-        else if (rules.looseMarkdown === "root" && entry.name.endsWith(".md") && statSync(directory).isFile() && !ignore.ignores(entry.name)) load(directory);
-      } catch { continue; /* broken links or missing skill */ }
+        if (statSync(directory).isDirectory() && !ignore.ignores(entry.name + "/")) yield load(join(directory, "SKILL.md"));
+        else if (rules.looseMarkdown === "root" && entry.name.endsWith(".md") && statSync(directory).isFile() && !ignore.ignores(entry.name)) yield load(directory);
+      } catch { continue; }
     }
-    return result;
+    return;
   }
-  const visit = (directory: string): void => {
-    // every visit counts, a link back to an ancestor too: each one is a lookup on the server's thread
+  function* visit(directory: string): Generator<WalkedSkill | null> {
+    yield null;
     if (budget.folders <= 0 || budget.entries <= 0 || budget.reads <= 0) return;
     budget.folders -= 1;
     let canonical: string;
     try { canonical = realpathSync(directory); } catch { return; }
-    if (ancestors.has(canonical)) return;
+    if (ancestors.has(canonical) || visited?.has(canonical)) return;
     ancestors.add(canonical);
     try {
       const prefix = relative(root, directory).split(sep).join("/");
@@ -213,15 +240,23 @@ export function walkSkills(root: string, rules: WalkRules): WalkedSkill[] {
           continue;
         }
       }
-      // Reserve entries before the SKILL.md scan and recursion, so every inspected entry counts.
-      const entries = readdirSync(directory, { withFileTypes: true }).slice(0, budget.entries);
-      budget.entries -= entries.length;
+      if (budget.entries <= 0 || budget.reads <= 0) return;
+      const found = readdirSync(directory, { withFileTypes: true });
+      const entries = found.slice(0, budget.entries);
+      budget.entries -= found.length;
+      for (let index = 0; index < entries.length; index++) yield null;
       const declared = join(directory, "SKILL.md");
       if (entries.some((entry) => entry.name === "SKILL.md") && !ignore.ignores(relative(root, declared).split(sep).join("/"))) {
         try {
-          if (statSync(declared).isFile()) { load(declared); return; }
-        } catch { /* a broken SKILL.md link does not hide other entries */ }
+          if (statSync(declared).isFile()) {
+            const skill = load(declared);
+            if (rules.requireDescription && skill && typeof skill.fields.name === "string" && skill.fields.name) visited?.add(canonical);
+            yield skill;
+            if (!rules.belowSkills) return;
+          }
+        } catch {}
       }
+      visited?.add(canonical);
       for (const entry of entries) {
         if (budget.reads <= 0) break;
         if (entry.name.startsWith(".") || entry.name === "node_modules" || rules.skipNames?.(entry.name)) continue;
@@ -230,18 +265,15 @@ export function walkSkills(root: string, rules: WalkRules): WalkedSkill[] {
           const target = statSync(path);
           const relativePath = relative(root, path).split(sep).join("/");
           if (ignore.ignores(relativePath + (target.isDirectory() ? "/" : ""))) continue;
-          if (target.isDirectory()) visit(path);
-          else if (target.isFile() && entry.name.endsWith(".md") && (rules.looseMarkdown === "root" ? directory === root : rules.looseMarkdown === "nested" && directory !== root)) load(path);
-        } catch { continue; /* broken links and unreadable directories are skipped */ }
+          if (target.isDirectory()) yield* visit(path);
+          else if (target.isFile() && entry.name.endsWith(".md") && (rules.looseMarkdown === "root" ? directory === root : rules.looseMarkdown === "nested" && directory !== root)) yield load(path);
+        } catch { continue; }
       }
     } finally { ancestors.delete(canonical); }
-  };
-  visit(root);
-  return result;
+  }
+  yield* visit(root);
 }
 
-/** Existing one-level command mapping, kept separate from each agent's root selection. */
-/** A process environ block (`NAME=value` lines) as a record; entries without `=` are skipped. */
 export function environRecord(env: readonly string[] | null | undefined): Record<string, string> {
   const result: Record<string, string> = {};
   for (const entry of env ?? []) {
@@ -251,12 +283,10 @@ export function environRecord(env: readonly string[] | null | undefined): Record
   return result;
 }
 
-/** One variable of a process environ block; unset and empty both read as undefined. */
 export function environValue(env: readonly string[] | null | undefined, name: string): string | undefined {
   return env?.find((entry) => entry.startsWith(`${name}=`))?.slice(name.length + 1) || undefined;
 }
 
-/** A parsed config value as a plain record; anything else is empty. */
 export function plainObject(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? Object.fromEntries(Object.entries(value)) : {};
 }
@@ -270,14 +300,21 @@ export function parseJsonc(text: string): unknown {
   return value;
 }
 
-/** `budget`: work remaining, shared across skill and command roots in one discovery. */
 export function customCommands(root: string, source: SlashCommand["source"], budget = createWalkBudget(), include?: (fields: Readonly<Record<string, unknown>>) => boolean): SlashCommand[] {
-  if (budget.folders <= 0 || budget.entries <= 0 || budget.reads <= 0 || !existsSync(root)) return [];
   const result: SlashCommand[] = [];
-  // Guard only the current ancestry: sibling links can expose different command namespaces.
+  for (const command of customCommandSteps(root, source, budget, include)) if (command) result.push(command);
+  return result;
+}
+
+/** `sortByName` matches Node's UTF-8-byte-sorted readdir, with the same depth-first traversal. */
+export function* customCommandSteps(root: string, source: SlashCommand["source"], budget = createWalkBudget(), include?: (fields: Readonly<Record<string, unknown>>) => boolean, sortByName = false): Generator<SlashCommand | null> {
+  if (budget.folders <= 0 || budget.entries <= 0 || budget.reads <= 0) return;
+  // A linked folder is followed wherever it points, outside `root` too, on purpose: Command Code's own
+  // loader does the same (1.84.0 loadCommandsFromDirectory stats each entry and has no root check), so
+  // it runs those commands, and its menu lists what it runs.
   const ancestors = new Set<string>();
-  const visit = (directory: string): void => {
-    // every visit counts, a link back to an ancestor too: each one is a lookup on the server's thread
+  function* visit(directory: string): Generator<SlashCommand | null> {
+    yield null;
     if (budget.folders <= 0 || budget.entries <= 0 || budget.reads <= 0) return;
     budget.folders -= 1;
     let canonical: string;
@@ -285,27 +322,34 @@ export function customCommands(root: string, source: SlashCommand["source"], bud
     if (ancestors.has(canonical)) return;
     ancestors.add(canonical);
     try {
-      const entries = readdirSync(directory, { withFileTypes: true }).slice(0, budget.entries);
-      budget.entries -= entries.length;
+      let found: Dirent[];
+      try { found = readdirSync(directory, { withFileTypes: true }); }
+      catch (error) {
+        if (error instanceof Error && "code" in error && error.code === "ENOTDIR") return;
+        throw error;
+      }
+      if (sortByName) found = found.map((entry) => ({ entry, bytes: Buffer.from(entry.name) }))
+        .sort((left, right) => Buffer.compare(left.bytes, right.bytes)).map(({ entry }) => entry);
+      const entries = found.slice(0, budget.entries);
+      budget.entries -= found.length;
+      for (let index = 0; index < entries.length; index++) yield null;
       for (const entry of entries) {
         if (budget.reads <= 0) break;
         const path = join(directory, entry.name);
         try {
           const target = statSync(path);
-          if (target.isDirectory()) visit(path);
+          if (target.isDirectory()) yield* visit(path);
           else if (target.isFile() && entry.name.endsWith(".md")) {
             const markdown = readSkillText(path, budget);
-            // Finish visibility filtering from this read before spending the next allowance.
             if (include && !include(parseFrontmatter(markdown) ?? {})) continue;
             const relativeName = relative(root, path).slice(0, -3).split(sep).join(":");
-            result.push({ name: relativeName, description: description(markdown), source, id: canonicalFile(path) });
+            yield { name: relativeName, description: description(markdown), source, id: canonicalFile(path) };
           }
         } catch { continue; }
       }
     } finally { ancestors.delete(canonical); }
-  };
-  visit(root);
-  return result;
+  }
+  yield* visit(root);
 }
 
 
@@ -326,8 +370,6 @@ export function piTemplates(root: string, source: SlashCommand["source"]): Slash
     try {
       // the target is what gets read, so the target is what gets asked: a broken link throws here
       // and is skipped, as pi skips it, and a link to a folder fails isFile however it is named.
-      // One path for links and plain files alike — the stat costs less than the read that follows
-      // and keeps the two from being judged by different rules
       markdown = readSkillText(join(root, entry.name));
     } catch {
       continue;
@@ -338,13 +380,19 @@ export function piTemplates(root: string, source: SlashCommand["source"]): Slash
 }
 
 
-/** The nearest repository boundary wins; the home directory is never a project ancestor. */
-export function ancestorsToRepoRoot(cwd: string): string[] {
+/**
+ * The nearest repository boundary wins; the home directory is never a project ancestor. Windows
+ * names one folder in any letter case, so there the boundary is compared case-insensitively.
+ */
+export function ancestorsToRepoRoot(cwd: string, rawHome = userHome(), platform: NodeJS.Platform = process.platform): string[] {
   const start = resolve(cwd);
-  const home = resolve(process.env.HOME ?? "");
-  if (start === home || home.startsWith(start.endsWith(sep) ? start : start + sep)) return [];
+  const home = rawHome ? resolve(rawHome) : null;
+  const norm = (path: string): string => platform === "win32" ? path.toLowerCase() : path;
+  const normStart = norm(start);
+  const normHome = home !== null ? norm(home) : null;
+  if (normHome !== null && (normStart === normHome || normHome.startsWith(normStart.endsWith(sep) ? normStart : normStart + sep))) return [];
   const result: string[] = [];
-  for (let directory = start; directory !== home && directory !== dirname(directory); directory = dirname(directory)) {
+  for (let directory = start; (normHome === null || norm(directory) !== normHome) && directory !== dirname(directory); directory = dirname(directory)) {
     result.push(directory);
     if (existsSync(join(directory, ".git"))) return result;
   }

@@ -7,14 +7,14 @@
  * one send: nothing is typed by this page afterwards.
  */
 import type { CreateTabRequest, CreateWorkspaceRequest, WorkspaceCreated } from "../../shared/protocol.ts";
-import type { ClaudeLaunchMode, CodexLaunchMode } from "./agentLaunchMode.ts";
-import { firstPromptDelivery, launchAgent, launchChoiceFault } from "./agentLaunchMode.ts";
+import type { LaunchModes } from "./agentLaunchMode.ts";
+import { firstPromptDelivery, launchAgent, launchCapabilities, launchChoiceFault } from "./agentLaunchMode.ts";
 
 export interface NewSessionFields {
-  /** the agent kind; "" is a plain shell */
   agent: string;
   model: string;
   effort: string;
+  ultracode?: boolean;
   prompt: string;
 }
 
@@ -22,26 +22,27 @@ export type FirstPrompt = { text: string; via: "positional" | "pending" };
 
 export type NewSessionLaunch =
   | { agent: { kind: string; args?: string[] } | null; prompt: FirstPrompt | null }
-  | { fault: "model" | "effort" | "prompt" };
+  | { fault: "model" | "effort" | "ultracode" | "prompt" };
 
-/** The create request's agent for the fields, or the first choice the launch does not take. */
-export function newSessionLaunch(fields: NewSessionFields, modes: { claudeLaunchMode: ClaudeLaunchMode; codexLaunchMode: CodexLaunchMode }): NewSessionLaunch {
+export function newSessionLaunch(fields: NewSessionFields, modes: LaunchModes): NewSessionLaunch {
   const fault = launchChoiceFault(fields.agent, fields);
   if (fault !== null) return { fault };
   const via = firstPromptDelivery(fields.agent, fields.prompt);
   const text = fields.prompt.trim();
   return {
-    agent: launchAgent(fields.agent, modes, { model: fields.model, effort: fields.effort, prompt: via === "positional" ? text : "" }),
+    agent: launchAgent(fields.agent, modes, { model: fields.model, effort: fields.effort, ultracode: fields.ultracode, prompt: via === "positional" ? text : "" }),
     prompt: via === null ? null : { text, via },
   };
 }
 
-/** The request's `first_message`: the prompt the bridge queues, or null when there is none or the agent takes it itself. */
+export function dialogLaunch(fields: NewSessionFields, modes: LaunchModes): NewSessionLaunch {
+  return newSessionLaunch({ ...fields, ultracode: fields.ultracode && launchCapabilities(fields.agent).ultracode }, modes);
+}
+
 export function firstMessageOf(launch: NewSessionLaunch): string | null {
   return "fault" in launch || launch.prompt?.via !== "pending" ? null : launch.prompt.text;
 }
 
-/** Where the dialog's Start makes the session: a tab in a workspace (its folder), or a workspace in `directory`. */
 export interface NewSessionTarget {
   tab: { workspaceId: string; cwd: string | null } | null;
   directory: string;
@@ -61,17 +62,11 @@ export function createRequest(target: NewSessionTarget, launch: Exclude<NewSessi
     : { cwd: target.directory.trim() || null, label, agent: launch.agent, ...message };
 }
 
-/** The dialog's Start: one create in flight at a time (null when one already is), however often it is pressed. */
 export function startNewSession<T>(guard: { run: <R>(task: () => Promise<R>) => Promise<R> | null }, request: CreateWorkspaceRequest | CreateTabRequest,
   create: (request: CreateWorkspaceRequest | CreateTabRequest) => Promise<T>): Promise<T> | null {
   return guard.run(() => create(request));
 }
 
-/**
- * What became of the request's first message: none was sent or the agent did not start (`none`), the bridge
- * queued it (`queued`), or the agent runs without it (`not_queued`), with the bridge's refusal, or none
- * from a bridge that predates `first_message` and answered without it.
- */
 export type FirstMessageOutcome = { kind: "none" } | { kind: "queued" } | { kind: "not_queued"; error: { code: string; message: string } | null };
 
 export function firstMessageOutcome(request: CreateWorkspaceRequest, result: WorkspaceCreated): FirstMessageOutcome {

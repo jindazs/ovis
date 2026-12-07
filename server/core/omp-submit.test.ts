@@ -1,24 +1,23 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSubmitText } from "./composer.ts";
 
-// The real RPC client against a unix socket this test owns; only herdr's answers are synthetic.
 let root: string;
 let listener: ReturnType<typeof Bun.listen>;
 let socketBefore: string | undefined;
 let homeBefore: string | undefined;
 let integration: string;
 let agent: string;
-/** whether herdr's omp integration has reported the pane's session (omp's session_start) */
 let reported: boolean;
 let ompPid: number;
 let ompArgv: string[];
+let ompCwd: string;
+let ompShown: boolean;
 let calls: { method: string; params: Record<string, unknown> }[];
 let onPaneGet: (() => void) | undefined;
 let refusePrompt: boolean;
-/** a process started just now, standing in for an omp that is still starting */
 let fresh: ReturnType<typeof Bun.spawn> | undefined;
 
 beforeEach(() => {
@@ -27,10 +26,11 @@ beforeEach(() => {
   reported = false;
   ompPid = 1;
   ompArgv = ["omp"];
+  ompCwd = root;
+  ompShown = true;
   calls = [];
   onPaneGet = undefined;
   refusePrompt = false;
-  // the omp stand-ins and this process share a home with herdr's omp integration installed
   homeBefore = process.env["HOME"];
   process.env["HOME"] = root;
   integration = join(root, ".omp", "agent", "extensions", "herdr-omp-agent-state.ts");
@@ -56,8 +56,10 @@ beforeEach(() => {
         const session = reported ? { agent_session: { agent: "omp", kind: "path", source: "herdr:omp", value: join(root, "session.jsonl") } } : {};
         const result = request.method === "pane.get"
           ? { pane: { pane_id: "w:p1", workspace_id: "w", tab_id: "w:t1", terminal_id: "w:p1", cwd: root, focused: false, revision: 0, agent, ...session } }
-          : request.method === "pane.process_info" ? { process_info: { foreground_processes: [{ pid: ompPid, argv: ompArgv, cwd: root }] } }
+          : request.method === "pane.process_info" ? { process_info: { foreground_processes: ompShown ? [{ pid: ompPid, argv: ompArgv, cwd: ompCwd }] : [] } }
           : request.method === "agent.prompt" || request.method === "pane.send_keys" || request.method === "pane.send_text" ? {}
+          : request.method === "pane.read" && agent === "codex" ? { read: { text: "" } }
+          : request.method === "pane.read" && agent === "omp" ? { read: { text: "" } }
           : null;
         if (result === null) throw new Error(`unexpected RPC ${request.method}`);
         socket.end(`${JSON.stringify({ id: request.id, result })}\n`);
@@ -83,12 +85,12 @@ const submitter = () => createSubmitText({
   SUBMIT_DEADLINE_MS: 20_000, TYPED_SETTLE_MS: 0, DRAFT_CLEAR_WAIT_MS: 0, DRAFT_CLEAR_POLL_MS: 0, SUBMIT_DELAY_MS: 0,
 });
 const count = (method: string): number => calls.filter((call) => call.method === method).length;
-const startedNow = async (): Promise<number> => {
+const startedNow = async (environment: Record<string, string> = {}): Promise<number> => {
   // A pid alone can still expose the parent's pre-exec HOME through /proc, where the fixture's
   // integration is not installed. Wait for the child itself before publishing its process.
   const child = Bun.spawn([process.execPath, "-e", 'process.stdout.write("READY\\n"); process.stdin.resume()'], {
     env: {
-      HOME: root, PATH: process.env["PATH"] ?? "", TMPDIR: process.env["TMPDIR"],
+      ...environment, HOME: root, PATH: process.env["PATH"] ?? "", TMPDIR: process.env["TMPDIR"],
       NODE_COMPILE_CACHE: process.env["NODE_COMPILE_CACHE"], BUN_RUNTIME_TRANSPILER_CACHE_PATH: process.env["BUN_RUNTIME_TRANSPILER_CACHE_PATH"],
     }, stdin: "pipe", stdout: "pipe", stderr: "pipe",
   });
@@ -96,7 +98,6 @@ const startedNow = async (): Promise<number> => {
   expect(await firstLine(child.stdout)).toBe("READY\n");
   return child.pid;
 };
-/** The first line a fixture prints: stdout can arrive in more than one chunk, so read up to the newline. */
 async function firstLine(stdout: ReadableStream<Uint8Array>): Promise<string> {
   const reader = stdout.getReader();
   const decoder = new TextDecoder();
@@ -125,12 +126,9 @@ describe("a message sent to omp", () => {
     { target: "codex", text: "/model", expected: "/model" },
     { target: "omp", text: "/model x", expected: "/model x" },
   ])("sends $expected when $target receives $text", async ({ target, text, expected }) => {
-    // Given an agent ready to receive a chat command.
     agent = target;
     reported = target === "omp";
-    // When the chat command is sent immediately.
     await submitter()("w:p1", text, text, Date.now());
-    // Then only omp's bare model command opens its session picker.
     expect(calls.find((call) => call.method === "agent.prompt")?.params["text"]).toBe(expected);
   });
 
@@ -139,13 +137,10 @@ describe("a message sent to omp", () => {
     { target: "codex", text: "/model", expected: "/model" },
     { target: "omp", text: "/model x", expected: "/model x" },
   ])("types $expected when $target refuses $text", async ({ target, text, expected }) => {
-    // Given an agent whose prompt RPC refuses immediate delivery.
     agent = target;
     reported = target === "omp";
     refusePrompt = true;
-    // When the send falls back to terminal input.
     await submitter()("w:p1", text, text, Date.now());
-    // Then the fallback preserves the immediate path's command choice.
     expect(calls.find((call) => call.method === "pane.send_text")?.params["text"]).toBe(expected);
     expect(calls.find((call) => call.method === "pane.send_keys")?.params["keys"]).toEqual(["Enter"]);
   });
@@ -155,7 +150,6 @@ describe("a message sent to omp", () => {
     ompPid = posix ? await startedNow() : 1;
     await submitter()("w:p1", "/effort", "/effort", Date.now());
     expect(count("agent.prompt")).toBe(1);
-    // no startup wait reads omp's process: the one read is the outcome's process binding, alongside delivery
     expect(count("pane.process_info")).toBe(1);
   });
 
@@ -179,7 +173,6 @@ describe("a message sent to omp", () => {
   });
 
   for (const equals of [false, true]) it.skipIf(!posix)(`waits for the integration report with --session-dir${equals ? "=" : " "}X`, async () => {
-    // Given: sessions moved, but herdr's integration remains in the normal agent directory.
     ompPid = await startedNow();
     const sessions = join(root, "sessions");
     ompArgv = ["omp", ...(equals ? [`--session-dir=${sessions}`] : ["--session-dir", sessions])];
@@ -188,12 +181,70 @@ describe("a message sent to omp", () => {
       expect(count("agent.prompt"), "nothing is sent before the integration reports").toBe(0);
       reported = true;
     };
-    // When: a chat message arrives before the integration reports.
     await submitter()("w:p1", "/effort", "/effort", Date.now());
-    // Then: delivery follows the report, once, without extra keys.
     expect(reported).toBe(true);
     expect(count("agent.prompt")).toBe(1);
     expect(count("pane.send_keys")).toBe(0);
+  });
+
+  // omp 18.8.7 loads the integration from where these put it, so each waits for the report
+  for (const { name, place, environ } of [
+    { name: "in the project's .omp/extensions", place: () => { ompCwd = join(root, "project"); return join(ompCwd, ".omp", "extensions"); } },
+    { name: "named by -e", place: () => { const dir = join(root, "elsewhere"); ompArgv = ["omp", "-e", join(dir, "herdr-omp-agent-state.ts")]; return dir; } },
+    { name: "named by --hook under --no-extensions", place: () => { const dir = join(root, "elsewhere"); ompArgv = ["omp", "--no-extensions", "--hook", join(dir, "herdr-omp-agent-state.ts")]; return dir; } },
+    // only Linux shows the server another process's environment
+    { name: "in the agent directory PI_CODING_AGENT_DIR names", place: () => join(root, "custom-agent", "extensions"), environ: true },
+  ]) it.skipIf(!posix || environ === true && process.platform !== "linux")(`waits for the report of an integration ${name}`, async () => {
+    rmSync(integration);
+    const dir = place();
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "herdr-omp-agent-state.ts"), "// installed by herdr\n");
+    ompPid = await startedNow({ PI_CODING_AGENT_DIR: join(root, "custom-agent") });
+    onPaneGet = () => {
+      if (count("pane.get") !== 2) return;
+      expect(count("agent.prompt"), "nothing is sent before the integration reports").toBe(0);
+      reported = true;
+    };
+    await submitter()("w:p1", "/effort", "/effort", Date.now());
+    expect(reported).toBe(true);
+    expect(count("agent.prompt")).toBe(1);
+    expect(count("pane.send_keys")).toBe(0);
+  });
+
+  for (const argv of [["omp", "--no-extensions"], ["omp", "--trusted-extension", "/opt/other.ts"]]) it.skipIf(!posix)(`sends at once to a starting \`${argv.join(" ")}\`, which loads no installed integration`, async () => {
+    ompArgv = argv;
+    ompPid = await startedNow();
+    await submitter()("w:p1", "/effort", "/effort", Date.now());
+    expect(count("agent.prompt")).toBe(1);
+    expect(count("pane.get")).toBe(1);
+  });
+
+  it.skipIf(!posix)("sends once the report came even when herdr no longer shows the omp process", async () => {
+    ompPid = await startedNow();
+    onPaneGet = () => {
+      if (count("pane.get") !== 2) return;
+      reported = true;
+      ompShown = false;
+    };
+    await submitter()("w:p1", "/effort", "/effort", Date.now());
+    expect(count("agent.prompt")).toBe(1);
+    expect(count("pane.send_keys")).toBe(0);
+  });
+
+  it.skipIf(!posix)("says in the server log when an omp never reported before the wait ran out, then sends once", async () => {
+    ompPid = await startedNow();
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await createSubmitText({
+        // past processStartedAt's up to one second of boot-time rounding, so the wait really runs
+        options: { submitDelayMs: 0, ompReportPollMs: 5, ompStartupMs: 2_500 }, lastTyped: new Map(), attachments: new Map(), terminalAttach: async () => false,
+        SUBMIT_DEADLINE_MS: 20_000, TYPED_SETTLE_MS: 0, DRAFT_CLEAR_WAIT_MS: 0, DRAFT_CLEAR_POLL_MS: 0, SUBMIT_DELAY_MS: 0,
+      })("w:p1", "/effort", "/effort", Date.now());
+      expect(warn.mock.calls.filter(([line]) => String(line).startsWith("[omp] w:p1:"))).toHaveLength(1);
+      expect(count("agent.prompt")).toBe(1);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it("sends at once to an omp that has run for long, which may have no integration", async () => {

@@ -1,7 +1,8 @@
 # Terminal input
 
-The terminal keeps xterm.js and the herdr-owned PTY. Mobile input improvements live at the
-input boundary; the terminal screen is still rendered from the attach stream.
+libghostty runs the terminal (Ovis draws its rows, `src/lib/ghostty/`) and herdr owns the PTY. Keys, composition and the mouse go through
+`src/lib/terminalInput/`, adapted from xterm.js. Mobile input improvements live at that input
+boundary; the terminal screen is still rendered from the attach stream.
 
 ## Input modes and drafts
 
@@ -55,6 +56,25 @@ recovery. Older bridges cannot silently turn a working queue request into immedi
 path; each agent controls when it consumes that input. It is not a native app-server steering API.
 
 Direct input arriving before readiness or during a disconnect is held for explicit Send/Discard.
+The promise is scoped to what the app knows: keys typed while it knows the link is down are never
+sent by themselves. It knows when the terminal's connection has ended, or when the browser reports
+its network gone (on any path but a direct local connection to a server on this device: a server on
+this device reached through the relay is held too), until the connection answers again
+with the network back (`HerdrSocket.takesKey` in `src/lib/ws.ts`). A key typed then, or queued
+before then and not yet sent (an idle pane's attach, a new terminal's first keys), stays in the
+draft; keys queued behind a held one stay with it, Enter included. A file's path counts as typed at
+the pick, drop or paste that started its upload. Text an input method, dictation or a paste lets
+out of the terminal's field later (a composition's commit, a key reported as 229) counts as typed
+when it began (its `compositionstart` or `paste`), so text begun while the link was down is held
+and text begun after the connection answered is sent. Known limit: text that comes with no start
+event (Safari's dictation as a `beforeinput` replacement, a lone key reported as 229) still counts
+as typed when it comes out. Keys the terminal takes as they are typed,
+Enter included, are always held. A connection that stalls while the browser still reports a network and the
+socket stays open is known to be down only when its liveness probe goes unanswered: after 20 s of
+silence, two pings 3 s apart, or 6 s and then 12 s apart after earlier unanswered probes, until an
+answered probe resets this. Keys typed before its probe starts are sent as usual, and reach the pane
+if the same connection recovers; keys typed while the probe waits for its pong are held in the
+draft.
 An IME may commit several code points at once, so printable chunks (including emoji) are retained.
 Control sequences are left out, never saved for later execution, and not counted: xterm's own
 answers to a program (cursor position, focus, mouse) arrive the same way. Send transmits the held
@@ -74,6 +94,9 @@ The key bar waits only for a direct-typing (xterm) composition, so a key cannot 
 pending commit. A composition in the input line leaves the key bar live: Esc, ^C and the arrows
 go to the pane at once, Ctrl, Alt and Shift arm, and the line's unfinished text stays where it is.
 Only the switch to direct typing waits for it, so the line is not removed mid-word.
+A key bar key, or a hardware arrow, Home, Tab, Esc or Ctrl key, empties xterm's helper textarea as
+Enter does, so a keyboard's later correction (Gboard rewriting a word) only reaches text typed since
+the cursor moved (#2836).
 
 The key bar defaults to Esc, Tab, ^C, Ctrl, Alt, Shift, Enter and the arrows. Esc, Tab and ^C
 come first so they stay reachable without scrolling on narrow phones.
@@ -113,6 +136,18 @@ initial output has passed refusal detection, or when an existing ready attachmen
 the existing RPC input path. Legacy unattached mirror input remains serialized with submits.
 Clients talking to an older bridge use its first output, after capabilities are known, as the
 compatibility signal. A screen frame alone does not establish readiness on a new bridge.
+
+A client that joins an attachment whose stream ended after it was ready (the replacement attach has
+not taken yet) first gets `{type:"output-recovering", pane_id}`, then the retained replay, and no
+`input-ready`. The client treats that replay as the screen from before: it does not present it as
+the pane's current screen (so it does not count as reading the agent's finish) or read the agent's
+input row from it, until the next attach takes (`input-ready`) and new output arrives. The replay's
+output credit is still acknowledged as usual. The wait belongs to that pane: another pane's output
+is its own; a reconnect drops it, and so does a terminal that leaves the pane (herdr could not
+restore it), as a rejoin is told again while the attachment still recovers. A replaced terminal of
+the same pane keeps it until its new attach answers: `output-recovering` again (the replay that
+follows it is still the screen from before), or a replay without it, which joined an attachment
+that recovered meanwhile and is the current screen. Queued input still waits for `input-ready`.
 
 `input_not_ready` reports a rejected PTY input. `input_failed` reports an RPC or local sidecar
 write failure; the UI displays it outside the terminal stream. These are not acknowledgements
@@ -155,11 +190,9 @@ trips and pane changes on those keyboards before claiming universal IME compatib
   of `니다.` when completions and punctuation arrive before deferred timers. A limited backport
   drains pending commits in order, uses the live selection end for interrupted compositions, and
   tracks emitted offsets to prevent duplicates. It reads corrected DOM text rather than stale
-  `compositionend.data`, retaining the `핫 → 하세` case. The readable source patch is in `patches/`;
-  Vite builds that source through `scripts/build-xterm.ts` so the patch is present in the shipped
-  app, not just unused TypeScript. Version changes fail closed until the patch is revalidated.
-  The queue/watermark approach follows @joonhoekim's proposal in #6090 (MIT); the backport targets
-  5.5.0 and is maintained here pending an upstream release. Reset/disposal also invalidate deferred
+  `compositionend.data`, retaining the `핫 → 하세` case.
+  The MIT-licensed queue/watermark approach from @joonhoekim's proposal is now part of
+  `src/lib/terminalInput/composition.ts`, which drives the libghostty terminal. Reset/disposal also invalidate deferred
   composition work so old input cannot enter a newly selected pane. The app resets in a layout
   effect, before another task can deliver the previous pane's commit.
 - Related to [xterm #3600](https://github.com/xtermjs/xterm.js/issues/3600), native Gboard testing
@@ -176,6 +209,10 @@ trips and pane changes on those keyboards before claiming universal IME compatib
 - [Termux's text input view](https://github.com/termux/termux-tools/blob/master/doc/termux.1.md.in#text-input-view)
   supports retaining an editable input surface alongside direct terminal input. Its
   [composition preview PR](https://github.com/termux/termux-app/pull/5242) is still unmerged.
+- [xterm #6036](https://github.com/xtermjs/xterm.js/issues/6036): a Linux input method that
+  shows no in-app preedit (fcitx4 with Sogou Pinyin) loses a candidate picked with a digit key.
+  [PR #6037](https://github.com/xtermjs/xterm.js/pull/6037) defers every digit and Space on Linux
+  for up to 50 ms and is unmerged. The patch here takes a smaller step, below.
 - Mosh-style speculative local echo is not added. It addresses network responsiveness and needs
   a separate reconciliation design; it does not repair text lost before transmission.
 
@@ -192,7 +229,7 @@ composition path preserved the Korean text. Safari emitted `insertText("ㅎ")`, 
 and no composition events; its keydown 229 arrived after each DOM edit. Stock xterm handling
 sent the first jamo and ignored subsequent replacements.
 
-The 5.5.0 source patch treats a single Hangul insertion on macOS Safari as local preedit,
+The source patch treats a single Hangul insertion on macOS Safari as local preedit,
 tracks the corrected DOM range through replacements and deletion, and commits it before the
 next syllable, ordinary key, paste or blur. Reset cancels pending text before a pane change.
 Native composition events and screen-reader mode retain their existing paths. The recorded
@@ -277,8 +314,7 @@ In these examples, `\x20` denotes one trailing space byte.
 
 ![After: five correct PTY results](screenshots/safari-ime/safari-ime-after.png)
 
-The [comparison data](screenshots/safari-ime/comparison.json) retains the expected and actual
-strings with their build revisions. To regenerate after building each checkout:
+To regenerate comparison artifacts after building each checkout:
 
 ```sh
 UI_EVIDENCE_DIR=evidence/safari-ime \
@@ -364,6 +400,57 @@ Afterwards the same taps delivered `한글 `, `abc한글 `, `하 ` (Backspace in
 one DEL. The iPad simulator's on-screen keyboard already composed.
 `scripts/terminal-ipad-ime-regression.ts` replays the trace under an iPhone user agent and
 platform with `keyCode` 0.
+
+#### The iOS app: a web view without "Safari" in its user agent
+
+Updated: 2026-10-29
+
+In the iOS 27.0 simulator (iPhone 18 Pro, on-screen Korean 2-set keyboard driven by
+WebDriverAgent taps, `scripts/terminal-ime-diagnostic.ts`), typing 안녕 then Space sent `안녕 `
+from a Safari tab and from the page added to the Home Screen, but `ㅇㅏㄴㄴㅕㅇ ` from the Ovis
+iOS app. The DOM events were the same in all three; only the user agent differed. The app's
+WKWebView reports `… AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148`, with no `Version/`
+or `Safari/`, and the xterm patch's replacement path was gated on xterm's `isSafari`. So each
+jamo went out on its keypress, while iOS still composed it in the field. (The Mac app appends
+`Safari/` to its user agent itself, `app/mac/Sources/OvisMac/WebPage.swift`; the iOS app did not.)
+The path now runs on a Mac, iPad or iPhone for Safari and for any page whose user agent names
+`AppleWebKit/` and neither Chrome nor Android: the iOS app, other iOS web views, and Mac WebKit
+web views. Chrome, Edge and Opera on a Mac still say Chrome and stay out.
+This applies to installed apps as soon as the PC's Ovis is updated, with no new app build. The
+replay runs the same trace under the app's recorded user agent.
+
+#### A keyboard that commits a whole string as one key (#1488)
+
+Updated: 2026-10-30
+
+A dictation keyboard such as FluidVoice commits the transcript with one `insertText` call. In
+the iOS 27.0 simulator, a minimal keyboard extension doing the same put the whole sentence in a
+plain textarea but sent only `h` to the pane. WebKit reports such a commit as one key: a
+keydown whose `key` is the whole string (`code` `Unidentified`), a keypress whose `charCode` is
+its first character, then `beforeinput` and `input` (`insertText`) with the whole string. xterm
+sent the keypress's character and then ignored the insertion as already handled. The patch now
+holds a keypress whose `key` is longer than one character and starts with the code point its
+`charCode` names, which may be an emoji (a key name never does: Enter's `charCode` is 13), and
+the insertion carrying that string sends it whole, once. If no such insertion follows before the next key, keyup, other input or blur, the
+held character is sent, as before. Hangul committed this way is text too, not a syllable to
+compose. `scripts/terminal-ipad-ime-regression.ts` replays the recorded sequence.
+
+### Native Linux check: a candidate picked with a digit (#1649)
+
+Updated: 2026-10-22
+
+On Ubuntu 20.04 (X11) with Chrome 155 and fcitx4 running Sogou Pinyin, which draws its pinyin
+in its own window and not at the cursor, `de` then `2` sent `2` to an owned raw-mode PTY and lost
+the candidate; `de` then Space sent `的`. A plain textarea traced why: the pinyin keys reach the
+page only as keyups, and the key that picks keeps its own `key` and `keyCode` in keydown (not
+229, `isComposing:false`). A keypress whose `charCode` is the candidate and an `insertText`
+input follow. Stock xterm sends a printable digit from keydown, then ignores that keypress and
+input as already handled; it sends Space from keypress, so Space worked. The patch leaves a
+plain digit on Linux to its keypress and input, as Space is: a typed digit still arrives from
+its keypress, and a picked candidate replaces it. Afterwards the same keys with the physical
+IME delivered the candidates. `scripts/terminal-linux-ime-regression.ts` replays the trace and
+fails without the patch. A word picked with a digit was not traced: the replay assumes Chrome
+sends no keypress for more than one character.
 
 ### Native Android/Gboard check
 

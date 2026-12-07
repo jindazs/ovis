@@ -1,15 +1,13 @@
-/**
- * What the shell lets its surfaces do. App builds one AppActions object and hands it
- * to the header, the sidebar, the command palette and the settings dialog, so a
- * keyboard shortcut, a palette row and a sidebar button all run the same code.
- */
-
 import type { SplitPaneDirection } from "../../shared/protocol.ts";
 import type { ZoomMode } from "./layoutMap.ts";
+import type { Machine } from "../../shared/machines.ts";
+import type { TelemetryAction, TelemetryActionSource, TelemetryViewSource } from "../../shared/telemetry.ts";
+
+/** `machine_id`: the PC saved here at that address, which the add reaches again rather than saving a second one */
+export interface AddPcPreset { destination: string; name?: string; machine_id?: string }
 
 export type PaneView = "chat" | "terminal";
 
-/** The selected pane’s mounted input and history, bound to its PC. */
 export interface PaneControls {
   focusInput: () => void;
   scrollPage: (direction: -1 | 1) => void;
@@ -17,59 +15,65 @@ export interface PaneControls {
 
 export interface AppActions {
   selectPane: (paneId: string) => void;
-  /** the previous/next pane in sidebar order; wraps around */
   selectAdjacentPane: (direction: -1 | 1) => void;
-  setView: (view: PaneView) => void;
-  toggleView: () => void;
-  /** Focus the selected pane's mounted input without sending any text or keys. */
+  selectAdjacentTab: (direction: -1 | 1) => void;
+  selectTabNumber: (number: number) => void;
+  selectAdjacentWorkspace: (direction: -1 | 1) => void;
+  setView: (view: PaneView, source: TelemetryViewSource | null) => void;
+  toggleView: (source: TelemetryViewSource) => void;
+  counted?: (action: TelemetryAction, source: TelemetryActionSource) => void;
   focusInput: () => void;
   scrollPage: (direction: -1 | 1) => void;
   openNewSession: () => void;
-  /**
-   * The New tab dialog for a workspace: the named one (a sidebar row's menu, on its own PC),
-   * else the selected pane's. Nothing happens without a workspace to add the tab to.
-   */
   openNewTab: (target?: { machineId: string; workspaceId: string }) => void;
-  /**
-   * A shell tab in the same workspace, at once and with no dialog, as herdr's own new tab: the
-   * new pane opens unless another one was opened meanwhile. Rejects with herdr's refusal.
-   */
+  renameTab: () => void;
   openTerminalTab: (target?: { machineId: string; workspaceId: string }) => Promise<void>;
-  /**
-   * The earlier sessions of a workspace's folder (components/SessionHistory.tsx): the named
-   * workspace's, listed for `agent` first (a pane's, or the row's), else the selected pane's
-   * workspace and agent. A `pane` request lists that agent or opens nothing (lib/sessionHistory.ts
-   * sessionHistoryListAgent). Nothing opens without a workspace.
-   */
-  /** `paneId`: the pane the list is asked for from (a Claude list is that pane's store); else the selected pane, else the first in tab order */
+  moveTabToWorkspace: (target: { machineId: string; tabId: string; workspaceId: string; notice?: boolean }) => Promise<void>;
   openSessionHistory: (target?: { machineId: string; workspaceId: string; agent?: string | null; scope?: "pane" | "workspace"; paneId?: string }) => void;
-  /** the palette, blank or opened on `query` (a `>` prefix keeps the actions alone) */
+  openWorktree?: (mode: "create" | "open") => void;
   openPalette: (query?: string) => void;
-  /** A pane this page started an agent in opens in an agent's lens, whatever its first snapshot says. */
   agentStarted: (machineId: string, paneId: string) => void;
   openFind: () => void;
   openSettings: () => void;
-  /** the Add PC dialog, from Settings → Remote PCs and the palette; Settings closes first */
-  openAddPc: () => void;
+  openAddPc: (preset?: AddPcPreset) => void;
+  /** a PC's setup (`update`: its bridge's update), or a paired PC selected */
+  connectPc: (machine: Machine, update?: boolean) => void;
   toggleSidebar: () => void;
-  /** flips dark/light (a `system` setting becomes the opposite of the resolved theme) */
+  inboxMode: { on: boolean; go: () => void } | null;
+  openSidebarFilter: () => void;
   toggleTheme: () => void;
   /** Sign out of token/device authentication; null for automatic local/Tailscale access. */
   lock: (() => Promise<void>) | null;
-  /** null once alerts are on (or unsupported); otherwise asks for permission */
   enableNotifications: (() => void) | null;
   refresh: () => void;
-  /** null without a pane: the files of its folder, each opened in the file viewer */
   openFiles: (() => void) | null;
+  openLocalPage: ((url: string) => void) | null;
+  searchConversation: (() => void) | null;
   /**
    * herdr's split beside the selected pane (its prefix+v and prefix+-), null without a pane. The
    * selection stays on this pane, as herdr's --no-focus keeps its focus, unless `focus` asks for
    * the new pane: then herdr focuses it and the app opens it.
    */
   splitPane: ((direction: SplitPaneDirection, focus?: boolean) => void) | null;
-  /**
-   * herdr's prefix+z on the selected pane, with the mode the caller's item names (`zoomMode`,
-   * lib/layoutMap.ts): its tab shows it alone, or every pane again; null without a pane
-   */
   zoomPane: ((mode: ZoomMode) => void) | null;
+  toggleZoom: (() => void) | null;
+  /**
+   * The Close pane shortcut and palette row: the selected pane's own menu's Close (PaneCanvas), with
+   * its confirmation for a busy pane or a workspace's last one, and nothing for a locked pane. null
+   * without a pane and on a watching device
+   */
+  closePane: (() => void) | null;
+  /**
+   * The Close tab shortcut and palette row: the open tab's own Close, as its row's menu has it (TabStrip), or the
+   * pane's menu where the tab has no row (PaneCanvas), with the same confirmation, and nothing for a tab holding a
+   * locked pane. null without a pane and on a watching device
+   */
+  closeTab: (() => void) | null;
+  /**
+   * A sidebar agent row's Rename tab and Close tab: they select the row's pane, then ask its tab row (or the pane's
+   * menu where the tab has no row) as the palette's Rename tab and Close tab do, with the same inline rename,
+   * confirmation and lock check. null where that cannot be asked: a watching device, the inbox or a mode thread
+   */
+  renameTabOf: ((target: { machineId: string; paneId: string }) => void) | null;
+  closeTabOf: ((target: { machineId: string; paneId: string }) => void) | null;
 }

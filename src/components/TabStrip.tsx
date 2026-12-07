@@ -1,33 +1,32 @@
-/**
- * Herdr's tab row, visible for a single tab too. Left-click selects; right-click opens
- * New tab with agent / Rename / Close at the pointer. The + opens a shell tab at once, as herdr's
- * own new tab does. Pane actions belong to PaneCanvas.
- * The selected tab carries an ellipsis that opens its trimmed menu: a phone keeps it in view as a
- * touch entry, a desktop with a mouse draws it when the strip is hovered or the tab has keyboard
- * focus (TabStrip.css), so the menu is never only behind a right-click. Where the canvas shows a
- * split tab's panes one at a time (SOLO_PANE_QUERY), that menu lists them first.
- * That menu also carries the open pane's actions, so a lone pane shows no ellipsis of its own.
- */
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
-import { ArrowLeft, ArrowRight, Bot, Ellipsis, Pencil, Plus, Terminal, X } from "lucide-react";
+/** The + opens a shell tab at once, as herdr's own new tab does. */
+import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
+import { ArrowLeft, ArrowRight, Bot, ChevronDown, Ellipsis, Folder, FolderInput, Pencil, Plus, Terminal, X } from "lucide-react";
 
+import { flushSync } from "react-dom";
 import "./TabStrip.css";
 
 import type { HerdrPane, HerdrTab, PaneInfo, SessionSnapshot, WorkspaceInfo } from "../../shared/protocol.ts";
 import { MAX_LABEL_CHARS } from "../../shared/labels.ts";
-import { ApiError } from "../lib/api.ts";
+import { ApiError, routeMissing } from "../lib/api.ts";
 import { useFacesArrived } from "../lib/fontFaces.ts";
 import { focusWorkspaceListToggle } from "../lib/focus.ts";
 import { useT } from "../lib/i18n.ts";
-import { customTabLabel, tabLabel } from "../lib/tabName.ts";
+import type { RenameRequest } from "../lib/useRenameRequest.ts";
+import { autoTabLabel, customTabLabel, tabLabel } from "../lib/tabName.ts";
+import { shownTabLabels, subscribeTabLabels } from "../lib/tabLabels.ts";
 import { STRIP_AT_REST, stripPlaced, stripScrolled, stripSelected, type StripScroll } from "../lib/tabStripScroll.ts";
+import { TAB_MIN_WIDTH, tabsInRow } from "../lib/tabOverflow.ts";
 import { PANE_TABPANEL_ID, paneTabPanelLabel } from "../lib/paneRegion.ts";
-import { SOLO_PANE_QUERY } from "../lib/paneCanvas.ts";
+import { CRAMPED_QUERY, paneInput, SOLO_PANE_QUERY, tabRowHidden, withoutTabTwins } from "../lib/paneCanvas.ts";
 import { rosterPanes } from "../lib/dagPane.ts";
-import { useMachineApi, useMachineId } from "../lib/machineContext.tsx";
+import { moveDestinations } from "../lib/layoutTargets.ts";
+import { useAppLayout, useMachineApi, useMachineId } from "../lib/machineContext.tsx";
+import { PanePressContext } from "../lib/paneSubmitContext.ts";
+import { usePaneLocked } from "../lib/paneLocks.ts";
 import { useMediaQuery } from "../lib/useMediaQuery.ts";
+import { SHEET_QUERY } from "../lib/sheets.ts";
 import { useTabReorder } from "../lib/useTabReorder.ts";
-import { indicatorGlyph, paneStatus, rollupStatus } from "../lib/status.ts";
+import { indicatorGlyph, paneStatus, rollupStatus, STATUS_WORD, type KnownStatus } from "../lib/status.ts";
 import { useSettings } from "../lib/settings.ts";
 import { AgentMark } from "./AgentMark.tsx";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
@@ -36,6 +35,15 @@ import { RowMenu, type RowMenuItem } from "./RowMenu.tsx";
 import { paneDrag } from "../lib/paneDrag.ts";
 import { lastViewedPane, rememberViewedPane } from "../lib/lastViewedPane.ts";
 
+let focusHandoff: { workspaceId: string; wide: boolean; at: number } | null = null;
+const renameDraftStore = new Map<string, string>();
+let renameHandoff: { owner: string; tabId: string; value: string; layout: string; at: number } | null = null;
+const stripsShowing = new Map<string, number>();
+const stripLayout = (): string => typeof window === "undefined" || !window.matchMedia ? "" : `${window.matchMedia(HEADER_TABS_QUERY).matches}|${window.matchMedia(SHEET_QUERY).matches}`;
+const FOCUS_HANDOFF_MS = 500;
+const HEADER_TABS_QUERY = "(min-width: 769px)";
+const EMPTY_WORKSPACE_TARGETS: ReadonlySet<string> = new Set();
+
 const said = (reason: unknown): string => reason instanceof ApiError ? reason.detail : reason instanceof Error ? reason.message : String(reason);
 
 export interface TabStripProps {
@@ -43,57 +51,112 @@ export interface TabStripProps {
   workspace: WorkspaceInfo;
   selectedPane: PaneInfo;
   onSelectPane: (paneId: string) => void;
-  /** the New tab dialog, where an agent is picked */
   onNewTab: () => void;
-  /** a shell tab in this workspace, with no dialog; rejects with herdr's refusal */
   onNewTerminal: () => Promise<void>;
-  /** the open pane's actions (PaneCanvas), offered in the touch menu */
+  onMoveToWorkspace?: (tabId: string, workspaceId: string) => Promise<void>;
   paneActions?: (paneId: string) => RowMenuItem[];
-  /** the panel the tabs control: each half of a split view has its own (lib/split.ts) */
   panelId?: string;
-  /** a tab dragged out of the strip may open its pane in half of the pane area (lib/paneDrag.ts) */
   splitDrag?: boolean;
-  /** drawn at the row's far end, outside the scrolling tabs: a split view half's close (App) */
+  renameRequest?: RenameRequest | null;
+  onRenameHandled?: () => void;
+  closeRequest?: RenameRequest | null;
+  onCloseHandled?: () => void;
   end?: ReactNode;
+  inHeader?: boolean;
+  sheet?: HTMLElement | null;
+  onSheetClose?: () => void;
+  /** the header's row (App, from 769px): browser tabs, each with its icon (a shell's glyph when no agent) and,
+   *  unless `closable` is false (a watching device), a close */
+  browserTabs?: boolean;
+  closable?: boolean;
+  phoneRow?: boolean;
 }
 
-export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, onNewTab, onNewTerminal, paneActions, panelId = PANE_TABPANEL_ID, splitDrag = false, end }: TabStripProps) {
+export const LONG_PRESS_MS = 450;
+export const LONG_PRESS_SLOP = 8;
+/** the click a lifted long press still sends is the press's, not a pick; a later one (a key, a mouse) is a pick again */
+export const LONG_PRESS_CLICK_MS = 600;
+
+export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, onNewTab, onNewTerminal, onMoveToWorkspace, paneActions, panelId = PANE_TABPANEL_ID, splitDrag = false, renameRequest = null, onRenameHandled, closeRequest = null, onCloseHandled, end, inHeader = false, sheet = null, onSheetClose, browserTabs = false, closable = true, phoneRow = false }: TabStripProps) {
   const t = useT();
   const { settings } = useSettings();
   const machineId = useMachineId();
+  // a tab holding a locked pinned agent (lib/paneLocks.ts) is closed from no button, key or click here
+  const paneLocked = usePaneLocked(machineId);
+  const pressPane = useContext(PanePressContext);
   const { closeTab, renameTab, moveTab } = useMachineApi();
+  // the Herdr app's window owns this PC's tabs (lib/machineContext.tsx): no rename, no move, no other workspace
+  // what the PC's herdr answers for its tabs (lib/machineContext.tsx): herdr-core never reorders them
+  const { rename: renameOffered, move: moveOffered, arrange } = useAppLayout();
   const touchMenu = useMediaQuery("(pointer: coarse), (max-width: 768px)");
-  // a mouse on a wide screen gets the same ellipsis, drawn while the strip is hovered or the tab
-  // has keyboard focus (TabStrip.css): the tab's menu is never only behind a right-click
   const hoverMenu = useMediaQuery("(hover: hover) and (pointer: fine) and (min-width: 769px)");
   const menuButton = touchMenu || hoverMenu;
+  const popup = useMediaQuery(SHEET_QUERY) ? "dialog" : "menu";
   const soloPanes = useMediaQuery(SOLO_PANE_QUERY);
-  // a short phone screen (landscape, a small phone) has no height to spare: a lone tab is not
-  // drawn there, so an approval card keeps its options in reach; its actions stay in the header
-  const cramped = useMediaQuery("(max-width: 768px) and (max-height: 600px)");
+  const cramped = useMediaQuery(CRAMPED_QUERY);
   const strip = useRef<HTMLDivElement>(null);
-  const [picker, setPicker] = useState<{ anchor: HTMLElement; tab: HerdrTab; point?: { x: number; y: number }; previousFocus: HTMLElement | null; touch: boolean } | null>(null);
+  const stripId = useId();
+  const [picker, setPicker] = useState<{ anchor: HTMLElement; tab: HerdrTab; point?: { x: number; y: number }; previousFocus: HTMLElement | null; touch: boolean; workspaces?: true; typing?: true } | null>(null);
+  // whether the press on the row came while a pane's field held the typing (a phone's keyboard up): read before the press moves the focus
+  const typingAtPress = useRef(false);
+  // the sample is the press's own: taken once by the menu that press opens, and never by a keyboard's activation
+  const takeTyping = (fromPointer: boolean): { typing?: true } => {
+    const typing = typingAtPress.current && fromPointer;
+    typingAtPress.current = false;
+    return typing ? { typing: true } : {};
+  };
   const [editing, setEditing] = useState<{ tabId: string; value: string } | null>(null);
-  // the name just sent, shown until herdr's snapshot carries it
   const [sent, setSent] = useState<{ tabId: string; label: string } | null>(null);
   const [confirm, setConfirm] = useState<{ tab: HerdrTab; title: string; body: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
-  // the tab whose name field just went: its button takes the focus back in the same commit, so the next key lands on it
+  const [room, setRoom] = useState<{ width: number; add: number; open: number; gap: number } | null>(null);
+  const [moreAnchor, setMoreAnchor] = useState<HTMLElement | null>(null);
   const refocus = useRef<string | null>(null);
-  // tabs whose close is on its way: a second press, or a held Delete, does not send another
   const closing = useRef(new Set<string>());
-  // A requested close: register focus return before the native snapshot can remove its tab.
   const closed = useRef<{ tabId: string; beside: string } | null>(null);
-  // what is on screen now, for a close that answers after the selection or the PC has moved on
   const latest = useRef({ machineId, workspaceId: workspace.workspace_id, tabId: selectedPane.tab_id });
   const stripTab = (): HTMLElement | null => strip.current?.querySelector<HTMLElement>('.tab-strip-item.is-active [role="tab"]')
     ?? strip.current?.querySelector<HTMLElement>('[role="tab"]') ?? null;
   latest.current = { machineId, workspaceId: workspace.workspace_id, tabId: selectedPane.tab_id };
   const owner = JSON.stringify([machineId, workspace.workspace_id]);
+  const draftKey = (tabId: string): string => JSON.stringify([owner, tabId]);
+  const renameDrafts = { current: {
+    get: (tabId: string) => renameDraftStore.get(draftKey(tabId)),
+    set: (tabId: string, value: string) => { renameDraftStore.set(draftKey(tabId), value); },
+    delete: (tabId: string) => { renameDraftStore.delete(draftKey(tabId)); },
+  } };
+  const editingNow = useRef(editing);
+  editingNow.current = editing;
+  useLayoutEffect(() => {
+    stripsShowing.set(owner, (stripsShowing.get(owner) ?? 0) + 1);
+    const handoff = renameHandoff;
+    renameHandoff = null;
+    const mountedIn = `${stripLayout()}|${settings.phoneTabs}`;
+    if (handoff && handoff.owner === owner && handoff.layout !== mountedIn && performance.now() - handoff.at < FOCUS_HANDOFF_MS
+      && currentTabs.current.some((tab) => tab.tab_id === handoff.tabId)) setEditing({ tabId: handoff.tabId, value: handoff.value });
+    return () => {
+      const open = editingNow.current;
+      if (open) renameHandoff = { owner, tabId: open.tabId, value: open.value, layout: mountedIn, at: performance.now() };
+      stripsShowing.set(owner, (stripsShowing.get(owner) ?? 1) - 1);
+      queueMicrotask(() => {
+        if ((stripsShowing.get(owner) ?? 0) > 0) return;
+        stripsShowing.delete(owner);
+        for (const key of renameDraftStore.keys()) if ((JSON.parse(key) as [string, string])[0] === owner) renameDraftStore.delete(key);
+      });
+    };
+  }, [owner]);
   const previousOwner = useRef(owner);
+  const longPress = useRef<{ timer: number; x: number; y: number; owner: string; tabId: string; fired: boolean; until: number } | null>(null);
+  const cancelLongPress = (): void => {
+    if (longPress.current) window.clearTimeout(longPress.current.timer);
+    longPress.current = null;
+  };
+  useEffect(() => () => { if (longPress.current) window.clearTimeout(longPress.current.timer); }, []);
   useLayoutEffect(() => {
     if (previousOwner.current === owner) return;
     previousOwner.current = owner;
+    // a press held across the change (an alert opening another PC) would open the previous PC's tab menu over this one's
+    cancelLongPress();
     // Native IDs can repeat on another PC. A pending dialog never changes its target PC.
     setPicker(null); setEditing(null); setConfirm(null); setSent(null); setError(null);
     refocus.current = null; closed.current = null;
@@ -101,27 +164,97 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, onNe
   const panes = rosterPanes(snapshot.panes.filter((pane) => pane.workspace_id === workspace.workspace_id), selectedPane.pane_id);
   // The snapshot order is authoritative; number identifies a tab and does not change on a move.
   const tabs = snapshot.tabs.filter((tab) => tab.workspace_id === workspace.workspace_id);
-  const reorder = useTabReorder({ owner: `${machineId}:${workspace.workspace_id}`, tabs, strip, moveTab,
+  // every tab still open on this PC: a tab moved to another workspace keeps its unfinished name
+  const tabIds = snapshot.tabs.map((tab) => tab.tab_id).join("\n");
+  // herdr numbers a new tab after the highest one left, so a closed tab's id comes back: its unfinished name must not come back with it
+  useEffect(() => {
+    const open = new Set(tabIds.split("\n"));
+    for (const key of renameDraftStore.keys()) {
+      const [keyOwner, tabId] = JSON.parse(key) as [string, string];
+      if (keyOwner === owner && !open.has(tabId)) renameDraftStore.delete(key);
+    }
+  }, [owner, tabIds]);
+  const moveToWorkspace = (tab: HerdrTab, targetWorkspaceId: string): void => {
+    setError(null);
+    void onMoveToWorkspace?.(tab.tab_id, targetWorkspaceId).catch((reason: unknown) => setError(routeMissing(reason) ? t("This PC's bridge does not offer this yet") : t("Move failed: {reason}", { reason: said(reason) })));
+  };
+  // Re-evaluated from the latest snapshot on move, refresh, and drop so a tab that splits or loses
+  // move eligibility mid-drag clears its sidebar highlight and never moves on drop.
+  const workspaceDropTargets = (tabId: string): ReadonlySet<string> => {
+    if (!closable || onMoveToWorkspace === undefined || !moveOffered) return EMPTY_WORKSPACE_TARGETS;
+    const tab = tabs.find((entry) => entry.tab_id === tabId);
+    if (!tab) return EMPTY_WORKSPACE_TARGETS;
+    const ownAll = snapshot.panes.filter((entry) => entry.tab_id === tab.tab_id);
+    if (ownAll.length !== 1 || !panes.some((entry) => entry.tab_id === tab.tab_id)) return EMPTY_WORKSPACE_TARGETS;
+    const targets = moveDestinations(snapshot.workspaces, ownAll[0], workspace.workspace_id);
+    return targets.length > 0 ? new Set(targets.map((entry) => entry.workspace_id)) : EMPTY_WORKSPACE_TARGETS;
+  };
+  const latestWorkspaceDrag = useRef({
+    targets: workspaceDropTargets,
+    move: (tabId: string, targetWorkspaceId: string): void => {
+      if (!workspaceDropTargets(tabId).has(targetWorkspaceId)) return;
+      const tab = tabs.find((entry) => entry.tab_id === tabId);
+      if (tab) moveToWorkspace(tab, targetWorkspaceId);
+    },
+  });
+  latestWorkspaceDrag.current = {
+    targets: workspaceDropTargets,
+    move: (tabId: string, targetWorkspaceId: string): void => {
+      if (!workspaceDropTargets(tabId).has(targetWorkspaceId)) return;
+      const tab = tabs.find((entry) => entry.tab_id === tabId);
+      if (tab) moveToWorkspace(tab, targetWorkspaceId);
+    },
+  };
+  // a watching device moves no tab (the server refuses it read_only): the order is fixed for it as for the Herdr app's
+  const reorderable = arrange && closable;
+  const externalDragActive = useRef(false);
+  const reorder = useTabReorder({ owner: `${machineId}:${workspace.workspace_id}`, tabs, strip, moveTab, fixed: !reorderable,
     failed: (reason) => setError(t("Move failed: {reason}", { reason: said(reason) })),
     stale: () => setError(t("Tab order did not refresh. Try again.")),
-    // dragged down out of the strip, a tab opens its pane in half of the pane area (lib/split.ts)
     outside: splitDrag ? {
       start: (tabId) => {
         const tab = tabs.find((entry) => entry.tab_id === tabId);
         const pane = tab ? paneFor(tab) : undefined;
-        if (pane) paneDrag.start({ machineId, paneId: pane.pane_id });
+        if (!tab || !pane) return;
+        externalDragActive.current = true;
+        paneDrag.start(
+          { machineId, paneId: pane.pane_id },
+          {
+            targets: () => latestWorkspaceDrag.current.targets(tab.tab_id),
+            move: (targetWorkspaceId) => latestWorkspaceDrag.current.move(tab.tab_id, targetWorkspaceId),
+          },
+        );
       },
-      move: paneDrag.move, back: paneDrag.back, drop: paneDrag.drop, cancel: paneDrag.cancel,
+      move: paneDrag.move,
+      back: paneDrag.back,
+      drop: (x, y) => { externalDragActive.current = false; paneDrag.drop(x, y); },
+      cancel: () => { externalDragActive.current = false; paneDrag.cancel(); },
     } : undefined,
   });
-  const nameOf = (tab: HerdrTab): string => sent?.tabId === tab.tab_id ? sent.label : tabLabel(tab, t, tabs.findIndex((candidate) => candidate.tab_id === tab.tab_id) + 1);
+  const draggedTabId = reorder.drag?.tabId ?? null;
+  const draggedWorkspaceTargets = draggedTabId === null ? "" : [...workspaceDropTargets(draggedTabId)].join("\0");
+  useLayoutEffect(() => {
+    if (draggedTabId !== null) paneDrag.refresh();
+  }, [draggedTabId, draggedWorkspaceTargets]);
+  useLayoutEffect(() => {
+    if (!splitDrag && externalDragActive.current) {
+      externalDragActive.current = false;
+      reorder.cancelDrag();
+      paneDrag.cancel();
+    }
+  }, [splitDrag]);
+  const firstLines = useSyncExternalStore(subscribeTabLabels, shownTabLabels, shownTabLabels);
+  const placeOf = (tab: HerdrTab): number => tabs.findIndex((candidate) => candidate.tab_id === tab.tab_id) + 1;
+  // a tab herdr still names by its number shows a few words of its first message (#2019); never herdr's own label
+  const autoOf = (tab: HerdrTab): string | null => settings.autoTabNames
+    ? autoTabLabel(tab, panes.filter((pane) => pane.tab_id === tab.tab_id), machineId, firstLines, placeOf(tab)) : null;
+  const givenName = (tab: HerdrTab): string => sent?.tabId === tab.tab_id ? sent.label : tabLabel(tab, t, placeOf(tab));
+  const nameOf = (tab: HerdrTab): string => sent?.tabId === tab.tab_id ? sent.label : autoOf(tab) ?? givenName(tab);
 
   useEffect(() => {
-    // the pane each tab was last seen on, per PC: a tab clicked again opens where it was left
     rememberViewedPane("tab", machineId, selectedPane.tab_id, selectedPane.pane_id);
   }, [machineId, selectedPane.tab_id, selectedPane.pane_id]);
 
-  // a picker, a name field or a question whose tab left (closed in the TUI) goes with it
   useEffect(() => {
     const here = (tabId: string): boolean => tabs.some((tab) => tab.tab_id === tabId);
     if (picker && !here(picker.tab.tab_id)) setPicker(null);
@@ -129,8 +262,6 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, onNe
     if (confirm && !here(confirm.tab.tab_id)) setConfirm(null);
     if (sent && tabs.find((tab) => tab.tab_id === sent.tabId)?.label.trim() === sent.label) setSent(null);
   });
-  // The ellipsis can disappear without crossing RowMenu's narrower sheet breakpoint.
-  // Its tab remains the focus return target even after the ellipsis is removed.
   useLayoutEffect(() => {
     if (picker?.touch && (!menuButton || picker.tab.tab_id !== selectedPane.tab_id)) setPicker(null);
   }, [menuButton, selectedPane.tab_id, picker]);
@@ -139,8 +270,6 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, onNe
     strip.current?.querySelector<HTMLElement>(`[role="tab"][data-tab-id="${CSS.escape(refocus.current)}"]`)?.focus();
     refocus.current = null;
   }, [editing]);
-  // once the snapshot has lost a closed tab, the focus it held goes to the tab beside it, or,
-  // when the strip went with it (one pane left), where a closed row's focus goes
   useLayoutEffect(() => {
     const was = closed.current;
     if (!was || tabs.some((tab) => tab.tab_id === was.tabId)) return;
@@ -150,8 +279,6 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, onNe
     const beside = strip.current?.querySelector<HTMLElement>(`[role="tab"][data-tab-id="${CSS.escape(was.beside)}"]`) ?? stripTab();
     if (beside) beside.focus(); else focusWorkspaceListToggle();
   });
-  // A tab that held the focus and went (closed here, in the TUI, or picked as the one beside a
-  // close while the roster still listed it) drops the focus to the page: it goes to the open tab
   const focusedTab = useRef<HTMLElement | null>(null);
   useLayoutEffect(() => {
     const was = focusedTab.current;
@@ -161,7 +288,29 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, onNe
     const tab = stripTab();
     if (tab) tab.focus(); else focusWorkspaceListToggle();
   });
-  // a name herdr never showed back (renamed again elsewhere) does not stay on the tab
+  const menuOpen = useRef(false);
+  const menuClosedAt = useRef(-Infinity);
+  useLayoutEffect(() => {
+    if (menuOpen.current && picker === null) menuClosedAt.current = performance.now();
+    menuOpen.current = picker !== null;
+  }, [picker]);
+  const workspaceId = workspace.workspace_id;
+  useLayoutEffect(() => {
+    const row = strip.current;
+    const wide = window.matchMedia(HEADER_TABS_QUERY).matches;
+    const handoff = focusHandoff;
+    if (handoff && handoff.workspaceId === workspaceId && handoff.wide !== wide && performance.now() - handoff.at < FOCUS_HANDOFF_MS
+      && (!document.activeElement || document.activeElement === document.body)) {
+      focusHandoff = null;
+      row?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus({ preventScroll: true });
+    }
+    return () => {
+      const dropped = !document.activeElement || document.activeElement === document.body;
+      if (row?.contains(document.activeElement) || menuOpen.current || (dropped && performance.now() - menuClosedAt.current < FOCUS_HANDOFF_MS)) {
+        focusHandoff = { workspaceId, wide, at: performance.now() };
+      }
+    };
+  }, [workspaceId]);
   useEffect(() => {
     if (!sent) return;
     const timer = window.setTimeout(() => setSent(null), 8000);
@@ -173,8 +322,6 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, onNe
     return () => window.clearTimeout(timer);
   }, [error]);
 
-  // the open tab is in view: a pane opened from the sidebar, the palette or an alert can be on a
-  // tab scrolled out of a phone's strip. Only the strip scrolls, never the page around it.
   const shown = panes.length > 0;
   const scroll = useRef<StripScroll>(STRIP_AT_REST);
   const bringOpenTab = (): void => {
@@ -188,28 +335,106 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, onNe
     const before = row.scrollLeft;
     if (item.left < view.left) row.scrollLeft -= view.left - item.left;
     else if (item.right > end) row.scrollLeft += item.right - end;
-    // where the browser really left it; a strip that did not have to move may hold a scroll of
-    // the user's whose event is still to come, and that one is left for the event to tell
     if (row.scrollLeft !== before || scroll.current.at === null) scroll.current = stripPlaced(scroll.current, row.scrollLeft);
   };
   useLayoutEffect(() => {
     scroll.current = stripSelected(scroll.current);
   }, [selectedPane.tab_id]);
   useLayoutEffect(bringOpenTab, [selectedPane.tab_id, tabs.length, shown, menuButton]);
-  // A face that arrives after that (lib/fontFaces.ts) redraws every name wider or narrower with
-  // no tab added or opened, so the open tab is brought into view again for each: unless the user
-  // has scrolled the strip themselves since a tab was last opened (lib/tabStripScroll.ts), and is
-  // looking at other tabs. A chunk can come long after the page, with the first Korean on it.
   const faces = useFacesArrived();
   useLayoutEffect(() => {
     if (!scroll.current.moved) bringOpenTab();
   }, [faces]);
+  // a mouse wheel turns vertically: over a strip whose tabs do not fit it moves them sideways.
+  // Anything with sideways motion (a trackpad, even a mostly vertical diagonal swipe) is the
+  // browser's: moved by deltaY alone, the strip would go against the swipe's sideways part (#2103).
+  // React's own onWheel is passive, so the listener is the strip's own; `end` coming or going (a
+  // split opened or closed) draws the strip as a new node, which needs it again.
+  const tabsHidden = !phoneRow && tabRowHidden(cramped, tabs.length, inHeader);
+  const currentTabs = useRef(tabs);
+  currentTabs.current = tabs;
+  const openLongPress = (pressed: NonNullable<typeof longPress.current>, anchor: HTMLElement, tab: HerdrTab, active: boolean): void => {
+    window.clearTimeout(pressed.timer);
+    if (longPress.current !== pressed || pressed.fired) return;
+    if (pressed.owner !== previousOwner.current || !anchor.isConnected || !currentTabs.current.some((entry) => entry.tab_id === pressed.tabId)) { longPress.current = null; return; }
+    pressed.fired = true;
+    pressed.until = Infinity;
+    setPicker({ anchor, tab, previousFocus: anchor, touch: active, ...takeTyping(true) });
+  };
+  const liftLongPress = (): void => {
+    const pressed = longPress.current;
+    if (!pressed) return;
+    if (pressed.fired) pressed.until = performance.now() + LONG_PRESS_CLICK_MS;
+    else cancelLongPress();
+  };
+  useLayoutEffect(() => {
+    if (tabsHidden && editing === null) setPicker(null);
+  }, [tabsHidden, editing]);
+  useLayoutEffect(() => {
+    const row = strip.current;
+    if (!browserTabs || !row) { setRoom(null); return; }
+    const measure = (): void => {
+      const add = row.querySelector<HTMLElement>(".tab-strip-add");
+      const addWidth = add ? add.getBoundingClientRect().width + (Number.parseFloat(getComputedStyle(add).marginLeft) || 0) : 0;
+      const openTab = row.querySelector<HTMLElement>(".tab-strip-item.is-active");
+      const openWidth = (openTab && Number.parseFloat(getComputedStyle(openTab).minWidth)) || TAB_MIN_WIDTH;
+      const gap = Number.parseFloat(getComputedStyle(row).columnGap) || 0;
+      setRoom((was) => was?.width === row.clientWidth && was.add === addWidth && was.open === openWidth && was.gap === gap ? was : { width: row.clientWidth, add: addWidth, open: openWidth, gap });
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(row);
+    return () => observer.disconnect();
+  }, [browserTabs, shown, tabsHidden]);
+  useEffect(() => {
+    const row = strip.current;
+    if (!row) return;
+    const onWheel = (event: WheelEvent): void => {
+      if (event.ctrlKey || event.deltaX !== 0 || event.deltaY === 0 || row.scrollWidth <= row.clientWidth) return;
+      event.preventDefault();
+      // deltaY is in pixels, lines (Firefox's mouse wheel) or pages, as deltaMode says
+      const step = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? Number.parseFloat(getComputedStyle(row).fontSize) * 1.5 || 16
+        : event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? row.clientWidth : 1;
+      row.scrollLeft += event.deltaY * step;
+    };
+    row.addEventListener("wheel", onWheel, { passive: false });
+    return () => row.removeEventListener("wheel", onWheel);
+  }, [shown, tabsHidden, end === undefined]);
   const onScroll = (): void => {
     const row = strip.current;
     if (row) scroll.current = stripScrolled(scroll.current, row.scrollLeft, row.scrollWidth - row.clientWidth);
   };
 
-  if (!shown || (cramped && tabs.length === 1)) return null;
+  const beginRename = (tab: HerdrTab): void => {
+    setError(null);
+    const saved = sent?.tabId === tab.tab_id ? sent.label : customTabLabel(tab, tabs.findIndex((candidate) => candidate.tab_id === tab.tab_id) + 1) ?? "";
+    const draft = renameDrafts.current.get(tab.tab_id);
+    setEditing({ tabId: tab.tab_id, value: draft !== undefined ? draft : saved });
+  };
+  useLayoutEffect(() => {
+    if (renameRequest === null) return;
+    const tab = tabs.find((candidate) => candidate.tab_id === selectedPane.tab_id);
+    if (tab && shown && !tabsHidden && editing?.tabId !== tab.tab_id && renameOffered) beginRename(tab);
+    onRenameHandled?.();
+  }, [renameRequest]);
+  useLayoutEffect(() => {
+    if (closeRequest === null) return;
+    const tab = tabs.find((candidate) => candidate.tab_id === selectedPane.tab_id);
+    if (tab && shown && !tabsHidden && closable) requestClose(tab);
+    onCloseHandled?.();
+  }, [closeRequest]);
+
+  // the More list is long (it holds every tab that does not fit): letters typed over it jump to the next tab whose
+  // name starts with them, as a native menu's typeahead does (G-160). RowMenu's own type-ahead does it; a second
+  // one here would move the focus twice per letter and skip a tab sharing its first letter
+  if (!shown) return null;
+  const rowShown = !tabsHidden || editing !== null;
+  const openIndex = Math.max(0, tabs.findIndex((tab) => tab.tab_id === selectedPane.tab_id));
+  const editingIndex = editing ? tabs.findIndex((tab) => tab.tab_id === editing.tabId) : -1;
+  const inRow = room === null ? null : new Set(tabsInRow(tabs.length, openIndex, room.width, room.add, room.open, editingIndex, room.gap));
+  const leftOut = inRow === null ? [] : tabs.filter((_, index) => !inRow.has(index));
+  const drawnNext = (index: number): boolean => inRow === null ? index + 1 < tabs.length : inRow.has(index + 1);
+  if (moreAnchor && leftOut.length === 0) setMoreAnchor(null);
 
   const panesOf = (tab: HerdrTab): PaneInfo[] => panes.filter((pane) => pane.tab_id === tab.tab_id);
   const paneFor = (tab: HerdrTab): PaneInfo | undefined => {
@@ -221,21 +446,51 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, onNe
       ?? own[0];
   };
 
+  // where a split tab shows one pane at a time, its open tab is that pane: the chip names it and wears its mark
+  const openPaneOf = (tab: HerdrTab): PaneInfo | null => soloPanes && tab.tab_id === selectedPane.tab_id && panesOf(tab).length > 1 ? selectedPane : null;
+  // a name someone gave the tab is never covered
+  const chipName = (tab: HerdrTab): string => {
+    const open = openPaneOf(tab);
+    if (!open || sent?.tabId === tab.tab_id || customTabLabel(tab, placeOf(tab)) !== null) return nameOf(tab);
+    // the pane's own name first: a line learned from its terminal's first message never covers it
+    return open.label?.trim() || (settings.autoTabNames ? autoTabLabel(tab, [open], machineId, firstLines, placeOf(tab)) : null) || displayPaneTitle(open);
+  };
+  const agentOf = (tab: HerdrTab): PaneInfo["agent"] => paneFor(tab)?.agent ?? panesOf(tab).find((pane) => pane.agent)?.agent ?? null;
+  // the chip alone wears the open pane's mark: the tab sheet keeps the tab's own
+  const chipAgentOf = (tab: HerdrTab): PaneInfo["agent"] => {
+    const open = openPaneOf(tab);
+    return open ? open.agent ?? null : agentOf(tab);
+  };
+  // the agent's name as herdr shows it ("OmO" for omo), for the tab's spoken description
+  const agentNameOf = (tab: HerdrTab): string | null => {
+    const open = openPaneOf(tab);
+    if (open) return open.agent ? open.display_agent?.trim() || open.agent : null;
+    const opens = paneFor(tab);
+    const pane = opens?.agent ? opens : panesOf(tab).find((candidate) => candidate.agent);
+    return pane?.display_agent?.trim() || pane?.agent || null;
+  };
+  const statusOf = (tab: HerdrTab): KnownStatus => rollupStatus(panesOf(tab).map((pane) => paneStatus(pane as HerdrPane)));
+  const statusMark = (status: KnownStatus): ReactNode => settings.statusIndicators === "classic"
+    ? <span className="tab-strip-dot" data-status={status} aria-hidden="true" />
+    : <span className="tab-strip-dot tab-strip-glyph" data-status={status} aria-hidden="true">{indicatorGlyph(status, settings.statusIndicators)}</span>;
+  const busyStatus = (status: KnownStatus): boolean => status === "working" || status === "blocked" || status === "waiting" || status === "done";
+  const newTerminal = (): void => {
+    setError(null);
+    void onNewTerminal().catch((reason: unknown) => setError(t("New terminal failed: {reason}", { reason: said(reason) })));
+  };
+
   const focusTab = (tabId: string): void => {
     window.requestAnimationFrame(() => strip.current?.querySelector<HTMLElement>(`[role="tab"][data-tab-id="${CSS.escape(tabId)}"]`)?.focus());
   };
 
-  const beginRename = (tab: HerdrTab): void => {
-    setError(null);
-    setEditing({ tabId: tab.tab_id, value: sent?.tabId === tab.tab_id ? sent.label : customTabLabel(tab, tabs.findIndex((candidate) => candidate.tab_id === tab.tab_id) + 1) ?? "" });
-  };
   // an empty name is not sent: herdr would keep it, and its own tab row would show nothing
   const saveRename = (tab: HerdrTab): void => {
     const label = editing?.value.trim() ?? "";
     if (label === "") { setError(t("A tab needs a name.")); return; }
+    renameDrafts.current.delete(tab.tab_id);
     refocus.current = tab.tab_id;
     setEditing(null);
-    if (label === nameOf(tab)) return;
+    if (label === givenName(tab)) return;
     setSent({ tabId: tab.tab_id, label });
     void renameTab(tab.tab_id, label).catch((reason: unknown) => {
       if (latest.current.machineId !== machineId || latest.current.workspaceId !== workspace.workspace_id) return;
@@ -244,7 +499,6 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, onNe
     });
   };
 
-  // the tab beside a closed one takes its place: the open pane moves there, and the focus with it
   const close = async (tab: HerdrTab): Promise<void> => {
     const index = tabs.findIndex((candidate) => candidate.tab_id === tab.tab_id);
     const beside = tabs[index + 1] ?? tabs[index - 1];
@@ -260,16 +514,21 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, onNe
       if (closed.current === focusAfterClose) closed.current = null;
       throw reason;
     } finally { closing.current.delete(key); }
-    // the answer may come after another tab, workspace or PC was picked: the open pane, and the focus, then stay
     if (latest.current.machineId !== machineId || latest.current.workspaceId !== workspace.workspace_id) return;
-    // the last tab took its workspace, and the strip, with it: focus goes where a closed row's goes
     if (!beside) { focusWorkspaceListToggle(); return; }
     const pane = paneFor(beside);
     if (latest.current.tabId === tab.tab_id && pane) onSelectPane(pane.pane_id);
     if (strip.current?.contains(document.activeElement) || document.activeElement === document.body) focusTab(beside.tab_id);
   };
+  // every pane of the tab by id, the ones the strip leaves out of its list (a DAG viewer's) included
+  const tabLocked = (tab: HerdrTab): boolean => snapshot.panes.some((pane) => pane.tab_id === tab.tab_id && paneLocked(pane.pane_id));
+  // a lock that lands while the confirmation is open (from another browser) takes the confirmation with it
+  if (confirm && tabLocked(confirm.tab)) setConfirm(null);
   const requestClose = (tab: HerdrTab): void => {
+    if (tabLocked(tab)) return;
     setError(null);
+    const own = snapshot.panes.filter((pane) => pane.tab_id === tab.tab_id);
+    const what = own.length === 1 && own[0] ? displayPaneTitle(own[0]) : t("{n} panes", { n: own.length });
     // a turn that waits on its background work would lose that work too
     const busy = panesOf(tab).some((pane) => { const status = paneStatus(pane as HerdrPane); return status === "working" || status === "blocked" || status === "waiting"; });
     if (tabs.length > 1 && !busy) {
@@ -279,17 +538,17 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, onNe
     setConfirm({
       tab,
       title: t("Close tab {name}?", { name: nameOf(tab) }),
-      body: tabs.length > 1
+      body: `${tabs.length > 1
         ? t("An agent in it is still at work, and stops with the tab.")
-        : t("It is the last tab of {workspace}: the workspace closes with it, and the agents and shells in it stop.", { workspace: workspace.label }),
+        : t("It is the last tab of {workspace}: the workspace closes with it, and the agents and shells in it stop.", { workspace: workspace.label })} ${what}`,
     });
   };
 
-  // arrows move between the tabs; Enter or Space on one opens it, as any button; F2 names it, Delete closes it
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
     const buttons = [...event.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]')];
     const index = buttons.indexOf(document.activeElement as HTMLElement);
     if (index < 0) return;
+    typingAtPress.current = false;
     if (event.altKey && event.shiftKey && !event.ctrlKey && !event.metaKey && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
       event.preventDefault(); event.stopPropagation();
       const tabId = buttons[index]?.dataset["tabId"];
@@ -303,6 +562,7 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, onNe
       if (tab && !event.repeat) setPicker({ anchor, tab, previousFocus: anchor, touch: false });
       return;
     }
+    if (event.key === "F2" && !renameOffered) return;
     if (event.key === "F2" || event.key === "Delete") {
       // a held key is one press: the focus moves to the tab beside a closed one
       if (event.repeat) { event.preventDefault(); return; }
@@ -318,64 +578,104 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, onNe
     buttons[next]?.focus();
   };
 
+  // A pick from the tab's pane list, made while a pane's field held the typing (a phone's keyboard up),
+  // gives the typing to the picked pane's field, still inside the tap: the pane is drawn at once and
+  // focused, so the keyboard comes back on the pane now shown and the next letter goes there.
+  const typingInPane = (): boolean => document.activeElement instanceof HTMLElement && document.activeElement.closest(".pane-frame") !== null
+    && (document.activeElement.matches("input, textarea") || document.activeElement.isContentEditable);
+  const pickPane = (pane: PaneInfo, typing: boolean): void => {
+    if (!typing) { onSelectPane(pane.pane_id); return; }
+    flushSync(() => onSelectPane(pane.pane_id));
+    // the picked pane's tab, zoomed, goes on showing herdr's zoomed pane (useSelection returns the pick to it): the typing goes to the pane in view
+    const layout = snapshot.layouts?.find((entry) => entry.tab_id === pane.tab_id);
+    const shown = layout?.zoomed ? layout.focused_pane_id : pane.pane_id;
+    const frame = strip.current?.closest(".pane-slot, .pane-column")?.querySelector(`[data-layout-pane="${CSS.escape(shown)}"]`)
+      ?? document.querySelector(`[data-layout-pane="${CSS.escape(shown)}"]`);
+    const field = paneInput(frame);
+    // never a field the canvas does not draw (a hidden pane's is visibility: hidden): the focus would go nowhere
+    if (field && getComputedStyle(field).visibility === "visible") field.focus({ preventScroll: true });
+  };
+
   const openPicker = (event: MouseEvent<HTMLElement>, tab: HerdrTab): void => {
     reorder.cancelDrag();
     const touch = event.type !== "contextmenu";
+    const pointerType = (event.nativeEvent as { pointerType?: string } | undefined)?.pointerType;
+    const fromPointer = touch
+      ? event.detail !== 0
+      : event.clientX !== 0 || event.clientY !== 0 || pointerType === "touch" || pointerType === "pen";
+    const typing = takeTyping(fromPointer);
     const tabButton = event.currentTarget.parentElement?.querySelector<HTMLElement>('[role="tab"]') ?? null;
     setPicker(touch && picker?.tab.tab_id === tab.tab_id ? null : { anchor: event.currentTarget, tab,
       point: !touch && (event.clientX !== 0 || event.clientY !== 0) ? { x: event.clientX, y: event.clientY } : undefined,
-      previousFocus: touch ? tabButton : document.activeElement instanceof HTMLElement ? document.activeElement : null, touch });
+      previousFocus: touch ? tabButton : document.activeElement instanceof HTMLElement ? document.activeElement : null, touch,
+      ...typing });
   };
 
-  // Native tab menu: pane actions live on the pane itself. A split tab drawn one pane at a time
-  // has no other way to its panes, so they lead its menu, the open one marked.
-  // The touch menu also holds the open pane's actions, between its panes and the tab's own,
   // A one-pane-at-a-time canvas omits split and zoom, but must keep unzoom to free the other panes.
-  const pickerItems = (tab: HerdrTab, touch: boolean): RowMenuItem[] => {
+  const pickerItems = (tab: HerdrTab, touch: boolean, typing: boolean): RowMenuItem[] => {
     const own = soloPanes ? panesOf(tab) : [];
     const layout = snapshot.layouts?.find((entry) => entry.tab_id === tab.tab_id);
+    const tabItems = tabActions(tab);
+    const paneList = own.length < 2 ? [] : own.map((pane): RowMenuItem => ({
+      id: `pane:${pane.pane_id}`, label: displayPaneTitle(pane), icon: Terminal,
+      glyph: pane.agent ? <AgentMark agent={pane.agent} size={16} /> : undefined,
+      current: pane.pane_id === selectedPane.pane_id, run: () => pickPane(pane, typing),
+    }));
+    // the pane's actions list the tab's panes too where the tab row counts as hidden (the header's tabs): once is enough
+    const listed = [...tabItems, ...paneList];
     const paneItems = touch && tab.tab_id === selectedPane.tab_id
-      ? (paneActions?.(selectedPane.pane_id) ?? []).filter((item) => !soloPanes
-        || (item.id === "zoom" ? layout?.zoomed : item.id !== "split-right" && item.id !== "split-down")) : [];
+      ? withoutTabTwins((paneActions?.(selectedPane.pane_id) ?? []).filter((item) => !listed.some((own) => own.id === item.id) && (!soloPanes
+        || (item.id === "zoom" ? layout?.zoomed : item.id !== "split-right" && item.id !== "split-down" && item.id !== "bring-pane"))), [...tabItems, ...(paneActions?.(selectedPane.pane_id) ?? [])], panesOf(tab).length === 1) : [];
     const groups: RowMenuItem[][] = [
-      own.length < 2 ? [] : own.map((pane): RowMenuItem => ({
-        id: `pane:${pane.pane_id}`, label: displayPaneTitle(pane), icon: Terminal,
-        glyph: pane.agent ? <AgentMark agent={pane.agent} size={16} /> : undefined,
-        current: pane.pane_id === selectedPane.pane_id, run: () => onSelectPane(pane.pane_id),
-      })),
+      paneList,
       paneItems,
-      tabActions(tab),
+      tabItems,
     ].filter((group) => group.length > 0);
     return groups.flatMap((group, at) => at === 0 ? group : group.map((item, index) => index === 0 ? { ...item, divider: true } : item));
   };
-  // the strip's + opens a shell tab; the menu keeps the dialog, where an agent is picked
-  const tabActions = (tab: HerdrTab): RowMenuItem[] => [
-    ...(!reorder.moving && tabs.findIndex((entry) => entry.tab_id === tab.tab_id) > 0
-      ? [{ id: "move-left", label: t("Move tab left"), icon: ArrowLeft, run: () => reorder.moveAdjacent(tab.tab_id, -1) }] : []),
-    ...(!reorder.moving && tabs.findIndex((entry) => entry.tab_id === tab.tab_id) < tabs.length - 1
-      ? [{ id: "move-right", label: t("Move tab right"), icon: ArrowRight, run: () => reorder.moveAdjacent(tab.tab_id, 1) }] : []),
-    { id: "new-agent-tab", label: t("New tab with agent…"), icon: Bot, run: onNewTab },
-    { id: "rename-tab", label: t("Rename tab"), icon: Pencil, run: () => beginRename(tab) },
-    { id: "close-tab", label: t("Close tab"), icon: X, danger: true, run: () => requestClose(tab) },
-  ];
+  // herdr moves a tab to another workspace only as its one pane: a split tab is not offered it
+  const destinations = (tab: HerdrTab) => moveDestinations(snapshot.workspaces, snapshot.panes.find((pane) => pane.tab_id === tab.tab_id), workspace.workspace_id);
+  const canMoveOut = (tab: HerdrTab): boolean => onMoveToWorkspace !== undefined && moveOffered && panesOf(tab).length === 1 && destinations(tab).length > 0;
+  const workspaceItems = (tab: HerdrTab): RowMenuItem[] => destinations(tab).map((entry) => ({
+    id: `workspace:${entry.workspace_id}`, label: entry.label, icon: Folder, run: () => moveToWorkspace(tab, entry.workspace_id),
+  }));
+  const tabActions = (tab: HerdrTab): RowMenuItem[] => {
+    const name = nameOf(tab);
+    const about = (label: string): string => `${label} · ${name}`;
+    return [
+      ...(reorderable && !reorder.moving && tabs.findIndex((entry) => entry.tab_id === tab.tab_id) > 0
+        ? [{ id: "move-left", label: t("Move tab left"), title: about(t("Move tab left")), icon: ArrowLeft, run: () => reorder.moveAdjacent(tab.tab_id, -1) }] : []),
+      ...(reorderable && !reorder.moving && tabs.findIndex((entry) => entry.tab_id === tab.tab_id) < tabs.length - 1
+        ? [{ id: "move-right", label: t("Move tab right"), title: about(t("Move tab right")), icon: ArrowRight, run: () => reorder.moveAdjacent(tab.tab_id, 1) }] : []),
+      ...(canMoveOut(tab) ? [{ id: "move-workspace", label: t("Move to workspace…"), title: t("Move {tab} to", { tab: name }), icon: FolderInput, disabled: !closable,
+        run: () => { if (picker) setPicker({ ...picker, workspaces: true }); } }] : []),
+      { id: "new-agent-tab", label: t("New tab with agent…"), icon: Bot, disabled: !closable, run: onNewTab },
+      ...(!renameOffered ? [] : [{ id: "rename-tab", label: t("Rename tab"), title: about(t("Rename tab")), icon: Pencil, disabled: !closable, run: () => beginRename(tab) }]),
+      ...(tabLocked(tab) || !closable ? [] : [{ id: "close-tab", label: t("Close tab"), title: t("Close {tab}", { tab: name }), icon: X, danger: true, run: () => requestClose(tab) }]),
+    ];
+  };
 
-  // the pane region every tab governs, as App names it. App gives that region the tabpanel role
-  // only while the pane's own tab is in this snapshot (paneTabPanelLabel); the same call answers
-  // here, so a tab never claims to control a panel that is not standing there as one.
   const panePanel = paneTabPanelLabel(snapshot, selectedPane, t) !== null ? panelId : undefined;
   const row = (
-      <div ref={strip} className="tab-strip" role="tablist" aria-label={t("Tabs of {workspace}", { workspace: workspace.label })} aria-busy={reorder.moving} onKeyDown={onKeyDown} onScroll={onScroll}
+      <div ref={strip} className="tab-strip" role="tablist"
+        onPointerDownCapture={(event) => { if (event.currentTarget.contains(event.target as Node)) typingAtPress.current = typingInPane(); }} aria-label={t("Tabs of {workspace}", { workspace: workspace.label })} aria-busy={reorder.moving} onKeyDown={onKeyDown} onScroll={onScroll}
         onFocus={(event) => { if (event.target.getAttribute("role") === "tab") focusedTab.current = event.target; }}
         onBlur={(event) => { if (event.relatedTarget !== null) focusedTab.current = null; }}>
         {tabs.map((tab, index) => {
+          if (inRow !== null && !inRow.has(index)) return null;
           const active = tab.tab_id === selectedPane.tab_id;
           const own = panesOf(tab);
-          // Settle each pane's wait before rolling up, so a sibling's RUN or DONE stays visible.
-          const status = rollupStatus(own.map((pane) => paneStatus(pane as HerdrPane)));
+          const status = statusOf(tab);
+          const agent = chipAgentOf(tab);
           const pickerOpen = picker?.tab.tab_id === tab.tab_id;
           const name = nameOf(tab);
+          const shownName = chipName(tab);
+          const tabStatusId = `${stripId}-desc-${tab.tab_id}`;
+          const tabDescription = [agentNameOf(tab) ?? (browserTabs || phoneRow ? t("Shell") : null), status !== "unknown" ? t(STATUS_WORD[status]) : null].filter(Boolean).join(" · ");
+          const paneTitle = own.length === 1 && own[0] ? displayPaneTitle(own[0]) : t("{n} panes", { n: own.length });
+          const tabTitle = paneTitle.includes(shownName) ? paneTitle : `${shownName} — ${paneTitle}`;
           return (
-            <div className={`tab-strip-item${active ? " is-active" : ""}${own.length > 1 ? " has-panes" : ""}${editing?.tabId === tab.tab_id ? " is-editing" : ""}${reorder.drag?.tabId === tab.tab_id ? " is-dragging" : ""}${reorder.drag?.boundary === index ? " is-drop-before" : ""}${reorder.drag?.boundary === tabs.length && index === tabs.length - 1 ? " is-drop-after" : ""}`} key={tab.tab_id}>
+            <div className={`tab-strip-item${active ? " is-active" : ""}${own.length > 1 ? " has-panes" : ""}${editing?.tabId === tab.tab_id ? " is-editing" : ""}${reorder.drag?.tabId === tab.tab_id ? " is-dragging" : ""}${reorder.drag?.boundary === index ? " is-drop-before" : ""}${reorder.drag?.boundary === index + 1 && !drawnNext(index) ? " is-drop-after" : ""}`} key={tab.tab_id} data-tab-index={index}>
               {editing?.tabId === tab.tab_id ? (
                 <input
                   className="input tab-strip-rename"
@@ -386,7 +686,11 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, onNe
                   placeholder={name}
                   value={editing.value}
                   onFocus={(event) => event.currentTarget.select()}
-                  onChange={(event) => setEditing({ tabId: tab.tab_id, value: event.target.value })}
+                  onChange={(event) => {
+                    const nextValue = event.target.value;
+                    renameDrafts.current.set(tab.tab_id, nextValue);
+                    setEditing({ tabId: tab.tab_id, value: nextValue });
+                  }}
                   onBlur={() => setEditing(null)}
                   onKeyDown={(event) => {
                     event.stopPropagation();
@@ -403,53 +707,134 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, onNe
                   className="tab-strip-tab"
                   data-tab-id={tab.tab_id}
                   aria-selected={active}
-                  aria-haspopup="menu"
-                  aria-keyshortcuts="Shift+F10 Alt+Shift+ArrowLeft Alt+Shift+ArrowRight"
+                  aria-haspopup={popup}
+                  aria-keyshortcuts={!reorderable ? "Shift+F10" : "Shift+F10 Alt+Shift+ArrowLeft Alt+Shift+ArrowRight"}
                   aria-controls={panePanel}
+                  aria-describedby={tabDescription ? tabStatusId : undefined}
                   tabIndex={active ? 0 : -1}
-                  title={own.length === 1 && own[0] ? displayPaneTitle(own[0]) : t("{n} panes", { n: own.length })}
-                  onPointerDown={(event) => reorder.onPointerDown(event, tab.tab_id)}
-                  onPointerMove={reorder.onPointerMove}
-                  onPointerUp={reorder.onPointerUp}
-                  onPointerCancel={reorder.cancelDrag}
+                  title={tabTitle}
+                  onPointerDown={(event) => {
+                    cancelLongPress();
+                    if (phoneRow && event.pointerType !== "mouse") {
+                      const anchor = event.currentTarget;
+                      const pressed = { x: event.clientX, y: event.clientY, owner, tabId: tab.tab_id, fired: false, until: Infinity, timer: 0 };
+                      longPress.current = pressed;
+                      pressed.timer = window.setTimeout(() => openLongPress(pressed, anchor, tab, active), LONG_PRESS_MS);
+                    }
+                    reorder.onPointerDown(event, tab.tab_id);
+                    const pane = event.button === 0 && !event.ctrlKey && !active ? paneFor(tab) : undefined;
+                    if (pane?.agent != null) pressPane?.(machineId, pane.pane_id);
+                  }}
+                  onPointerMove={(event) => {
+                    const pressed = longPress.current;
+                    if (pressed && !pressed.fired && Math.hypot(event.clientX - pressed.x, event.clientY - pressed.y) > LONG_PRESS_SLOP) cancelLongPress();
+                    reorder.onPointerMove(event);
+                  }}
+                  onPointerUp={(event) => { liftLongPress(); reorder.onPointerUp(event); }}
+                  // the lift of a held press sends no mouse events or click: the focus they move would close the menu it opened
+                  onTouchEnd={(event) => { if (longPress.current?.fired) event.preventDefault(); }}
+                  onPointerCancel={() => { liftLongPress(); reorder.cancelDrag(); }}
                   onLostPointerCapture={reorder.cancelDrag}
                   onDragStart={(event) => event.preventDefault()}
                   onMouseDown={(event) => { if (event.button === 2 || (event.button === 0 && event.ctrlKey)) event.preventDefault(); }}
                   onClick={(event) => {
+                    const pressed = longPress.current;
+                    if (pressed?.fired) {
+                      longPress.current = null;
+                      if (performance.now() <= pressed.until) return;
+                    }
                     if (reorder.consumeClick(event.detail) || event.ctrlKey) return;
                     event.currentTarget.focus({ preventScroll: true });
+                    // the open split tab, one pane in view: a tap lists its panes, the menu its ⋯ and a long press open
+                    if (active && soloPanes && own.length > 1) {
+                      const anchor = event.currentTarget;
+                      const typing = takeTyping(event.detail !== 0);
+                      setPicker(picker?.tab.tab_id === tab.tab_id ? null : { anchor, tab, previousFocus: anchor, touch: true, ...typing });
+                      return;
+                    }
                     const pane = paneFor(tab);
                     if (pane && pane.pane_id !== selectedPane.pane_id) onSelectPane(pane.pane_id);
                   }}
-                  onDoubleClick={() => beginRename(tab)}
-                  onContextMenu={(event) => { event.preventDefault(); openPicker(event, tab); }}
+                  onDoubleClick={!renameOffered || !closable ? undefined : () => beginRename(tab)}
+                  onContextMenu={(event) => {
+                    event.preventDefault();
+                    // Android's own long-press contextmenu can come before the timer: one path opens the menu, once
+                    const pressed = longPress.current;
+                    if (phoneRow && pressed && pressed.tabId === tab.tab_id) { openLongPress(pressed, event.currentTarget, tab, active); return; }
+                    openPicker(event, tab);
+                  }}
                   // the middle button closes a tab, as it does a browser's
-                  onAuxClick={(event) => { if (event.button === 1) { event.preventDefault(); requestClose(tab); } }}
+                  onAuxClick={(event) => { if (event.button === 1 && closable) { event.preventDefault(); requestClose(tab); } }}
                 >
-                  {(status === "working" || status === "blocked" || status === "waiting" || status === "done") && (settings.statusIndicators === "classic"
-                    ? <span className="tab-strip-dot" data-status={status} aria-hidden="true" />
-                    : <span className="tab-strip-dot tab-strip-glyph" data-status={status} aria-hidden="true">{indicatorGlyph(status, settings.statusIndicators)}</span>)}
-                  <span className="tab-strip-label">{name}</span>
+                  {busyStatus(status) && statusMark(status)}
+                  {agent ? <span className="tab-strip-agent" aria-hidden="true"><AgentMark agent={agent} size={14} /></span>
+                    : (browserTabs || phoneRow) && <span className="tab-strip-agent is-shell" aria-hidden="true"><Terminal /></span>}
+                  <span className="tab-strip-label">{shownName}</span>
+                  {(phoneRow || soloPanes) && active && own.length > 1 && (() => {
+                    const index = own.findIndex((pane) => pane.pane_id === selectedPane.pane_id) + 1;
+                    return <span className="tab-strip-position"><span aria-hidden="true">{index}/{own.length}</span><span className="visually-hidden">{", "}{t("Pane {index} of {count}", { index, count: own.length })}</span></span>;
+                  })()}
                 </button>
               )}
-              {menuButton && active && editing?.tabId !== tab.tab_id && <button type="button" className="tab-strip-menu" aria-label={t("Actions for {tab}", { tab: name })} title={t("Actions for {tab}", { tab: name })} aria-haspopup="menu" aria-expanded={pickerOpen} onClick={(event) => openPicker(event, tab)}>
+              {/* beside the tab, not in it: inside, its words would join the tab's name ("Tab 1Shell") */}
+              {tabDescription && <span id={tabStatusId} className="visually-hidden">{tabDescription}</span>}
+              {menuButton && active && !phoneRow && editing?.tabId !== tab.tab_id && <button type="button" className="tab-strip-menu" aria-label={t("Actions for {tab}", { tab: name })} title={t("Actions for {tab}", { tab: name })} aria-haspopup={popup} aria-expanded={pickerOpen} onClick={(event) => openPicker(event, tab)}>
                 <Ellipsis aria-hidden="true" />
+              </button>}
+              {browserTabs && closable && editing?.tabId !== tab.tab_id && !tabLocked(tab) && <button type="button" className="tab-strip-close" tabIndex={-1} aria-label={t("Close {tab}", { tab: name })} title={t("Close {tab}", { tab: name })} onClick={() => requestClose(tab)}>
+                <X aria-hidden="true" />
               </button>}
             </div>
           );
         })}
-        <button type="button" className="tab-strip-add" aria-label={t("New terminal")} title={t("New terminal")}
-          onClick={() => { setError(null); void onNewTerminal().catch((reason: unknown) => setError(t("New terminal failed: {reason}", { reason: said(reason) }))); }}>
+        {!phoneRow && <button type="button" className="tab-strip-add" disabled={!closable} aria-label={t("New terminal")} title={!closable ? `${t("New terminal")} · ${t("View only")}` : t("New terminal")} onClick={newTerminal}>
           <Plus aria-hidden="true" />
-        </button>
-        {error && <span className="tab-strip-error" role="alert">{error}</span>}
+        </button>}
+        {leftOut.length > 0 && <button type="button" className="tab-strip-more" aria-label={t("{n} more tabs", { n: leftOut.length })} title={t("{n} more tabs", { n: leftOut.length })}
+          aria-haspopup={popup} aria-expanded={moreAnchor !== null} onClick={(event) => setMoreAnchor(moreAnchor ? null : event.currentTarget)}>
+          <ChevronDown aria-hidden="true" />{leftOut.length}
+        </button>}
+        {error && popup !== "dialog" && <span className="tab-strip-error" role="alert">{error}</span>}
       </div>
   );
+  const openTab = tabs.find((tab) => tab.tab_id === selectedPane.tab_id);
+  // a menu left open draws the tab as it is now: a rename from elsewhere is not sent back over
+  const pickedTab = picker ? tabs.find((tab) => tab.tab_id === picker.tab.tab_id) ?? picker.tab : null;
+  const tabItem = (tab: HerdrTab): RowMenuItem => {
+    const status = statusOf(tab);
+    const agent = agentOf(tab);
+    return {
+      id: `tab:${tab.tab_id}`, label: nameOf(tab), icon: Terminal,
+      glyph: <span className="tab-sheet-marks" aria-hidden="true">{statusMark(status)}{agent ? <AgentMark agent={agent} size={18} /> : <Terminal aria-hidden="true" />}</span>,
+      ...(busyStatus(status) ? { hint: t(STATUS_WORD[status]) } : {}),
+      current: tab.tab_id === selectedPane.tab_id,
+      run: () => {
+        const pane = paneFor(tab);
+        if (pane && pane.pane_id !== selectedPane.pane_id) onSelectPane(pane.pane_id);
+      },
+    };
+  };
+  const sheetItems = (): RowMenuItem[] => [
+    ...tabs.map((tab): RowMenuItem => ({
+      ...tabItem(tab),
+      ...(tabLocked(tab) || !closable ? {} : { aside: { label: t("Close {tab}", { tab: nameOf(tab) }), icon: X, run: () => requestClose(tab) } }),
+    })),
+    ...(openTab && closable ? tabActions(openTab).filter((item) => item.id === "move-left" || item.id === "move-right") : [])
+      .map((item, index) => index === 0 ? { ...item, divider: true } : item),
+    { id: "new-terminal", label: t("New terminal"), icon: Plus, divider: true, disabled: !closable, run: newTerminal },
+    { id: "new-agent-tab", label: t("New tab with agent…"), icon: Bot, disabled: !closable, run: onNewTab },
+  ];
   return (
     <>
-      {end === undefined ? row : <div className="tab-strip-row">{row}<div className="tab-strip-end">{end}</div></div>}
-      {picker && <RowMenu anchor={picker.anchor} point={picker.point} restoreFocusTo={picker.previousFocus}
-        title={nameOf(picker.tab)} items={pickerItems(picker.tab, picker.touch)} align="start" onClose={() => setPicker(null)} />}
+      {!rowShown ? (error && <p className="pane-notice" role="alert">{error}</p>)
+        : end === undefined ? row : <div className={`tab-strip-row${browserTabs ? " browser-tabs" : ""}`}>{row}<div className="tab-strip-end">{end}</div></div>}
+      {rowShown && error && popup === "dialog" && <p className="pane-notice tab-strip-notice" role="alert">{error}</p>}
+      {picker && pickedTab && <RowMenu key={picker.workspaces ? "workspaces" : "tab"} anchor={picker.anchor} point={picker.point} restoreFocusTo={picker.previousFocus}
+        title={picker.workspaces ? t("Move {tab} to", { tab: nameOf(pickedTab) }) : nameOf(pickedTab)}
+        header={<span className="tab-strip-menu-target">{picker.workspaces ? t("Move {tab} to", { tab: nameOf(pickedTab) }) : nameOf(pickedTab)}</span>}
+        items={picker.workspaces ? workspaceItems(pickedTab) : pickerItems(pickedTab, picker.touch, picker.typing === true)} align="start" onClose={() => setPicker(null)} />}
+      {moreAnchor && leftOut.length > 0 && <RowMenu anchor={moreAnchor} restoreFocusTo={moreAnchor} title={t("More tabs")} items={leftOut.map(tabItem)} align="start" onClose={() => setMoreAnchor(null)} />}
+      {sheet && onSheetClose && <RowMenu anchor={sheet} title={t("Tabs of {workspace}", { workspace: workspace.label })} items={sheetItems()} onClose={onSheetClose} />}
       {confirm && <ConfirmDialog title={confirm.title} body={confirm.body} confirmLabel={t("Close tab")} onConfirm={async () => { await close(confirm.tab); setConfirm(null); }} onClose={() => setConfirm(null)} />}
     </>
   );

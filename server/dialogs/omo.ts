@@ -1,7 +1,7 @@
 import type { DialogReader, ReaderContext } from "./registry.ts";
-import { pickerPlan } from "./interaction-plan.ts";
 import { type InteractivePrompt } from "../../shared/protocol.ts";
-import { ANSI_RE, onePerPass, type AnswerStep, KEY, type OmoAsk, PI_MODEL_TAIL_RE, type ParsedPrompt, SOLID_RULE_RE, cleanLine, findLastIndex, finishPrompt, isDivider, joinWrapped, keySteps, navigationKeys, normalizeText, piModelRows, screenWidth, wrapped } from "./shared.ts";
+import type { NativeSteps } from "./step-navigate.ts";
+import { dialogReader, menuPickerInteraction, onePerPass, plainLines, type AnswerStep, type CardWords, KEY, type OmoAsk, PI_MODEL_TAIL_RE, type ParsedPrompt, type PromptDraft, SOLID_RULE_RE, cleanLine, editorRowsMatch, englishOf, findLastIndex, finishPrompt, isDivider, own, joinWrapped, keySteps, navigationKeys, normalizeText, piModelRows, screenWidth, wrapped } from "./shared.ts";
 
 // OmO's ask_user_question form (omo 5.1): `Ask user · 30m`, a tab per question then Submit, and
 // under them the active question or, on the Submit tab, the review of the answers
@@ -15,13 +15,11 @@ export const OMO_TYPING_HINT_RE = /^enter save and next\s+↑↓ back to options
 
 const OMO_OWN_ANSWER = "Type your own answer...";
 
-/** the lines a narrow pane wraps the form's key hint onto, at most */
 export const OMO_HINT_LINES = 5;
 
 /** lines of OmO's footer under the form's rule, at most: cwd and context, then model (one may wrap) */
 export const OMO_FOOTER_LINES = 3;
 
-/** never a line of OmO's footer: an input box (`>`, `❯`) or a shell's prompt */
 export const OMO_NOT_FOOTER_RE = /^[>❯›➜λ$%#]|[$%#>❯›λ]$/;
 
 // OmO's widget over its input box for a question that does not wait for its answer (omo 5.1.19)
@@ -29,11 +27,14 @@ const OMO_PENDING_STATUS_RE = /^\?\s+(?:Question pending \((\d+) unanswered\)|\d
 
 export const OMO_PENDING_HINT_RE = /^enter(?: or \S+)? to answer · \/answer · or just type your reply\b/;
 
+// between the widget's header and its question: " - " (omo 5.1.48), " — " (omo 5.1.30); the space
+// after it is left unconsumed, so separators sharing a space (`Plan - - Choose`) are each found
+const OMO_PENDING_SEPARATOR_RE = / [-—](?= )/g;
+
 interface OmoForm {
   /** the line the tab bar ends on (a narrow pane wraps it between tabs) */
   barEnd: number;
   tabs: { label: string; answered: boolean; current: boolean }[];
-  /** the Submit tab is the current one: the answers are reviewed */
   reviewing: boolean;
 }
 
@@ -69,19 +70,34 @@ function sameHeader(tab: string, header: string): boolean {
   return shown === asked || (shown.endsWith("…") && asked.startsWith(shown.slice(0, -1).trimEnd()));
 }
 
-/** The session's call is the form on screen: as many tabs, each its question's header. */
 function askOnScreen(form: OmoForm, ask: OmoAsk): boolean {
   return form.tabs.length === ask.questions.length && form.tabs.every((tab, index) => sameHeader(tab.label, ask.questions[index]!.header));
 }
 
-/** The steps for the card, from the tabs on screen, named as asked when the call is known. */
 function omoSteps(tabs: OmoForm["tabs"], ask: OmoAsk | null): InteractivePrompt["steps"] {
   return tabs.length > 1 ? tabs.map((tab, index) => ({ ...tab, label: ask?.questions[index]?.header ?? tab.label })) : undefined;
 }
 
-/** The card's title: where the question stands among several, else its header. */
-function omoTitle(tabs: OmoForm["tabs"], index: number, ask: OmoAsk | null): string {
-  return tabs.length > 1 ? `Question ${index + 1} of ${tabs.length}` : ask?.questions[index]?.header ?? tabs[index]!.label;
+/**
+ * OmO's own keys move between its tabs, a question left unanswered: Tab on, Shift+Tab back,
+ * through Submit (senpi ask-user-question-keys.js, 5.1.51). Only the tab bar on
+ * screen says which tab shows, so a form cut off above it gets its steps and nothing to tap; and
+ * only the session's call names the form, so a form no call names gets nothing to tap either.
+ */
+function omoNavigation(form: OmoForm | null, tabs: OmoForm["tabs"], index: number, ask: OmoAsk | null): Pick<PromptDraft, "steps" | "can_step_back" | "can_step_next"> & { nativeSteps?: NativeSteps } {
+  const steps = omoSteps(tabs, ask);
+  if (!form || !steps || !ask?.id) return { steps };
+  const at = form.reviewing ? tabs.length : index;
+  return {
+    steps: steps.map((step) => step.current ? step : { ...step, can_navigate: true }),
+    can_step_back: at > 0,
+    can_step_next: !form.reviewing,
+    nativeSteps: { identity: JSON.stringify([ask.id, ask.questions.map((question) => [question.header, question.question, question.multiSelect, question.options.map((option) => option.label)])]), index: at, count: tabs.length + 1, next: KEY.tab, previous: KEY.backtab },
+  };
+}
+
+function omoTitle(tabs: OmoForm["tabs"], index: number, ask: OmoAsk | null): CardWords {
+  return tabs.length > 1 ? own("Question {n} of {total}", { n: index + 1, total: tabs.length }) : ask?.questions[index]?.header ?? tabs[index]!.label;
 }
 
 /**
@@ -92,14 +108,22 @@ function omoWalk(to: number, from: number, rows: number): string[] {
   return from >= 0 ? navigationKeys(to - from) : [...navigationKeys(-rows), ...navigationKeys(to)];
 }
 
-/** "Submit (1/2 answered)": how many of the form's questions have an answer. */
 function omoAnsweredCount(lines: string[], from: number, to: number): number | null {
   const match = /Submit \((\d+)\/\d+ answered\)/.exec(lines.slice(from, to).map(cleanLine).join(" "));
   return match ? Number(match[1]) : null;
 }
 
+/** The `>` marks the first row only; the form's Submit line ends the field, or a review's notice (`! …`) above it. */
+export function omoEditorRows(lines: string[], field: number, hint: number): string[] {
+  const submit = findLastIndex(lines.slice(field + 1, hint), (line) => /^\s*Submit \(\d+\/\d+ answered\)/.test(line));
+  const notice = lines.slice(field + 1, field + 1 + Math.max(submit, 0)).findIndex((line) => /^\s*! /.test(line));
+  if (submit >= 0 && notice >= 0) return [lines[field]?.replace(/^\s*> ?/, "") ?? "", ...lines.slice(field + 1, field + 1 + notice)];
+  if (submit < 0) return [];
+  const first = lines[field]?.replace(/^\s*> ?/, "") ?? "";
+  return [first, ...lines.slice(field + 1, field + 1 + submit)];
+}
+
 interface OmoQuestionView {
-  /** the question's lines; none when the pane cut them off */
   question: string[];
   /** the options in view: a pane too short for the form shows only the last ones */
   rows: { number: number; label: string[]; description: string[]; selected: boolean }[];
@@ -131,7 +155,6 @@ function omoQuestionView(lines: string[], start: number, end: number, cut: boole
     const indent = raw.search(/\S/);
     const selected = line.startsWith("→");
     const text = line.replace(/^→\s+/, "");
-    // the row's label, cut by a narrow pane: "Type your own" / "answer..."
     if ((selected || indent >= 2) && /^Type your own\b/.test(text)) {
       view.own = { selected, lineIndex: index };
       continue;
@@ -151,21 +174,19 @@ function omoQuestionView(lines: string[], start: number, end: number, cut: boole
 }
 
 /**
- * The question of the session's call a cut-off form shows: the one whose options end with the
- * rows in view, each matched by its first line (which the pane may cut). Unique, or -1.
+ * A cut-off form that more than one question of a call fits: it names none of them, and it counts against every
+ * other open call it might be, instead of leaving the only other call that fits to take it (#2092).
  */
-function askedQuestion(view: OmoQuestionView, ask: OmoAsk): number {
+const AMBIGUOUS = "ambiguous" as const;
+
+function askedQuestion(view: OmoQuestionView, ask: OmoAsk, shows: (index: number) => boolean = () => true): number | typeof AMBIGUOUS {
   const start = (raw: string): string => comparable(cleanLine(raw).replace(/^(?:→\s+)?\d+\.\s+/, "").replace(/\s+✓$/, ""));
   const last = view.rows.at(-1)?.number;
   const matches = ask.questions.flatMap((question, index) => question.options.length === last
-    && view.rows.every((row) => comparable(question.options[row.number - 1]!.label).startsWith(start(row.label[0]!))) ? [index] : []);
-  return matches.length === 1 ? matches[0]! : -1;
+    && view.rows.every((row) => comparable(question.options[row.number - 1]!.label).startsWith(start(row.label[0]!))) && shows(index) ? [index] : []);
+  return matches.length > 1 ? AMBIGUOUS : matches[0] ?? -1;
 }
 
-/**
- * Where the form stands when its tabs are out of view: the question asked now, answered ones
- * before it when the count says so (answered in order, as the card does), none after it.
- */
 function cutSteps(ask: OmoAsk, current: number, currentAnswered: boolean, answeredCount: number | null): OmoForm["tabs"] {
   const inOrder = answeredCount !== null && answeredCount - (currentAnswered ? 1 : 0) === current;
   return ask.questions.map((question, index) => ({
@@ -181,13 +202,12 @@ function cutSteps(ask: OmoAsk, current: number, currentAnswered: boolean, answer
  *
  *    ↑↓ move  1-9 select  space select  enter next  tab next question  c comment  esc cancel
  *
- * The question and options read from the session's call when it shows; from the screen
- * otherwise, which then needs the whole form in view. Navigate to an option and confirm it;
+ * Navigate to an option and confirm it;
  * in a multiple choice, clear the previous answer (Backspace), navigate and toggle each choice
  * with Space, then move on with Tab.
  */
-function parseOmoQuestion(screen: string, ask: OmoAsk | null, trusted: boolean): ParsedPrompt | null {
-  const lines = screen.replace(ANSI_RE, "").split(/\r?\n/);
+function parseOmoQuestion(screen: string, ask: OmoAsk | null, trusted: boolean): ParsedPrompt | null | typeof AMBIGUOUS {
+  const lines = plainLines(screen);
   const hintIndex = findLastIndex(lines, (_, index) => OMO_OPTIONS_HINT_RE.test(wrapped(lines, index, OMO_HINT_LINES)));
   if (hintIndex < 0) return null;
   const form = omoForm(lines, hintIndex);
@@ -205,13 +225,16 @@ function parseOmoQuestion(screen: string, ask: OmoAsk | null, trusted: boolean):
   let question: string;
   let options: InteractivePrompt["options"];
   if (known) {
-    index = form ? form.tabs.findIndex((tab) => tab.current) : askedQuestion(view, known);
+    const shows = (asked: OmoAsk["questions"][number]): boolean => asked.multiSelect === multiSelect
+      && (view.rows.at(-1)?.number ?? 0) === asked.options.length
+      && (view.question.length === 0 || sameText(joinWrapped(view.question, width), asked.question))
+      && view.rows.every((row, at) => sameText(shownLabels[at]!.replace(/\s+✓$/, ""), asked.options[row.number - 1]!.label));
+    const fit = form ? form.tabs.findIndex((tab) => tab.current) : askedQuestion(view, known, (at) => shows(known.questions[at]!));
+    if (fit === AMBIGUOUS) return AMBIGUOUS;
+    index = fit;
     if (index < 0) return null;
     const asked = known.questions[index]!;
-    // the screen must show this question's rows, numbered to its last option
-    if (asked.multiSelect !== multiSelect || (view.rows.at(-1)?.number ?? 0) !== asked.options.length) return null;
-    if (view.question.length > 0 && !sameText(joinWrapped(view.question, width), asked.question)) return null;
-    if (!view.rows.every((row, at) => sameText(shownLabels[at]!.replace(/\s+✓$/, ""), asked.options[row.number - 1]!.label))) return null;
+    if (!shows(asked)) return null;
     tabs = form ? form.tabs : cutSteps(known, index, currentAnswered, omoAnsweredCount(lines, view.own.lineIndex, hintIndex));
     question = normalizeText(asked.question);
     options = asked.options.map((option) => ({ label: normalizeText(option.label), description: option.description && normalizeText(option.description) }));
@@ -226,20 +249,20 @@ function parseOmoQuestion(screen: string, ask: OmoAsk | null, trusted: boolean):
     }));
   }
   const highlighted = view.rows.find((row) => row.selected);
-  // the cursor, when its row is in view: on an option, or on the typed answer's row
   const selectedIndex = view.own.selected ? options.length : highlighted ? highlighted.number - 1 : -1;
   const rows = options.length + 1;
   const pick = (option: number): AnswerStep[] => keySteps([...omoWalk(option, selectedIndex, rows), KEY.enter]);
+  const { nativeSteps, ...navigation } = omoNavigation(form, tabs, index, known);
   return finishPrompt("omo", {
-    // several questions: the card's steps name them, the title says where this one stands
     kind: "question", title: omoTitle(tabs, index, known),
     question, body: null, options, multi_select: multiSelect, custom_option_index: multiSelect ? null : options.length,
-    steps: omoSteps(tabs, known),
+    ...navigation,
   }, {
     omoQuestion: known?.id ? { call: known.id, index } : undefined,
+    ...(nativeSteps ? { nativeSteps } : {}),
     responder: "omo-question", menuLabels: [...options.map((option) => option.label), OMO_OWN_ANSWER], selectedIndex,
     checkedOptionIndices: view.rows.flatMap((row, at) => /\s✓$/.test(shownLabels[at]!) ? [row.number - 1] : []),
-    customMenuIndex: options.length, rejectWithEscapeIndex: null,
+    customMenuIndex: options.length,
     optionSteps: options.map((_, option) => pick(option)),
     // what was typed before stays in the row: a Backspace on the options clears the answer first
     customSteps: (text) => [...keySteps([KEY.backspace, ...omoWalk(options.length, selectedIndex, rows), KEY.enter]), { text }, ...keySteps([KEY.enter])],
@@ -265,8 +288,8 @@ function parseOmoQuestion(screen: string, ask: OmoAsk | null, trusted: boolean):
  *
  * The card offers to save what is typed (Enter, which moves on as an answer does) or to discard it.
  */
-function parseOmoTyping(screen: string, ask: OmoAsk | null, trusted: boolean): ParsedPrompt | null {
-  const lines = screen.replace(ANSI_RE, "").split(/\r?\n/);
+function parseOmoTyping(screen: string, ask: OmoAsk | null, trusted: boolean): ParsedPrompt | null | typeof AMBIGUOUS {
+  const lines = plainLines(screen);
   const hintIndex = findLastIndex(lines, (_, index) => OMO_TYPING_HINT_RE.test(wrapped(lines, index, OMO_HINT_LINES)));
   if (hintIndex < 0) return null;
   const form = omoForm(lines, hintIndex);
@@ -274,7 +297,7 @@ function parseOmoTyping(screen: string, ask: OmoAsk | null, trusted: boolean): P
   const known = ask && (!form || askOnScreen(form, ask)) ? ask : null;
   if (!trusted && !known) return null;
   const label = findLastIndex(lines.slice(0, hintIndex), (line) => /^Your answer \(/.test(cleanLine(line)));
-  const field = findLastIndex(lines.slice(0, hintIndex), (line, index) => index > label && /^>/.test(cleanLine(line)));
+  const field = lines.findIndex((line, index) => index > label && index < hintIndex && /^\s*>(?: |$)/.test(line));
   if (label < 0 || field < 0) return null;
   const typed = cleanLine(lines[field]!).replace(/^>\s?/, "").trim();
   const view = omoQuestionView(lines, form ? form.barEnd + 1 : 0, label, !form);
@@ -282,7 +305,18 @@ function parseOmoTyping(screen: string, ask: OmoAsk | null, trusted: boolean): P
   let tabs: OmoForm["tabs"];
   let question: string;
   if (known) {
-    index = form ? form.tabs.findIndex((tab) => tab.current) : view.rows.length > 0 ? askedQuestion(view, known) : -1;
+    // as parseOmoQuestion matches it, but for the choice mode, which the typing hint does not show: only a question
+    // whose whole labels are the rows in view makes the cut-off form ambiguous (#2092)
+    const width = screenWidth(lines);
+    const shownLabels = view.rows.map((row) => joinWrapped(row.label, width, /^(?:\u2192\s+)?\d+\.\s+/).replace(/\s+\u2713$/, ""));
+    const shows = (at: number): boolean => {
+      const asked = known.questions[at]!;
+      return (view.question.length === 0 || sameText(joinWrapped(view.question, width), asked.question))
+        && view.rows.every((row, rowAt) => sameText(shownLabels[rowAt]!, asked.options[row.number - 1]!.label));
+    };
+    const fit = form ? form.tabs.findIndex((tab) => tab.current) : view.rows.length > 0 ? askedQuestion(view, known, shows) : -1;
+    if (fit === AMBIGUOUS) return AMBIGUOUS;
+    index = fit;
     if (index < 0) return null;
     tabs = form ? form.tabs : cutSteps(known, index, false, null);
     question = normalizeText(known.questions[index]!.question);
@@ -292,19 +326,29 @@ function parseOmoTyping(screen: string, ask: OmoAsk | null, trusted: boolean): P
     tabs = form.tabs;
     question = joinWrapped(view.question, screenWidth(lines));
   }
-  const choices: { label: string; description: string | null; steps: AnswerStep[] }[] = [
-    { label: "Save the typed answer", description: typed || null, steps: keySteps([KEY.enter]) },
-    { label: "Discard it", description: null, steps: keySteps([KEY.escape]) },
+  const width = screenWidth(lines);
+  const steps = omoSteps(tabs, known);
+  const choices: { label: CardWords; description: string | null; steps: AnswerStep[] }[] = [
+    { label: own("Save the typed answer"), description: typed || null, steps: keySteps([KEY.enter]) },
+    { label: own("Discard it"), description: null, steps: keySteps([KEY.escape]) },
   ];
   return finishPrompt("omo", {
     // a menu: a number typed in the chat acts on the terminal's input, so it waits for Confirm
     kind: "menu", title: omoTitle(tabs, index, known), question, body: null,
     options: choices.map((choice) => ({ label: choice.label, description: choice.description })),
-    multi_select: false, custom_option_index: null, steps: omoSteps(tabs, known),
+    multi_select: false, custom_option_index: null, steps,
   }, {
-    responder: "omo-typing", menuLabels: choices.map((choice) => choice.label), selectedIndex: -1,
-    checkedOptionIndices: [], customMenuIndex: null, rejectWithEscapeIndex: null,
+    responder: "omo-typing", menuLabels: choices.map((choice) => englishOf(choice.label)), selectedIndex: -1,
     optionSteps: choices.map((choice) => choice.steps),
+    customEditorMatches: ({ prompt, text }) =>
+      prompt.responder === "omo-question" && question === prompt.question
+      && (view.question.length > 0 ? sameText(joinWrapped(view.question, width), prompt.question) : prompt.omoQuestion !== undefined)
+      && englishOf(omoTitle(tabs, index, known)) === prompt.title
+      && prompt.omoQuestion?.call === known?.id && (prompt.omoQuestion === undefined || index === prompt.omoQuestion.index)
+      && JSON.stringify(steps?.map((step) => [step.label, step.current])) === JSON.stringify(prompt.steps?.map((step) => [step.label, step.current]))
+      && (view.rows.at(-1)?.number ?? 0) === prompt.options.length
+      && view.rows.every((row) => sameText(joinWrapped(row.label, width, /^(?:→\s+)?\d+\.\s+/).replace(/\s+✓$/, ""), prompt.options[row.number - 1]?.label ?? ""))
+      && editorRowsMatch(omoEditorRows(lines, field, hintIndex), text),
   }, { call: known?.id });
 }
 
@@ -322,12 +366,11 @@ function parseOmoTyping(screen: string, ask: OmoAsk | null, trusted: boolean): P
  *    enter edit answer  ↑↓ move  tab next question  esc back
  *
  * Enter on the comment submits the form (with the comment, when one is typed); on a row it opens
- * that question again. The card offers Submit, each row to change its answer, and the comment.
- * With the tabs out of view, the session's call names the rows; a row above the screen's top
+ * that question again. With the tabs out of view, the session's call names the rows; a row above the screen's top
  * then shows by its question's header alone.
  */
 function parseOmoReview(screen: string, ask: OmoAsk | null, trusted: boolean): ParsedPrompt | null {
-  const lines = screen.replace(ANSI_RE, "").split(/\r?\n/);
+  const lines = plainLines(screen);
   const hintIndex = findLastIndex(lines, (_, index) => OMO_REVIEW_HINT_RE.test(wrapped(lines, index, OMO_HINT_LINES)));
   if (hintIndex < 0) return null;
   const form = omoForm(lines, hintIndex);
@@ -341,7 +384,6 @@ function parseOmoReview(screen: string, ask: OmoAsk | null, trusted: boolean): P
   for (; index < hintIndex; index += 1) {
     const raw = lines[index]!;
     const line = cleanLine(raw);
-    // the comment field's label, or with that cut off the field itself
     if (line.startsWith("Comment (") || line.startsWith(">")) break;
     if (!line) { if (heading >= 0 || rows.length > 0) break; continue; }
     const selected = line.startsWith("→");
@@ -351,8 +393,6 @@ function parseOmoReview(screen: string, ask: OmoAsk | null, trusted: boolean): P
   const width = screenWidth(lines);
   const shown = rows.map((row) => ({ label: joinWrapped(row.text, width, /^→\s+/), selected: row.selected }));
   const count = known ? known.questions.length : form!.tabs.length;
-  // each question's row: by its header when the call is known (rows above the screen's top are
-  // out of view), else in order, all of them
   const rowOf = known
     ? known.questions.map((question) => shown.find((row) => row.label.startsWith(`${normalizeText(question.header)}:`)))
     : shown.length === count ? shown : null;
@@ -362,13 +402,12 @@ function parseOmoReview(screen: string, ask: OmoAsk | null, trusted: boolean): P
   // a notice (`! …`) and the Submit line, both wrapped as well
   const field = rest.findIndex((line) => cleanLine(line).startsWith(">"));
   if (field < 0) return null;
-  const commentLabel = joinWrapped(rest.slice(0, field), width) || "Comment";
+  const commentLabel = joinWrapped(rest.slice(0, field), width) || own("Comment");
   const comment = cleanLine(rest[field]!).replace(/^>\s?/, "").trim();
   const after = joinWrapped(rest.slice(field + 1), width);
   const submitAt = after.search(/Submit \(\d+\/\d+ answered\)/);
   const notice = (submitAt < 0 ? after : after.slice(0, submitAt)).replace(/^!\s*/, "").trim();
   const answeredCount = omoAnsweredCount(lines, index, hintIndex);
-  // the cursor: on the comment (the row after the answers), on the answer it marks, or out of view
   const onComment = OMO_REVIEW_HINT_RE.exec(wrapped(lines, hintIndex, OMO_HINT_LINES))![1] === "submit";
   const selectedIndex = onComment ? count : rowOf.findIndex((row) => row?.selected);
   const labels = rowOf.map((row, at) => row?.label ?? normalizeText(known!.questions[at]!.header));
@@ -377,21 +416,32 @@ function parseOmoReview(screen: string, ask: OmoAsk | null, trusted: boolean): P
     answered: rowOf[at] ? !/:\s*unanswered$/.test(rowOf[at]!.label) : answeredCount === count,
     current: false,
   }));
-  const choices: { label: string; steps: AnswerStep[] }[] = [
-    { label: "Submit", steps: keySteps([...omoWalk(count, selectedIndex, count + 1), KEY.enter]) },
+  const choices: { label: CardWords; steps: AnswerStep[] }[] = [
+    { label: own("Submit"), steps: keySteps([...omoWalk(count, selectedIndex, count + 1), KEY.enter]) },
     ...labels.map((label, row) => ({ label, steps: keySteps([...omoWalk(row, selectedIndex, count + 1), KEY.enter]) })),
   ];
+  const { nativeSteps, ...navigation } = omoNavigation(form, tabs, count, known);
   return finishPrompt("omo", {
     // a menu: a number typed in the chat submits the whole form, so it waits for Confirm
-    kind: "menu", title: "Review your answers", question: submitAt < 0 ? "Submit your answers?" : after.slice(submitAt),
-    body: [notice, comment ? `Comment: ${comment}` : ""].filter(Boolean).join("\n") || null,
+    kind: "menu", title: own("Review your answers"), question: submitAt < 0 ? own("Submit your answers?") : after.slice(submitAt),
+    body: comment ? (notice ? own("{notice}\nComment: {comment}", { notice, comment }) : own("Comment: {comment}", { comment })) : notice || null,
     options: [...choices.map(({ label }) => ({ label, description: null })), { label: commentLabel, description: null }],
-    multi_select: false, custom_option_index: choices.length, steps: omoSteps(tabs, known),
+    multi_select: false, custom_option_index: choices.length, ...navigation,
   }, {
-    responder: "omo-review", menuLabels: [...labels, commentLabel], selectedIndex,
-    checkedOptionIndices: [], customMenuIndex: count, rejectWithEscapeIndex: null,
+    ...(nativeSteps ? { nativeSteps } : {}),
+    responder: "omo-review", menuLabels: [...labels, englishOf(commentLabel)], selectedIndex,
+    customMenuIndex: count,
     optionSteps: [...choices.map(({ steps }) => steps), []],
     customSteps: (text) => [...keySteps(omoWalk(count, selectedIndex, count + 1)), { text }, ...keySteps([KEY.enter])],
+    ...(onComment ? {
+      customEditorMatches: ({ prompt, text }) => {
+        const input = lines.findIndex((line, at) => at >= index && at < hintIndex && /^\s*>(?: |$)/.test(line));
+        if (input < 0 || prompt.responder !== "omo-review" || nativeSteps?.identity !== prompt.nativeSteps?.identity
+          || JSON.stringify([...choices.map(({ label }) => englishOf(label)), englishOf(commentLabel)]) !== JSON.stringify(prompt.options.map(({ label }) => label))
+          || (submitAt < 0 ? englishOf(own("Submit your answers?")) : after.slice(submitAt)) !== prompt.question) return false;
+        return editorRowsMatch(omoEditorRows(lines, input, hintIndex), text);
+      },
+    } : {}),
   }, { call: known?.id });
 }
 
@@ -400,7 +450,7 @@ function parseOmoReview(screen: string, ask: OmoAsk | null, trusted: boolean): P
  * 5.1.19): OmO goes on working, or ends its turn, and the question stays open until answered:
  *
  *    ? Question pending (2 unanswered) · 30m          (`? 2 questions pending · 30m` for several calls)
- *      표시 위치 — 음성 사용량과 추정 비용을 어디에 보여줄까요?
+ *      표시 위치 - 음성 사용량과 추정 비용을 어디에 보여줄까요?     (`—` before omo 5.1.48)
  *    [ 설정 > 음성 입력 (추천) ]  [ 설정 + 사이드바 미터 ]  [ own answer… ]
  *    +1 more question
  *    enter to answer · /answer · or just type your reply
@@ -411,19 +461,32 @@ function parseOmoReview(screen: string, ask: OmoAsk | null, trusted: boolean): P
  * No answer text is sent to the composer, even when whitespace makes its draft look empty.
  */
 function parseOmoPending(screen: string, pending: readonly OmoAsk[]): ParsedPrompt | null {
-  const lines = screen.replace(ANSI_RE, "").split(/\r?\n/);
+  const lines = plainLines(screen);
   const hintIndex = findLastIndex(lines, (_, index) => OMO_PENDING_HINT_RE.test(wrapped(lines, index)));
   if (hintIndex < 0) return null;
   const statusIndex = findLastIndex(lines.slice(0, hintIndex), (line) => OMO_PENDING_STATUS_RE.test(cleanLine(line)));
   if (statusIndex < 0 || hintIndex - statusIndex > 12) return null;
   const unanswered = OMO_PENDING_STATUS_RE.exec(cleanLine(lines[statusIndex]!))![1];
-  const shown = /^(.+?) — (.+)$/.exec(cleanLine(lines[statusIndex + 1] ?? ""));
-  if (!shown) return null;
-  // the line is cut at the pane's edge
-  const start = comparable(shown[2]!.replace(/(?:…|\.\.\.)$/, ""));
-  const matches = pending.filter((ask) => ask.wait === false).flatMap((ask) => ask.questions.flatMap((question, index) =>
-    sameHeader(shown[1]!, question.header) && comparable(question.question).startsWith(start) ? [{ ask, index }] : []));
-  if (matches.length !== 1) return null;
+  const line = cleanLine(lines[statusIndex + 1] ?? "");
+  // a header may hold the separator itself, so each place it occurs is a split to try; the line
+  // is cut at the pane's edge. A split with nothing after it still counts against the others:
+  // the cut may have left only that question's header, so a question it fits makes the line
+  // ambiguous. It never names a question on its own.
+  const splits = [...line.matchAll(OMO_PENDING_SEPARATOR_RE)].map((separator) => ({
+    header: line.slice(0, separator.index),
+    start: comparable(line.slice(separator.index + separator[0].length + 1).replace(/(?:…|\.\.\.)$/, "")),
+  }));
+  // A line cut at the pane's edge may have lost the separator itself, or its space: every question
+  // whose header and text begin with what is shown is a candidate too, so it can only make the
+  // line ambiguous.
+  const cut = /(?:\u2026|\.\.\.)$/.test(line);
+  const shown = comparable(line.replace(/(?:\u2026|\.\.\.)$/, ""));
+  const matches = pending.filter((ask) => ask.wait === false).flatMap((ask) => ask.questions.flatMap((question, index) => {
+    const fits = splits.filter((split) => sameHeader(split.header, question.header) && comparable(question.question).startsWith(split.start));
+    const fitsCut = cut && comparable(question.header + question.question).startsWith(shown);
+    return fits.length > 0 || fitsCut ? [{ ask, index, named: fits.some((split) => split.start !== "") }] : [];
+  }));
+  if (matches.length !== 1 || !matches[0]!.named) return null;
   const { ask, index } = matches[0]!;
   const asked = ask.questions[index]!;
   const tabs = cutSteps(ask, index, false, unanswered === undefined ? null : ask.questions.length - Number(unanswered));
@@ -434,9 +497,9 @@ function parseOmoPending(screen: string, pending: readonly OmoAsk[]): ParsedProm
     steps: omoSteps(tabs, ask),
   }, {
     omoQuestion: ask.id ? { call: ask.id, index } : undefined,
+    omoData: ask.id && ask.questions.length === 1 && asked.id !== undefined ? { key: asked.id, labels: asked.options.map((option) => option.label.trim()) } : undefined,
     responder: "omo-pending", menuLabels: [...options.map((option) => option.label), "Type your reply"], selectedIndex: -1,
-    checkedOptionIndices: [], customMenuIndex: asked.multiSelect ? null : options.length, rejectWithEscapeIndex: null,
-    // Validation only here: execution requires the opened form and its freshly read cursor.
+    customMenuIndex: asked.multiSelect ? null : options.length,
     optionSteps: options.map(() => []),
     customSteps: () => [],
     multiSteps: () => [],
@@ -462,7 +525,6 @@ function parseOmoPending(screen: string, pending: readonly OmoAsk[]): ParsedProm
  */
 const OMO_MODEL_HINT_RE = /^enter select\s+ctrl\+s select as default\s+ctrl\+f favorite$/i;
 
-/** the filter line right under the hint: what was typed to narrow the catalogue, if anything */
 const OMO_MODEL_FILTER_RE = /^[\u203a>\u276f](?:\s+(.*))?$/;
 
 /** OmO's notes about its catalogue, which a pane may set at column zero */
@@ -472,7 +534,6 @@ const OMO_MODEL_NOTE_RE = /^(?:Could not refresh|Refreshing model catalogs|Model
 const OMO_MODEL_TICK_RE = /\s*[\u2713\u2714]$/;
 
 function omoModelList(lines: string[]): { filterAt: number; rows: { label: string; cursor: boolean; current: boolean }[] } | null {
-  // the hint on one line, or wrapped onto a second by a narrow pane
   let hintEnd = -1;
   for (let index = lines.length - 1; index >= 0 && hintEnd < 0; index -= 1) {
     const line = cleanLine(lines[index]!);
@@ -484,28 +545,26 @@ function omoModelList(lines: string[]): { filterAt: number; rows: { label: strin
   let filterAt = hintEnd + 1;
   while (filterAt < lines.length && !cleanLine(lines[filterAt]!)) filterAt += 1;
   if (filterAt >= lines.length || !OMO_MODEL_FILTER_RE.test(cleanLine(lines[filterAt]!))) return null;
-  // a filter can leave a single model, which is still a list to pick from
   const rows = piModelRows(lines, filterAt + 1, 1);
   if (rows === null) return null;
   return { filterAt, rows: rows.map((row) => ({ ...row, label: row.label.replace(OMO_MODEL_TICK_RE, "") })) };
 }
 
 function parseOmoModel(screen: string): ParsedPrompt | null {
-  const list = omoModelList(screen.replace(ANSI_RE, "").split(/\r?\n/));
+  const list = omoModelList(plainLines(screen));
   if (list === null) return null;
   const labels = list.rows.map((row) => row.label);
   const current = list.rows.find((row) => row.current);
   return finishPrompt("omo", {
     kind: "question",
     title: "",
-    question: current ? `Select model (currently ${current.label})` : "Select model",
+    question: current ? own("Select model (currently {model})", { model: current.label }) : own("Select model"),
     body: null,
     options: labels.map((label) => ({ label, description: null })),
     multi_select: false,
     custom_option_index: null,
   }, {
-    responder: "omo-model", menuLabels: labels, selectedIndex: list.rows.findIndex((row) => row.cursor), checkedOptionIndices: [], customMenuIndex: null,
-    rejectWithEscapeIndex: null,
+    responder: "omo-model", menuLabels: labels, selectedIndex: list.rows.findIndex((row) => row.cursor),
   });
 }
 
@@ -516,7 +575,7 @@ function parseOmoModel(screen: string): ParsedPrompt | null {
  * something else under it.
  */
 export function omoModelListWaits(screen: string): boolean {
-  const lines = screen.replace(ANSI_RE, "").split(/\r?\n/);
+  const lines = plainLines(screen);
   const list = omoModelList(lines);
   if (list === null) return false;
   let rules = 0;
@@ -528,20 +587,17 @@ export function omoModelListWaits(screen: string): boolean {
       if (rules > 0 || footer > 0) return false;
       rules = 1;
     } else if (rules === 0) {
-      // the catalogue's rows, a wrapped provider tail, or one of OmO's notes under them
       if (!/^\s/.test(raw) && !/^[\u2192\u276f\u279c]/.test(line) && !PI_MODEL_TAIL_RE.test(line) && !OMO_MODEL_NOTE_RE.test(line)) return false;
     } else if (++footer > OMO_FOOTER_LINES || OMO_NOT_FOOTER_RE.test(line)) return false;
   }
   return rules === 1;
 }
 
-/** Letters and digits only: a question the pane wraps or punctuates differently still compares equal. */
 const comparable = (text: string): string => text.normalize("NFKC").replace(/[^\p{L}\p{N}]/gu, "").toLowerCase();
 
 export function sameText(shown: string, asked: string): boolean {
   const a = comparable(shown);
   const b = comparable(asked);
-  // a pane too narrow for a line may cut it with an ellipsis
   return a === b || (/…\s*$/.test(shown) && a.length >= 24 && b.startsWith(a));
 }
 
@@ -550,52 +606,22 @@ const agents = ["omo", "pi", "claude", ""] as const;
 
 const forms = onePerPass((screen: string, ctx: ReaderContext): (ParsedPrompt | null)[] => {
   const read = (ask: OmoAsk | null, trusted: boolean) => [parseOmoQuestion(screen, ask, trusted), parseOmoTyping(screen, ask, trusted), parseOmoReview(screen, ask, trusted)];
-  const matched = ctx.omoOpen.flatMap((ask) => read(ask, false)).filter((form) => form !== null);
-  return ctx.omoOpen.length > 0 ? matched.length === 1 ? matched : [] : read(ctx.omoAsk, ctx.omoTrusted);
+  if (ctx.omoOpen.length === 0) return read(ctx.omoAsk, ctx.omoTrusted).map((form) => form === AMBIGUOUS ? null : form);
+  const fits = ctx.omoOpen.flatMap((ask) => read(ask, false));
+  if (fits.includes(AMBIGUOUS)) return [];
+  const matched = fits.filter((form): form is ParsedPrompt => form !== null && form !== AMBIGUOUS);
+  return matched.length === 1 ? matched : [];
 });
 
+const formOf = (id: ParsedPrompt["responder"]) => (screen: string, ctx: ReaderContext) =>
+  forms(screen, ctx).find((form) => form?.responder === id) ?? null;
+
 export const readers: readonly DialogReader[] = [
-  {
-    id: "omo-model", agents: agents, priority: 80,
-    reread: "before-commit", list: "none",
-    interaction: (parsed) => pickerPlan(parsed, parseOmoModel,
-      parsed.options.map((_, index) => keySteps([...navigationKeys(index - parsed.selectedIndex), KEY.enter])),
-      (shown, cursor) => shown.options[cursor]?.label),
-    parse: (screen) => {
-      const parsed = parseOmoModel(screen);
-      return parsed?.responder === "omo-model" ? parsed : null;
-    },
-  },
-  {
-    id: "omo-question", agents: agents, priority: 100,
-    reread: "before-commit", list: "none",
-    parse: (screen, ctx) => {
-      const parsed = forms(screen, ctx).find((form) => form?.responder === "omo-question") ?? null;
-      return parsed?.responder === "omo-question" ? parsed : null;
-    },
-  },
-  {
-    id: "omo-typing", agents: agents, priority: 110,
-    reread: "none", list: "none",
-    parse: (screen, ctx) => {
-      const parsed = forms(screen, ctx).find((form) => form?.responder === "omo-typing") ?? null;
-      return parsed?.responder === "omo-typing" ? parsed : null;
-    },
-  },
-  {
-    id: "omo-review", agents: agents, priority: 120,
-    reread: "none", list: "none",
-    parse: (screen, ctx) => {
-      const parsed = forms(screen, ctx).find((form) => form?.responder === "omo-review") ?? null;
-      return parsed?.responder === "omo-review" ? parsed : null;
-    },
-  },
-  {
-    id: "omo-pending", agents: agents, priority: 130,
-    reread: "none", list: "none",
-    parse: (screen, ctx) => {
-      const parsed = parseOmoPending(screen, ctx.omoOpen);
-      return parsed?.responder === "omo-pending" ? parsed : null;
-    },
-  },
+  dialogReader("omo-model", agents, 80, parseOmoModel, {
+    reread: "before-commit", interaction: menuPickerInteraction(parseOmoModel),
+  }),
+  dialogReader("omo-question", agents, 100, formOf("omo-question"), { reread: "before-commit" }),
+  dialogReader("omo-typing", agents, 110, formOf("omo-typing")),
+  dialogReader("omo-review", agents, 120, formOf("omo-review")),
+  dialogReader("omo-pending", agents, 130, (screen, ctx) => parseOmoPending(screen, ctx.omoOpen)),
 ];

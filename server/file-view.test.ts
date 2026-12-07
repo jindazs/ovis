@@ -1,16 +1,20 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import { appendFileSync, chmodSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, join, win32 } from "node:path";
 
 import * as fileView from "./file-view.ts";
-import { crossSiteFileRead, fileInfo, fileResponse, forgetPageMedia, locateFile, locateFileInFolder, PAGE_MEDIA_LIFETIME_MS, PAGE_MEDIA_PER_RENDER, pageFileHooks, pageMediaResponse, pageMediaSource, resolveFilePath } from "./file-view.ts";
+import { crossSiteFileRead, fileInfo, fileResponse, forgetPageMedia, locateFile, locateFileInFolder, PAGE_MEDIA_LIFETIME_MS, PAGE_MEDIA_PER_RENDER, pageFileHooks, pageMediaResponse, pageMediaSource, resolveFilePath, STREAM_CHUNK_BYTES, watchPageMedia } from "./file-view.ts";
+import { setFilePoolOptions } from "./file-pool.ts";
+import { runFileTask } from "./file-tasks.ts";
 import { clearFileCache, filesNamed } from "./files.ts";
 
-/** Every descriptor a page's file was read through: open now, and any closed twice. */
+// pageFileHooks reach the thread they are set on alone: the tasks here run on it, not on file threads
+beforeAll(() => setFilePoolOptions({ inline: runFileTask }));
+afterAll(() => setFilePoolOptions());
+
 const live = new Set<number>();
 const closedTwice: number[] = [];
-/** Resolves when `fd` is next closed. */
 let closeWaiters: { fd: number; done: () => void }[] = [];
 const closing = (fd: number): Promise<void> => new Promise((done) => {
   if (!live.has(fd)) done();
@@ -34,7 +38,6 @@ const descriptorsClosed = () => {
   closeWaiters = [];
   for (const key of Object.keys(pageFileHooks)) delete pageFileHooks[key as keyof typeof pageFileHooks];
 };
-/** Whether an address plays, its body let go of. */
 const plays = async (token: string, client: string | null, now?: number): Promise<boolean> => {
   const response = pageMediaResponse(token, client, null, now);
   await response?.body?.cancel();
@@ -50,12 +53,67 @@ describe("file view", () => {
   });
   const temp = () => { const root = mkdtempSync(join(tmpdir(), "herdr-file-view-")); roots.push(root); return root; };
 
+  it("streams relay files with a length and bounded chunks without Bun.serve sizing the body", async () => {
+    const root = temp();
+    const path = join(root, "relay.bin");
+    writeFileSync(path, new Uint8Array(STREAM_CHUNK_BYTES * 3 + 1));
+    const info = fileInfo(path);
+    if (!info) throw new Error("fixture missing");
+    const response = await fileResponse(info, false, false, null, null, undefined, null, true);
+    expect(response.headers.get("content-length")).toBe(String(info.size));
+    const reader = response.body?.getReader();
+    if (!reader) throw new Error("file body missing");
+    let bytes = 0;
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) break;
+      expect(next.value.byteLength).toBeLessThanOrEqual(STREAM_CHUNK_BYTES);
+      bytes += next.value.byteLength;
+    }
+    reader.releaseLock();
+    expect(bytes).toBe(info.size);
+  });
+
   it("resolves absolute, ~ and pane-relative paths", () => {
     expect(resolveFilePath("/a/b.txt", "/work")).toBe("/a/b.txt");
     expect(resolveFilePath("~/x.png", null)).toBe(join(homedir(), "x.png"));
     expect(resolveFilePath("docs/demo.mp4", "/work/app")).toBe("/work/app/docs/demo.mp4");
     expect(resolveFilePath("docs/demo.mp4", null)).toBeNull();
     expect(resolveFilePath("  ", "/work")).toBeNull();
+  });
+
+  // every path the page asks for comes through here, whoever wrote it: a Markdown link, a tool call's row, the
+  // address `?file=//host/share/a.md`, the reader's `?read=`. On a Windows PC a network share is asked of its host,
+  // with the user's sign-in
+  it("resolves no network share on a Windows PC but the pane's own, the home folder's and WSL's", () => {
+    const windows = (input: string, cwd: string | null = "C:\\work", home = "C:\\Users\\me") => resolveFilePath(input, cwd, win32, home);
+    for (const share of [
+      "//host/share/a.md", "\\\\host\\share\\a.md", "/\\host/share/a.md", "~///host/share/a.md", "~/\\\\host\\share\\a.md",
+      "\\\\?\\UNC\\host\\share\\a.md", "\\\\.\\pipe\\x", "//host/share", "  //host/share/a.md  ",
+      // no other host by a name like WSL's
+      "\\\\wsl$evil\\share\\a.md", "\\\\wsl.localhost.example.com\\share\\a.md", "\\\\wsl$@80\\share\\a.md",
+    ]) {
+      expect(windows(share), share).toBeNull();
+      expect(windows(share, null), share).toBeNull();
+    }
+    expect(windows("C:\\x\\a.md")).toBe("C:\\x\\a.md");
+    expect(windows("docs\\a.md")).toBe("C:\\work\\docs\\a.md");
+    expect(windows("~/a.md")).toBe("C:\\Users\\me\\a.md");
+    expect(windows("~//notes/a.md")).toBe("C:\\notes\\a.md");
+    // WSL's files are served by this PC itself, under either name
+    expect(windows("\\\\wsl$\\Ubuntu\\home\\u\\a.md")).toBe("\\\\wsl$\\Ubuntu\\home\\u\\a.md");
+    expect(windows("//wsl.localhost/Ubuntu/home/u/a.md")).toBe("\\\\wsl.localhost\\Ubuntu\\home\\u\\a.md");
+    expect(windows("\\\\WSL$\\Ubuntu\\a.md")).toBe("\\\\WSL$\\Ubuntu\\a.md");
+    // a pane whose folder is on a share works there already: that share's files open, another's do not
+    const onShare = (input: string) => windows(input, "\\\\nas\\work\\proj");
+    expect(onShare("a.md")).toBe("\\\\nas\\work\\proj\\a.md");
+    expect(onShare("\\\\NAS\\Work\\other\\a.md")).toBe("\\\\NAS\\Work\\other\\a.md");
+    expect(onShare("\\\\nas\\private\\a.md")).toBeNull();
+    expect(onShare("\\\\nas2\\work\\a.md")).toBeNull();
+    expect(windows("~/a.md", "C:\\work", "\\\\files\\home\\me")).toBe("\\\\files\\home\\me\\a.md");
+    expect(windows("\\\\files\\other\\a.md", "C:\\work", "\\\\files\\home\\me")).toBeNull();
+    // on this system two slashes in front name no other host: the path is the local one, as before
+    if (process.platform !== "win32") expect(resolveFilePath("//host/share/a.md", "/work")).toBe("/host/share/a.md");
   });
 
   it("tells media, text and binary apart, and is null for a folder or nothing", () => {
@@ -75,18 +133,33 @@ describe("file view", () => {
   it("serves HTML as sandboxed plain text, and a download as an attachment", async () => {
     const root = temp();
     writeFileSync(join(root, "page.html"), "<script>alert(1)</script>");
-    const response = fileResponse(fileInfo(join(root, "page.html"))!, true);
+    const response = await fileResponse(fileInfo(join(root, "page.html"))!, true);
     expect(response.headers.get("content-type")).toStartWith("text/plain");
     expect(response.headers.get("content-security-policy")).toStartWith("sandbox");
     expect(response.headers.get("content-disposition")).toBe("attachment; filename*=UTF-8''page.html");
     expect(await response.text()).toBe("<script>alert(1)</script>");
   });
 
+  it("streams a large file from a slow disk from its descriptor, and closes it once sent", async () => {
+    const root = temp();
+    const bytes = Buffer.from(Array.from({ length: 600 * 1024 }, (_, index) => index % 253));
+    writeFileSync(join(root, "clip.bin"), bytes);
+    pageFileHooks.fastDiskMs = -1;
+    const whole = await fileResponse(fileInfo(join(root, "clip.bin"))!, false);
+    expect(whole.status).toBe(200);
+    expect(Buffer.from(await whole.arrayBuffer()).equals(bytes)).toBe(true);
+    const part = await fileResponse(fileInfo(join(root, "clip.bin"))!, false, false, null, new Request("http://x/", { headers: { range: "bytes=1000-400000" } }));
+    expect(part.status).toBe(206);
+    expect(part.headers.get("content-range")).toBe(`bytes 1000-400000/${bytes.length}`);
+    expect(Buffer.from(await part.arrayBuffer()).equals(bytes.subarray(1000, 400001))).toBe(true);
+    await closing([...live][0] ?? -1);
+  });
+
   it("draws an HTML page only when asked to render it, with no origin and no network", async () => {
     const root = temp();
     writeFileSync(join(root, "report.html"), "<p>chart</p>");
     writeFileSync(join(root, "notes.txt"), "<p>not a page</p>");
-    const page = fileResponse(fileInfo(join(root, "report.html"))!, false, true);
+    const page = await fileResponse(fileInfo(join(root, "report.html"))!, false, true);
     expect(page.headers.get("content-type")).toStartWith("text/html");
     const policy = page.headers.get("content-security-policy")!;
     // its script runs, but never with this app's origin, cookie or storage
@@ -100,10 +173,14 @@ describe("file view", () => {
     expect(policy).not.toContain("http");
     expect(policy).toContain("frame-ancestors 'self'");
     expect(await page.text()).toBe("<p>chart</p>");
-    // asked without render, or as a download, it stays the source; another text file never renders
-    expect(fileResponse(fileInfo(join(root, "report.html"))!, false).headers.get("content-type")).toStartWith("text/plain");
-    expect(fileResponse(fileInfo(join(root, "report.html"))!, true, true).headers.get("content-type")).toStartWith("text/plain");
-    const text = fileResponse(fileInfo(join(root, "notes.txt"))!, false, true);
+    const source = await fileResponse(fileInfo(join(root, "report.html"))!, false);
+    await source.body?.cancel();
+    expect(source.headers.get("content-type")).toStartWith("text/plain");
+    const download = await fileResponse(fileInfo(join(root, "report.html"))!, true, true);
+    await download.body?.cancel();
+    expect(download.headers.get("content-type")).toStartWith("text/plain");
+    const text = await fileResponse(fileInfo(join(root, "notes.txt"))!, false, true);
+    await text.body?.cancel();
     expect(text.headers.get("content-type")).toStartWith("text/plain");
     expect(text.headers.get("content-security-policy")).toStartWith("sandbox;");
   });
@@ -133,7 +210,7 @@ describe("file view", () => {
       `<img id="cdn" src="https://example.com/a.png"><img id="rooted" src="/etc/hosts">`,
       `<img id="unc" src="%5C%5Chost%5Cshare%5Ca.png"><img id="drive" src="C%3A%5Ca.png"><img id="slash" src="%2Fetc%2Fhosts">`,
     ].join(""));
-    const html = await fileResponse(fileInfo(join(site, "report.html"))!, false, true).text();
+    const html = await (await fileResponse(fileInfo(join(site, "report.html"))!, false, true)).text();
     // its own files, in its folder or below, as the kind of file each element takes, with the element's attributes kept
     const data = (mime: string, text: string) => `data:${mime};base64,${Buffer.from(text).toString("base64")}`;
     expect(html).toContain(`<link rel="stylesheet" href="${data("text/css", "h1 { color: teal }")}">`);
@@ -168,7 +245,6 @@ describe("file view", () => {
     sized(join(root, "outside.mp4"), big);
     writeFileSync(join(site, "small.mp4"), "tiny");
     writeFileSync(join(site, "notes.txt"), "private notes");
-    // recordings kept elsewhere (a network share), linked beside the report
     symlinkSync(join(root, "share", "take.m4a"), join(site, "linked.m4a"));
     symlinkSync(join(root, "share", ".private", "take.mp4"), join(site, "private.mp4"));
     symlinkSync(join(root, "outside.mp4"), join(site, "elsewhere.mp4"));
@@ -183,24 +259,21 @@ describe("file view", () => {
     ].join(""));
     const source = "http://127.0.0.1:7317/api/fs/page-media/";
     const media = { source, client: "10.0.0.2", device: "phone" };
-    const page = fileResponse(fileInfo(join(site, "report.html"))!, false, true, media);
+    const page = await fileResponse(fileInfo(join(site, "report.html"))!, false, true, media);
     const policy = page.headers.get("content-security-policy")!;
     // media from that one path, and still nothing else from this server or the web
     expect(policy).toContain(`media-src data: blob: ${source}`);
     expect(policy.split("; ").filter((directive) => directive.includes("http"))).toEqual([`media-src data: blob: ${source}`]);
     const html = await page.text();
-    // absolute, from the same host as the policy's source, so the two always agree
     const address = (id: string) => new RegExp(`id="${id}" src="${source}([A-Za-z0-9_-]{32})"`).exec(html)?.[1];
     const played = address("big")!;
     expect(played).toBeDefined();
-    // one address per file, however it is named
     expect(html).toContain(`<video id="again" src="${source}${played}">`);
     expect(address("source")).toBeDefined();
     // a symlink out of its folder plays nothing: the page could have brought it along to ask whether a file exists
     for (const [id, src] of [["linked", "linked.m4a"], ["private", "private.mp4"], ["elsewhere", "elsewhere.mp4"], ["above", "../share/take.m4a"], ["abovehidden", "../share/.private/take.mp4"]]) {
       expect(html).toContain(`id="${id}" src="${src}"`);
     }
-    // what fits is still put into the page; a picture or poster is never played from here
     expect(html).toContain(`<video id="small" src="data:video/mp4;base64,${Buffer.from("tiny").toString("base64")}">`);
     expect(html).toContain(`poster="huge.png"`);
     expect(html).toContain(`<img id="img" src="huge.png">`);
@@ -214,7 +287,7 @@ describe("file view", () => {
     expect(served.headers.get("access-control-allow-origin")).toBeNull();
     expect((await served.arrayBuffer()).byteLength).toBe(big);
     // a new address on the next render (the first one stays its own), none for a guess
-    const again = await fileResponse(fileInfo(join(site, "report.html"))!, false, true, media).text();
+    const again = await (await fileResponse(fileInfo(join(site, "report.html"))!, false, true, media)).text();
     expect(again).toMatch(new RegExp(`<video id="big" src="${source}[A-Za-z0-9_-]{32}"`));
     expect(again).not.toContain(played);
     expect(pageMediaResponse("A".repeat(32), "10.0.0.2")).toBeNull();
@@ -230,7 +303,7 @@ describe("file view", () => {
     const before = process.env["OVIS_MEDIA_ROOTS"];
     process.env["OVIS_MEDIA_ROOTS"] = ["/nonexistent-share", join(root, "share")].join(delimiter);
     try {
-      const shared = await fileResponse(fileInfo(join(site, "report.html"))!, false, true, media).text();
+      const shared = await (await fileResponse(fileInfo(join(site, "report.html"))!, false, true, media)).text();
       expect(shared).toMatch(new RegExp(`<audio id="linked" src="${source}[A-Za-z0-9_-]{32}">`));
       // there it decides where the file lies, however the page reaches it, never under a hidden name or elsewhere above
       expect(shared).toMatch(new RegExp(`<audio id="above" src="${source}[A-Za-z0-9_-]{32}">`));
@@ -242,15 +315,14 @@ describe("file view", () => {
       if (before === undefined) delete process.env["OVIS_MEDIA_ROOTS"];
       else process.env["OVIS_MEDIA_ROOTS"] = before;
     }
-    // without a media source (a PC's bridge, a Host that is not plain) the page is drawn as before
-    expect(await fileResponse(fileInfo(join(site, "report.html"))!, false, true).text()).toContain(`<video id="big" src="big.mp4"`);
+    expect(await (await fileResponse(fileInfo(join(site, "report.html"))!, false, true)).text()).toContain(`<video id="big" src="big.mp4"`);
   });
 
   it("seeks a page's video by Range", async () => {
     const root = temp();
     writeFileSync(join(root, "clip.mp4"), Buffer.alloc(9 * 1024 * 1024, 7));
     writeFileSync(join(root, "page.html"), `<video src="clip.mp4"></video>`);
-    const html = await fileResponse(fileInfo(join(root, "page.html"))!, false, true, { source: "http://127.0.0.1:1/api/fs/page-media/", client: null, device: null }).text();
+    const html = await (await fileResponse(fileInfo(join(root, "page.html"))!, false, true, { source: "http://127.0.0.1:1/api/fs/page-media/", client: null, device: null })).text();
     const token = /page-media\/([A-Za-z0-9_-]{32})/.exec(html)![1]!;
     const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (request) => pageMediaResponse(token, null, request) ?? new Response(null, { status: 404 }) });
     try {
@@ -277,17 +349,16 @@ describe("file view", () => {
   it("ends a page's media address a fixed time after its render, however often it plays", async () => {
     const root = temp();
     const rendered = Date.now();
-    const [token] = tokensOf(await fileResponse(fileInfo(streamedPage(root))!, false, true, owner("10.0.0.2")).text());
+    const [token] = tokensOf(await (await fileResponse(fileInfo(streamedPage(root))!, false, true, owner("10.0.0.2"))).text());
     // playing it does not stretch its life: each play near the end still ends at the same moment
     for (const at of [1, PAGE_MEDIA_LIFETIME_MS / 2, PAGE_MEDIA_LIFETIME_MS - 60_000]) expect(await plays(token!, "10.0.0.2", rendered + at)).toBe(true);
     expect(pageMediaResponse(token!, "10.0.0.2", null, rendered + PAGE_MEDIA_LIFETIME_MS + 60_000)).toBeNull();
-    // and once lapsed it is gone for good
     expect(pageMediaResponse(token!, "10.0.0.2")).toBeNull();
   });
 
   it("plays a page's media only to the client that rendered it", async () => {
     const root = temp();
-    const [token] = tokensOf(await fileResponse(fileInfo(streamedPage(root))!, false, true, owner("10.0.0.2")).text());
+    const [token] = tokensOf(await (await fileResponse(fileInfo(streamedPage(root))!, false, true, owner("10.0.0.2"))).text());
     // an address the page's script passed on, asked for from elsewhere
     expect(pageMediaResponse(token!, "203.0.113.9")).toBeNull();
     expect(pageMediaResponse(token!, "203.0.113.9 via 127.0.0.1")).toBeNull();
@@ -298,9 +369,9 @@ describe("file view", () => {
   it("drops a device's page media when it is revoked, and a client's when it signs out", async () => {
     const root = temp();
     const page = fileInfo(streamedPage(root))!;
-    const [phone] = tokensOf(await fileResponse(page, false, true, owner("10.0.0.2", "phone")).text());
-    const [laptop] = tokensOf(await fileResponse(page, false, true, owner("10.0.0.3", "laptop")).text());
-    const [shared] = tokensOf(await fileResponse(page, false, true, owner("10.0.0.4")).text());
+    const [phone] = tokensOf(await (await fileResponse(page, false, true, owner("10.0.0.2", "phone"))).text());
+    const [laptop] = tokensOf(await (await fileResponse(page, false, true, owner("10.0.0.3", "laptop"))).text());
+    const [shared] = tokensOf(await (await fileResponse(page, false, true, owner("10.0.0.4"))).text());
     forgetPageMedia({ device: "phone" });
     expect(pageMediaResponse(phone!, "10.0.0.2")).toBeNull();
     expect(await plays(laptop!, "10.0.0.3")).toBe(true);
@@ -309,14 +380,44 @@ describe("file view", () => {
     expect(await plays(laptop!, "10.0.0.3")).toBe(true);
   });
 
+  it("keeps no page media for a device or client forgotten while its page was being drawn", async () => {
+    const root = temp();
+    const page = fileInfo(streamedPage(root))!;
+    const revoked = fileResponse(page, false, true, owner("10.0.0.2", "phone"));
+    const signedOut = fileResponse(page, false, true, owner("10.0.0.4"));
+    const kept = fileResponse(page, false, true, owner("10.0.0.3", "laptop"));
+    forgetPageMedia({ device: "phone" });
+    forgetPageMedia({ client: "10.0.0.4" });
+    const [phone] = tokensOf(await (await revoked).text());
+    const [shared] = tokensOf(await (await signedOut).text());
+    const [laptop] = tokensOf(await (await kept).text());
+    expect(pageMediaResponse(phone!, "10.0.0.2")).toBeNull();
+    expect(pageMediaResponse(shared!, "10.0.0.4")).toBeNull();
+    expect(await plays(laptop!, "10.0.0.3")).toBe(true);
+  });
+
+  it("keeps no page media for a device revoked while its request was still finding the page", async () => {
+    const root = temp();
+    const page = fileInfo(streamedPage(root))!;
+    // the request notes the forgetting before it looks for the file; the revocation lands during that look
+    const watch = watchPageMedia();
+    forgetPageMedia({ device: "phone" });
+    try {
+      const [phone] = tokensOf(await (await fileResponse(page, false, true, owner("10.0.0.2", "phone"), null, watch)).text());
+      expect(pageMediaResponse(phone!, "10.0.0.2")).toBeNull();
+    } finally { watch.done(); }
+    const [later] = tokensOf(await (await fileResponse(page, false, true, owner("10.0.0.2", "phone"))).text());
+    expect(await plays(later!, "10.0.0.2")).toBe(true);
+  });
+
   it("refuses a page's media once the file is written over in place", async () => {
     const root = temp();
     const page = fileInfo(streamedPage(root))!;
     const clip = join(root, "clip-0.mp4");
     const second = Math.floor(Date.now() / 1000) - 60;
     utimesSync(clip, second, second);
-    const [touched] = tokensOf(await fileResponse(page, false, true, owner("10.0.0.2")).text());
-    const [grown] = tokensOf(await fileResponse(page, false, true, owner("10.0.0.2")).text());
+    const [touched] = tokensOf(await (await fileResponse(page, false, true, owner("10.0.0.2"))).text());
+    const [grown] = tokensOf(await (await fileResponse(page, false, true, owner("10.0.0.2"))).text());
     const { ino } = statSync(clip);
     // grown in place (same inode), its modification time put back: only its size tells
     appendFileSync(clip, "more");
@@ -324,7 +425,7 @@ describe("file view", () => {
     expect(statSync(clip).ino).toBe(ino);
     expect(pageMediaResponse(grown!, "10.0.0.2")).toBeNull();
     // rewritten at the same size: only its modification time tells
-    const [rewritten] = tokensOf(await fileResponse(page, false, true, owner("10.0.0.2")).text());
+    const [rewritten] = tokensOf(await (await fileResponse(page, false, true, owner("10.0.0.2"))).text());
     expect(await plays(rewritten!, "10.0.0.2")).toBe(true);
     utimesSync(clip, second + 5, second + 5);
     expect(pageMediaResponse(rewritten!, "10.0.0.2")).toBeNull();
@@ -333,9 +434,8 @@ describe("file view", () => {
 
   it("streams at most so many files from one render", async () => {
     const root = temp();
-    const html = await fileResponse(fileInfo(streamedPage(root, "page.html", PAGE_MEDIA_PER_RENDER + 1))!, false, true, owner("10.0.0.2")).text();
+    const html = await (await fileResponse(fileInfo(streamedPage(root, "page.html", PAGE_MEDIA_PER_RENDER + 1))!, false, true, owner("10.0.0.2"))).text();
     expect(tokensOf(html)).toHaveLength(PAGE_MEDIA_PER_RENDER);
-    // the one past the cap is left as the page wrote it
     expect(html).toContain(`<video id="v${PAGE_MEDIA_PER_RENDER}" src="clip-${PAGE_MEDIA_PER_RENDER}.mp4">`);
   });
 
@@ -345,7 +445,6 @@ describe("file view", () => {
     expect(pageMediaSource("[::1]:7317", false)).toBe("http://[::1]:7317/api/fs/page-media/");
     // a Host that could write a directive of its own into the policy is no source at all
     for (const host of [null, "", "a b", "evil; script-src *", "host/path", "host:7317 'unsafe-inline'", "host,other"]) expect(pageMediaSource(host, false)).toBeNull();
-    // behind a proxy that rewrites Host, the host the browser used is the one it forwards
     expect(pageMediaSource("127.0.0.1:7317", true, "pc.example.ts.net")).toBe("https://pc.example.ts.net/api/fs/page-media/");
     expect(pageMediaSource("127.0.0.1:7317", true, "pc.example.ts.net, inner.proxy")).toBe("https://pc.example.ts.net/api/fs/page-media/");
     expect(pageMediaSource("127.0.0.1:7317", true, "evil; script-src *")).toBeNull();
@@ -359,10 +458,9 @@ describe("file view", () => {
     writeFileSync(join(root, "same.html"), `${"<img src=\"missing.png\">".repeat(5_000)}<img id="last" src="a.png">`);
     writeFileSync(join(root, "many.html"), `${many}<img id="last" src="a.png">`);
     const started = performance.now();
-    expect(await fileResponse(fileInfo(join(root, "same.html"))!, false, true).text()).toContain(`<img id="last" src="data:image/png;base64,`);
+    expect(await (await fileResponse(fileInfo(join(root, "same.html"))!, false, true)).text()).toContain(`<img id="last" src="data:image/png;base64,`);
     expect(performance.now() - started).toBeLessThan(2_000);
-    // the thousand-and-first URL is left as it is
-    expect(await fileResponse(fileInfo(join(root, "many.html"))!, false, true).text()).toContain(`<img id="last" src="a.png">`);
+    expect(await (await fileResponse(fileInfo(join(root, "many.html"))!, false, true)).text()).toContain(`<img id="last" src="a.png">`);
   });
 
   it("refuses another site's page loading a file, but not a navigation or this app", () => {
@@ -392,14 +490,9 @@ describe("page files read through the descriptor that was validated", () => {
   const source = "http://127.0.0.1:1/api/fs/page-media/";
   const owner = (device: string | null = null) => ({ source, client: null, device });
   const tokensOf = (html: string): string[] => [...html.matchAll(/page-media\/([A-Za-z0-9_-]{32})/g)].map((match) => match[1]!);
-  const render = async (page: string, media: ReturnType<typeof owner> | null = owner()) => (await fileResponse(fileInfo(page)!, false, true, media).text());
+  const render = async (page: string, media: ReturnType<typeof owner> | null = owner()) => (await (await fileResponse(fileInfo(page)!, false, true, media)).text());
   const png = (text: string) => Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.from(text)]);
-  /** a file of `bytes` whose first bytes say which it is */
   const marked = (path: string, mark: string, bytes = BIG) => { writeFileSync(path, mark); truncateSync(path, bytes); };
-  /**
-   * A page folder whose `sub` folder holds the page's picture and video, and an `outside` folder
-   * holding files of the same names: owned, mode 0755 from the page's folder down.
-   */
   const layout = () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "herdr-page-fd-")));
     roots.push(root);
@@ -416,7 +509,6 @@ describe("page files read through the descriptor that was validated", () => {
     writeFileSync(join(site, "page.html"), `<img id="pic" src="sub/f.png"><video id="clip" src="sub/clip.mp4"></video>`);
     return { root, site, sub, outside, page: join(site, "page.html") };
   };
-  /** what a page drew: its picture put into it, and the addresses its video was given */
   const drawn = (html: string) => ({ picture: html.includes(`id="pic" src="data:image/png;base64,`), tokens: tokensOf(html), outsideBytes: html.includes(png("OUTSIDE-SECRET").toString("base64")) });
 
   /**
@@ -442,7 +534,6 @@ describe("page files read through the descriptor that was validated", () => {
     pageFileHooks.beforeIdentity = (file) => {
       toOutside();
       seen.schedules += 1;
-      // the second resolution was in the page's folder, and the path now names the descriptor's file
       const descriptor = fstatSync(fd);
       const named = statSync(file);
       if (file.startsWith(sub + "/") && named.ino === descriptor.ino && named.dev === descriptor.dev) seen.samplesAgreed += 1;
@@ -482,7 +573,6 @@ describe("page files read through the descriptor that was validated", () => {
     expect(seen.schedules).toBe(1);
     expect(seen.samplesAgreed).toBe(1);
     expect(seen.authorized).toBe(0);
-    // with the swaps over, the same address plays the file its render authorized
     for (const key of ["afterResolve", "afterOpen", "beforeIdentity", "afterAuthorize"] as const) delete pageFileHooks[key];
     const served = pageMediaResponse(token!, null, new Request("http://x/", { headers: { range: "bytes=0-5" } }))!;
     expect(Buffer.from(await served.arrayBuffer()).toString()).toBe("INSIDE");
@@ -503,7 +593,6 @@ describe("page files read through the descriptor that was validated", () => {
   it("fails closed on unreadable or deleted descriptor path", async () => {
     const { page } = layout();
     pageFileHooks.platform = "linux";
-    // the page is looked at first and gets its own path; each of its files' looks fails
     let looks = 0;
     let asked: string[] = [];
     pageFileHooks.readlink = (path) => {
@@ -535,7 +624,6 @@ describe("page files read through the descriptor that was validated", () => {
     expect(drawn(html)).toEqual({ picture: false, tokens: [], outsideBytes: false });
     expect(asked.length).toBeGreaterThan(0);
     expect(authorized).toBe(0);
-    // and the same file, read through a real descriptor path, draws
     delete pageFileHooks.readlink;
     delete pageFileHooks.beforeIdentity;
     delete pageFileHooks.afterAuthorize;
@@ -603,7 +691,6 @@ describe("page files read through the descriptor that was validated", () => {
     const { sub, page } = layout();
     pageFileHooks.platform = "win32";
     expect(drawn(await render(page)).picture).toBe(true);
-    // the file replaced between its open and the second look at its path
     pageFileHooks.afterOpen = (file) => {
       if (!file.endsWith("f.png")) return;
       renameSync(file, join(sub, "old.png"));
@@ -616,7 +703,7 @@ describe("page files read through the descriptor that was validated", () => {
     const { page } = layout();
     const found = fileInfo(page)!;
     rmSync(page);
-    const gone = fileResponse(found, false, true);
+    const gone = await fileResponse(found, false, true);
     expect(gone.status).toBe(404);
     expect(await gone.json()).toEqual({ error: { code: "not_found", message: "no readable file at that path" } });
   });
@@ -632,7 +719,6 @@ describe("page files read through the descriptor that was validated", () => {
 
   it("refuses a failing fstat or stat", async () => {
     const { page } = layout();
-    // the page's own read is the first look by descriptor; each of its files' looks fails
     let looks = 0;
     pageFileHooks.fstat = (fd) => {
       looks += 1;
@@ -644,7 +730,6 @@ describe("page files read through the descriptor that was validated", () => {
     expect(html).toContain(`<img id="pic" src="sub/f.png">`);
     expect(drawn(html)).toEqual({ picture: false, tokens: [], outsideBytes: false });
     delete pageFileHooks.fstat;
-    // gone between the second resolution and its stat
     pageFileHooks.beforeIdentity = (file) => rmSync(file);
     html = await render(page);
     expect(html).toContain(`<img id="pic" src="sub/f.png">`);
@@ -653,7 +738,6 @@ describe("page files read through the descriptor that was validated", () => {
 
   it.skipIf(windows)("sends an empty file whole, whatever range is asked", async () => {
     const { root, site, page } = layout();
-    // an empty recording is put into no page: one from a share plays from an address
     const share = join(root, "share");
     mkdirSync(share);
     chmodSync(share, 0o755);
@@ -678,7 +762,6 @@ describe("page files read through the descriptor that was validated", () => {
     expect(drawn(await render(page, null)).picture).toBe(false);
     rmSync(join(sub, "f.png"));
     writeFileSync(join(sub, "f.png"), png("INSIDE"));
-    // after the open, before its metadata is looked at again: the second resolution leads outside
     delete pageFileHooks.afterResolve;
     pageFileHooks.afterOpen = (file) => { if (lstatSync(file).isFile()) { rmSync(file); symlinkSync(join(outside, "f.png"), file); } };
     const html = await render(page, null);
@@ -699,12 +782,10 @@ describe("page files read through the descriptor that was validated", () => {
   // Windows refuses to rename a folder while a file in it is open, so the swap cannot be staged there
   it.skipIf(windows)("keeps the page's folder as it was before the page was opened", async () => {
     const { root, site, page } = layout();
-    // a folder elsewhere laid out as the page names its files
     const hidden = join(root, ".private");
     mkdirSync(join(hidden, "sub"), { recursive: true });
     writeFileSync(join(hidden, "sub", "f.png"), png("OUTSIDE-SECRET"));
     marked(join(hidden, "sub", "clip.mp4"), "OUTSIDE-SECRET");
-    // the page's own folder swapped for a link to it while the page is read (its first look by descriptor)
     let swapped = false;
     pageFileHooks.fstat = (fd) => {
       if (!swapped) {
@@ -720,18 +801,16 @@ describe("page files read through the descriptor that was validated", () => {
   });
 
   it.skipIf(windows)("refuses a page whose folder becomes a link to another folder once it is resolved", async () => {
-    // this platform's own proof, and the samples the others take
     for (const platform of [undefined, "darwin"] as const) {
       const { root, site, outside, page } = layout();
       writeFileSync(join(outside, "page.html"), "<p>OUTSIDE-PAGE-SECRET</p>");
       const found = fileInfo(page)!;
       if (platform) pageFileHooks.platform = platform;
-      // swapped between the folder's one lookup and the page's open, and left so
       pageFileHooks.pageFolder = () => {
         renameSync(site, join(root, "parked"));
         symlinkSync(outside, site);
       };
-      const response = fileResponse(found, false, true, owner());
+      const response = await fileResponse(found, false, true, owner());
       expect(response.status).toBe(404);
       expect(await response.text()).not.toContain("OUTSIDE-PAGE-SECRET");
       delete pageFileHooks.platform;
@@ -746,19 +825,17 @@ describe("page files read through the descriptor that was validated", () => {
     writeFileSync(join(root, "pages", "sub", "f.png"), png("BESIDE-THE-TARGET"));
     const linked = join(site, "linked.html");
     symlinkSync(join(root, "pages", "real.html"), linked);
-    const response = fileResponse(fileInfo(linked)!, false, true, null);
+    const response = await fileResponse(fileInfo(linked)!, false, true, null);
     expect(response.status).toBe(200);
     expect(await response.text()).toContain(`src="data:image/png;base64,${png("BESIDE-THE-TARGET").toString("base64")}"`);
   });
 
   it.skipIf(windows)("refuses a page opened through a folder that was a link only while it was opened", async () => {
-    // this platform's own proof, and the samples the others take
     for (const platform of [undefined, "darwin"] as const) {
       const { root, site, outside, page } = layout();
       writeFileSync(join(outside, "page.html"), "<p>OUTSIDE-PAGE-SECRET</p>");
       const found = fileInfo(page)!;
       if (platform) pageFileHooks.platform = platform;
-      // a link after the path's lookup, so the open goes through it, and the folder put back before any later look
       const parked = join(root, "parked");
       pageFileHooks.pageFolder = () => {
         renameSync(site, parked);
@@ -768,7 +845,7 @@ describe("page files read through the descriptor that was validated", () => {
         unlinkSync(site);
         renameSync(parked, site);
       };
-      const response = fileResponse(found, false, true, owner());
+      const response = await fileResponse(found, false, true, owner());
       expect(response.status).toBe(404);
       expect(await response.text()).not.toContain("OUTSIDE-PAGE-SECRET");
       delete pageFileHooks.platform;
@@ -783,10 +860,8 @@ describe("page files read through the descriptor that was validated", () => {
     mkdirSync(join(hidden, "sub"), { recursive: true });
     writeFileSync(join(hidden, "sub", "f.png"), png("OUTSIDE-SECRET"));
     marked(join(hidden, "sub", "clip.mp4"), "OUTSIDE-SECRET");
-    // a page of the same name there: what the path meant when it was looked up
     writeFileSync(join(hidden, "page.html"), "<p>another page</p>");
     const found = fileInfo(page)!;
-    // the page's folder is a link to that folder while it is resolved, and the page's own again once it is opened
     const parked = join(root, "parked");
     renameSync(site, parked);
     symlinkSync(hidden, site);
@@ -796,7 +871,7 @@ describe("page files read through the descriptor that was validated", () => {
       unlinkSync(site);
       renameSync(parked, site);
     };
-    const response = fileResponse(found, false, true, owner());
+    const response = await fileResponse(found, false, true, owner());
     expect(resolvedTo).toBe(hidden);
     // neither that folder's page nor its files, nor the asked page drawn with them
     expect(response.status).toBe(404);
@@ -809,7 +884,6 @@ describe("page files read through the descriptor that was validated", () => {
   // Windows refuses to rename a folder while a file in it is open, so the swap cannot be staged there
   it.skipIf(windows)("reads a page's file and plays its video from the authorized descriptor after its path is swapped", async () => {
     const { root, sub, outside, page } = layout();
-    // embedded: the path swapped between authorization and the read
     let swapped = false;
     pageFileHooks.afterAuthorize = (requested) => {
       if (swapped || !requested.endsWith("f.png")) return;
@@ -824,7 +898,6 @@ describe("page files read through the descriptor that was validated", () => {
     delete pageFileHooks.afterAuthorize;
     unlinkSync(sub);
     renameSync(join(root, "parked"), sub);
-    // played: authorized, then the path swapped before the body is read
     const [token] = drawn(await render(page)).tokens;
     const response = pageMediaResponse(token!, null)!;
     renameSync(sub, join(root, "parked"));
@@ -832,7 +905,6 @@ describe("page files read through the descriptor that was validated", () => {
     const body = Buffer.from(await response.arrayBuffer());
     expect(body.length).toBe(BIG);
     expect(body.subarray(0, 6).toString()).toBe("INSIDE");
-    // a new request compares with what was minted, and refuses what took its place
     expect(pageMediaResponse(token!, null)).toBeNull();
   });
 
@@ -880,7 +952,6 @@ describe("page files read through the descriptor that was validated", () => {
   });
 
   describe("over HTTP", () => {
-    /** With `cancelled`, the body passes through a stream that calls it once the server has cancelled the page's body. */
     const serve = async (cancelled?: () => void) => {
       const { sub, page } = layout();
       const bytes = Buffer.alloc(BIG);
@@ -977,7 +1048,6 @@ describe("page files read through the descriptor that was validated", () => {
       let cancelled!: () => void;
       const gone = new Promise<void>((done) => { cancelled = done; });
       const { opened, url, stop } = await serve(() => cancelled());
-      // every read past the first waits until it is let go, so the client leaves while one is under way
       let entered!: () => void;
       const reading = new Promise<void>((done) => { entered = done; });
       let release!: () => void;
@@ -1000,7 +1070,6 @@ describe("page files read through the descriptor that was validated", () => {
         const fd = opened.at(-1)!;
         controller.abort();
         await gone;
-        // cancelled with a read under way: its descriptor stays open until that read returns
         expect(live.has(fd)).toBe(true);
         expect(fstatSync(fd).isFile()).toBe(true);
         const closed = closing(fd);
@@ -1044,8 +1113,8 @@ describe("locateFile", () => {
     writeFileSync(path, "# nfd");
     const distinguishes = !existsSync(join(root, "문서.md"));
     for (const found of [
-      locateFile(join(root, "문서.md".normalize("NFC")), null, true),
-      locateFile("문서.md", root, true),
+      await locateFile(join(root, "문서.md".normalize("NFC")), null, true),
+      await locateFile("문서.md", root, true),
       await fileView.findFile("문서.md", root, async () => null),
     ]) {
       expect(found).not.toBeNull();
@@ -1054,7 +1123,7 @@ describe("locateFile", () => {
       expect(readFileSync(found.info.path, "utf8")).toBe("# nfd");
       if (distinguishes) expect(found.info.path).toBe(path);
     }
-    if (distinguishes) expect(locateFile("문서.md", root)).toBeNull();
+    if (distinguishes) expect(await locateFile("문서.md", root)).toBeNull();
   });
 
   it("(b) opens a path whose folder and filename use different forms", async () => {
@@ -1065,7 +1134,7 @@ describe("locateFile", () => {
     writeFileSync(path, "mixed");
     const requested = join(root, "회의자료", "메모.md");
     for (const found of [
-      locateFile(requested, null, true),
+      await locateFile(requested, null, true),
       await fileView.findFile(requested, null, async () => null),
     ]) {
       expect(found).not.toBeNull();
@@ -1114,32 +1183,32 @@ describe("locateFile", () => {
     rmSync(path);
     mkdirSync(path);
     expect(await fileView.findFile(path, null, async () => null)).toBeNull();
-    expect(locateFile(path, null, true)).toBeNull();
+    expect(await locateFile(path, null, true)).toBeNull();
   });
 
-  it("(f) resolves scratch names across forms without allowing symlink escapes", () => {
+  it("(f) resolves scratch names across forms without allowing symlink escapes", async () => {
     const root = temp();
     const folder = join(root, "scratch");
     mkdirSync(folder);
     const outside = join(root, "outside.txt");
     writeFileSync(outside, "outside");
     symlinkSync(outside, join(folder, "링크.txt".normalize("NFD")));
-    expect(locateFileInFolder("링크.txt", folder, true)).toBeNull();
+    expect(await locateFileInFolder("링크.txt", folder, true)).toBeNull();
     const path = join(folder, "문서.md".normalize("NFD"));
     writeFileSync(path, "inside");
-    const found = locateFileInFolder("문서.md", folder, true);
+    const found = await locateFileInFolder("문서.md", folder, true);
     expect(found).not.toBeNull();
     if (found === null || !("info" in found)) throw new Error("expected one file");
     expect(found.info.name.normalize("NFC")).toBe("문서.md");
     expect(readFileSync(found.info.path, "utf8")).toBe("inside");
-    if (!existsSync(join(folder, "문서.md"))) expect(locateFileInFolder("문서.md", folder)).toBeNull();
+    if (!existsSync(join(folder, "문서.md"))) expect(await locateFileInFolder("문서.md", folder)).toBeNull();
   });
 
   it("(g) returns null for missing ASCII names even beneath a non-ASCII folder", async () => {
     const root = temp();
     mkdirSync(join(root, "자료".normalize("NFD")));
     for (const path of [join(root, "missing.txt"), join(root, "자료", "missing.txt")]) {
-      expect(locateFile(path, null, true)).toBeNull();
+      expect(await locateFile(path, null, true)).toBeNull();
       expect(await fileView.findFile(path, null, async () => null)).toBeNull();
     }
   });
@@ -1167,11 +1236,11 @@ describe("locateFile", () => {
     const found = await fileView.findFile("메모.md", root, async () => null);
     if (distinguishes) {
       expect(found).toMatchObject({ info: { path: exact } });
-      expect(filesNamed(root, "메모.md")).toEqual(["a/메모.md"]);
+      expect(await filesNamed(root, "메모.md")).toEqual(["a/메모.md"]);
     } else {
       expect(found).not.toBeNull();
     }
-    const matches = filesNamed(root, "메모.md", 10, true).sort();
+    const matches = (await filesNamed(root, "메모.md", 10, true)).sort();
     if (distinguishes) expect(matches).toEqual(["a/메모.md", `b/${variant}`].sort());
     else expect(matches.map((path) => path.normalize("NFC"))).toEqual(["a/메모.md", "b/메모.md"]);
   });
@@ -1202,31 +1271,31 @@ describe("locateFile", () => {
     expect(await fileView.findFile("메모.md", cwd, async () => null)).toEqual(found);
   });
 
-  it("refuses parent traversal outside the Claude scratch fallback folder", () => {
+  it("refuses parent traversal outside the Claude scratch fallback folder", async () => {
     const root = mkdtempSync(join(tmpdir(), "herdr-locate-")); roots.push(root);
     const folder = join(root, "session");
     mkdirSync(folder);
     writeFileSync(join(root, "outside.txt"), "outside");
-    expect(locateFileInFolder("../outside.txt", folder)).toBeNull();
+    expect(await locateFileInFolder("../outside.txt", folder)).toBeNull();
   });
 
-  it("resolves an in-folder Claude scratch fallback link", () => {
+  it("resolves an in-folder Claude scratch fallback link", async () => {
     const folder = mkdtempSync(join(tmpdir(), "herdr-locate-")); roots.push(folder);
     mkdirSync(join(folder, "scratchpad"));
     const path = join(folder, "scratchpad", "notes.txt");
     writeFileSync(path, "notes");
-    expect(locateFileInFolder("scratchpad/notes.txt", folder)).toMatchObject({ info: { path } });
+    expect(await locateFileInFolder("scratchpad/notes.txt", folder)).toMatchObject({ info: { path } });
   });
 
-  it("refuses absolute paths and symlink escapes from the scratch fallback", () => {
+  it("refuses absolute paths and symlink escapes from the scratch fallback", async () => {
     const root = mkdtempSync(join(tmpdir(), "herdr-locate-")); roots.push(root);
     const folder = join(root, "session");
     mkdirSync(folder);
     const outside = join(root, "outside.txt");
     writeFileSync(outside, "outside");
     symlinkSync(outside, join(folder, "linked.txt"));
-    expect(locateFileInFolder(outside, folder)).toBeNull();
-    expect(locateFileInFolder("linked.txt", folder)).toBeNull();
+    expect(await locateFileInFolder(outside, folder)).toBeNull();
+    expect(await locateFileInFolder("linked.txt", folder)).toBeNull();
   });
 
   it("finds a bare name deeper in the pane's folder, and lists several of that name", async () => {
@@ -1241,21 +1310,19 @@ describe("locateFile", () => {
     writeFileSync(join(root, "a/notes.md"), "a");
     writeFileSync(join(root, "b/notes.md"), "b");
     clearFileCache();
-    expect(locateFile("demo.mp4", root)).toMatchObject({ info: { path: join(root, "docs/screenshots/demo.mp4") } });
-    expect(locateFile("screenshots/demo.mp4", root)).toMatchObject({ info: { name: "demo.mp4" } });
-    expect(locateFile("notes.md", root)).toEqual({ candidates: [join(root, "a/notes.md"), join(root, "b/notes.md")] });
-    expect(locateFile("missing.txt", root)).toBeNull();
-    // an absolute or ~ path is taken as written, never searched for
-    expect(locateFile("/nowhere/demo.mp4", root)).toBeNull();
+    expect(await locateFile("demo.mp4", root)).toMatchObject({ info: { path: join(root, "docs/screenshots/demo.mp4") } });
+    expect(await locateFile("screenshots/demo.mp4", root)).toMatchObject({ info: { name: "demo.mp4" } });
+    expect(await locateFile("notes.md", root)).toEqual({ candidates: [join(root, "a/notes.md"), join(root, "b/notes.md")] });
+    expect(await locateFile("missing.txt", root)).toBeNull();
+    expect(await locateFile("/nowhere/demo.mp4", root)).toBeNull();
   });
 
-  // the walk goes files first, then folders in name order, and stops at 5,000 entries
   const bigFolder = (root: string) => {
     mkdirSync(join(root, "a-data"));
     for (let index = 0; index < 5_100; index += 1) writeFileSync(join(root, "a-data", `page-${index}.txt`), "");
   };
 
-  it("finds a tracked file past an ignored folder too large to walk", () => {
+  it("finds a tracked file past an ignored folder too large to walk", async () => {
     const root = temp();
     bigFolder(root);
     mkdirSync(join(root, "docs/design"), { recursive: true });
@@ -1263,10 +1330,10 @@ describe("locateFile", () => {
     writeFileSync(join(root, ".gitignore"), "a-data/\n");
     expect(Bun.spawnSync(["git", "init", "-q", root]).exitCode).toBe(0);
     clearFileCache();
-    expect(locateFile("11_two-version-design.md", root)).toMatchObject({ info: { path: join(root, "docs/design/11_two-version-design.md") } });
+    expect(await locateFile("11_two-version-design.md", root)).toMatchObject({ info: { path: join(root, "docs/design/11_two-version-design.md") } });
   });
 
-  it("finds an ignored file past an ignored folder too large to walk", () => {
+  it("finds an ignored file past an ignored folder too large to walk", async () => {
     const root = temp();
     bigFolder(root);
     mkdirSync(join(root, "recordings"));
@@ -1274,10 +1341,10 @@ describe("locateFile", () => {
     writeFileSync(join(root, ".gitignore"), "a-data/\nrecordings/\n");
     expect(Bun.spawnSync(["git", "init", "-q", root]).exitCode).toBe(0);
     clearFileCache();
-    expect(locateFile("demo.mp4", root)).toMatchObject({ info: { path: join(root, "recordings/demo.mp4") } });
+    expect(await locateFile("demo.mp4", root)).toMatchObject({ info: { path: join(root, "recordings/demo.mp4") } });
   });
 
-  it("opens an explicitly named ignored paste", () => {
+  it("opens an explicitly named ignored paste", async () => {
     const root = temp();
     expect(Bun.spawnSync(["git", "init", "-q", root]).exitCode).toBe(0);
     mkdirSync(join(root, ".ovis"));
@@ -1288,25 +1355,310 @@ describe("locateFile", () => {
     // ignored keeps it out of Git status, not out of reach: the absolute path the upload answered
     // and the project-relative one both open it
     expect(Bun.spawnSync(["git", "-C", root, "check-ignore", "-q", path]).exitCode).toBe(0);
-    expect(locateFile(path, root)).toMatchObject({ info: { path } });
-    expect(locateFile(".ovis/notes-20261021-120000-0123abcd.json", root)).toMatchObject({ info: { path } });
+    expect(await locateFile(path, root)).toMatchObject({ info: { path } });
+    expect(await locateFile(".ovis/notes-20261021-120000-0123abcd.json", root)).toMatchObject({ info: { path } });
   });
 
-  it("walks the subfolders of a folder holding thousands of files outside a repository", () => {
+  it("walks the subfolders of a folder holding thousands of files outside a repository", async () => {
     const root = temp();
     for (let index = 0; index < 1_500; index += 1) writeFileSync(join(root, `page-${index}.txt`), "");
     mkdirSync(join(root, "docs"));
     writeFileSync(join(root, "docs/notes.md"), "notes");
     clearFileCache();
-    expect(locateFile("notes.md", root)).toMatchObject({ info: { path: join(root, "docs/notes.md") } });
+    expect(await locateFile("notes.md", root)).toMatchObject({ info: { path: join(root, "docs/notes.md") } });
   });
 
-  it("finds a file past a folder too large to walk outside a repository", () => {
+  it("finds a file past a folder too large to walk outside a repository", async () => {
     const root = temp();
     bigFolder(root);
     mkdirSync(join(root, "docs"));
     writeFileSync(join(root, "docs/notes.md"), "notes");
     clearFileCache();
-    expect(locateFile("notes.md", root)).toMatchObject({ info: { path: join(root, "docs/notes.md") } });
+    expect(await locateFile("notes.md", root)).toMatchObject({ info: { path: join(root, "docs/notes.md") } });
+  });
+});
+
+describe("Claude scratch fallback served from what it opened in its folder (#2259)", () => {
+  const roots: string[] = [];
+  beforeEach(trackDescriptors);
+  afterEach(() => {
+    descriptorsClosed();
+    clearFileCache();
+    for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  });
+  const fixture = (name: string, inside: string, outside: string) => {
+    const root = mkdtempSync(join(tmpdir(), "herdr-scratch-open-"));
+    roots.push(root);
+    const cwd = join(root, "pane");
+    const scratch = join(root, "scratch");
+    mkdirSync(cwd);
+    mkdirSync(scratch);
+    writeFileSync(join(scratch, name), inside);
+    writeFileSync(join(root, name), outside);
+    const swap = () => { unlinkSync(join(scratch, name)); symlinkSync(join(root, name), join(scratch, name)); };
+    return { cwd, scratch, swap };
+  };
+  const bodiesCollected = async () => {
+    for (let collections = 0; live.size > 0; collections += 1) {
+      if (collections === 50) throw new Error(`descriptors still open after ${collections} collections: ${[...live].join(", ")}`);
+      Bun.gc(true);
+      // the collected bodies' finalizers run on a later turn of the event loop: the next close they
+      // bring, or that turn when this collection let none go
+      await Promise.race([closing([...live][0]!), new Promise((resolve) => setImmediate(resolve))]);
+    }
+  };
+  const serveOnce = (answer: Response) => {
+    const slot: { answer: Response | null } = { answer };
+    return Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => {
+      const sent = slot.answer;
+      slot.answer = null;
+      return sent ?? new Response(null, { status: 410 });
+    } });
+  };
+  const fromScratch = async (name: string, cwd: string, scratch: string) => {
+    const found = await fileView.findFile(name, cwd, async () => scratch);
+    if (found === null || !("info" in found)) throw new Error("expected the scratch file");
+    return found;
+  };
+
+  it("refuses a link swapped in after the file was found", async () => {
+    const { cwd, scratch, swap } = fixture("note.txt", "INSIDE", "OUTSIDE-SECRET");
+    const found = await fromScratch("note.txt", cwd, scratch);
+    swap();
+    const swapped = await fileResponse(found.info, false, false, null, null, undefined, found.within);
+    expect(await swapped.text()).not.toContain("OUTSIDE-SECRET");
+    expect(swapped.status).toBe(404);
+  });
+
+  it("refuses a link swapped in between the open's check and the open itself", async () => {
+    const { cwd, scratch, swap } = fixture("note.txt", "INSIDE", "OUTSIDE-SECRET");
+    const found = await fromScratch("note.txt", cwd, scratch);
+    pageFileHooks.afterResolve = () => { delete pageFileHooks.afterResolve; swap(); };
+    const swapped = await fileResponse(found.info, false, false, null, null, undefined, found.within);
+    expect(pageFileHooks.afterResolve).toBeUndefined();
+    expect(await swapped.text()).not.toContain("OUTSIDE-SECRET");
+    expect(swapped.status).toBe(404);
+  });
+
+  it("describes the file only from what it opened in the folder", async () => {
+    const { scratch, swap } = fixture("note.txt", "INSIDE", "OUTSIDE-SECRET");
+    pageFileHooks.afterResolve = () => { delete pageFileHooks.afterResolve; swap(); };
+    expect(await locateFileInFolder("note.txt", scratch)).toBeNull();
+    expect(pageFileHooks.afterResolve).toBeUndefined();
+  });
+
+  it("renders a page only from what it opened in the folder", async () => {
+    const { cwd, scratch, swap } = fixture("page.html", "<p>INSIDE</p>", "<p>OUTSIDE-SECRET</p>");
+    const found = await fromScratch("page.html", cwd, scratch);
+    expect(await (await fileResponse(found.info, false, true, null, null, undefined, found.within)).text()).toContain("INSIDE");
+    swap();
+    const swapped = await fileResponse(found.info, false, true, null, null, undefined, found.within);
+    expect(await swapped.text()).not.toContain("OUTSIDE-SECRET");
+    expect(swapped.status).toBe(404);
+  });
+
+  it("refuses a link swapped in before the viewer opens, by the path it was given, what it found", async () => {
+    const { cwd, scratch, swap } = fixture("note.txt", "INSIDE", "OUTSIDE-SECRET");
+    const mayBeScratch = (path: string) => path.startsWith(scratch);
+    const stat = await fromScratch("note.txt", cwd, scratch);
+    const byPath = await fileView.findFile(stat.info.path, cwd, async () => scratch, mayBeScratch);
+    expect(byPath).toMatchObject({ info: { path: stat.info.path }, within: realpathSync(scratch) });
+    if (byPath === null || !("info" in byPath)) throw new Error("expected the scratch file");
+    expect(await (await fileResponse(byPath.info, false, false, null, null, undefined, byPath.within)).text()).toBe("INSIDE");
+    swap();
+    expect(await fileView.findFile(stat.info.path, cwd, async () => scratch, mayBeScratch)).toBeNull();
+    const outside = join(scratch, "..", "note.txt");
+    expect(await fileView.findFile(outside, cwd, async () => scratch, () => true)).toMatchObject({ info: { path: outside } });
+  });
+
+  it("finds a path in the folder only there, in any name form, never past it", async () => {
+    for (const [stored, swapped] of [["NFD", "NFC"], ["NFC", "NFD"]] as const) {
+      const name = "é.txt".normalize(stored);
+      const { cwd, scratch } = fixture(name, "INSIDE", "OUTSIDE-SECRET");
+      // a file system that stores one form for both cannot hold the swapped name beside it
+      if (existsSync(join(scratch, name.normalize(swapped)))) return;
+      const mayBeScratch = (path: string) => path.startsWith(scratch);
+      const stat = await fromScratch(name, cwd, scratch);
+      // the file the viewer was told of gone, and a link to the file outside put there under the other form of its name
+      unlinkSync(join(scratch, name));
+      symlinkSync(join(scratch, "..", name), join(scratch, name.normalize(swapped)));
+      const byPath = await fileView.findFile(stat.info.path, cwd, async () => scratch, mayBeScratch);
+      if (byPath !== null && "info" in byPath) expect(await (await fileResponse(byPath.info, false, false, null, null, undefined, byPath.within ?? null)).text()).not.toContain("OUTSIDE-SECRET");
+      expect(byPath).toBeNull();
+    }
+  });
+
+  it("finds a path given in full in the folder only where it points, never a file deeper whose path ends in it", async () => {
+    const { cwd, scratch } = fixture("other.txt", "INSIDE", "OUTSIDE-SECRET");
+    mkdirSync(join(scratch, "sub"));
+    writeFileSync(join(scratch, "sub", "a.txt"), "DEEPER");
+    const mayBeScratch = (path: string) => path.startsWith(scratch);
+    expect(await fileView.findFile(join(scratch, "a.txt"), cwd, async () => scratch, mayBeScratch)).toBeNull();
+    expect(await fileView.findFile("a.txt", cwd, async () => scratch, mayBeScratch)).toMatchObject({ info: { path: join(scratch, "sub", "a.txt") } });
+  });
+
+  it("keeps sending the file it opened when a link is swapped in while it is sent", async () => {
+    // larger than one read too: such a body is sent after its headers, never from the path
+    for (const inside of ["INSIDE", "I".repeat(STREAM_CHUNK_BYTES + 1)]) {
+      const { cwd, scratch, swap } = fixture("note.txt", inside, "OUTSIDE-SECRET");
+      await (async () => {
+        const found = await fromScratch("note.txt", cwd, scratch);
+        const responses = await Promise.all([false, true].map((download) => fileResponse(found.info, download, false, null, null, undefined, found.within)));
+        expect(responses.map((response) => response.status)).toEqual([200, 200]);
+        swap();
+        for (const response of responses) expect(await response.text()).toBe(inside);
+      })();
+    }
+    await bodiesCollected();
+  });
+
+  it("sends a file larger than one read with its exact length, whole and by range", async () => {
+    // only Linux names an open file by its descriptor (`/proc/self/fd`); elsewhere it is streamed without one
+    if (process.platform !== "linux") return;
+    const size = 2 * STREAM_CHUNK_BYTES + 4096;
+    const bytes = Buffer.from(Array.from({ length: size }, (_, at) => at % 251));
+    const { cwd, scratch } = fixture("big.bin", "", "OUTSIDE-SECRET");
+    writeFileSync(join(scratch, "big.bin"), bytes);
+    pageFileHooks.fastDiskMs = 60_000;
+    await (async () => {
+      const found = await fromScratch("big.bin", cwd, scratch);
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => fileResponse(found.info, true, false, null, request, undefined, found.within) });
+      try {
+        const whole = await fetch(server.url);
+        expect(whole.headers.get("content-length")).toBe(String(size));
+        expect(Buffer.from(await whole.arrayBuffer()).equals(bytes)).toBe(true);
+        // more than one read: sent as a file body, not read before the headers
+        const [first, last] = [10, STREAM_CHUNK_BYTES + 5000];
+        const part = await fetch(server.url, { headers: { range: `bytes=${first}-${last}` } });
+        expect(part.status).toBe(206);
+        expect(part.headers.get("content-range")).toBe(`bytes ${first}-${last}/${size}`);
+        expect(part.headers.get("content-length")).toBe(String(last - first + 1));
+        expect(Buffer.from(await part.arrayBuffer()).equals(bytes.subarray(first, last + 1))).toBe(true);
+      } finally { await server.stop(true); }
+    })();
+    await bodiesCollected();
+  });
+
+  it("keeps a large file's exact length while many answers let go of wait to be collected (#2286)", async () => {
+    // only Linux names an open file by its descriptor (`/proc/self/fd`); elsewhere it is streamed without one
+    if (process.platform !== "linux") return;
+    const size = STREAM_CHUNK_BYTES + 4096;
+    const bytes = Buffer.from(Array.from({ length: size }, (_, at) => at % 251));
+    const { cwd, scratch } = fixture("big.bin", "", "OUTSIDE-SECRET");
+    writeFileSync(join(scratch, "big.bin"), bytes);
+    pageFileHooks.fastDiskMs = 60_000;
+    pageFileHooks.openFiles = 524_288;
+    await (async () => {
+      const found = await fromScratch("big.bin", cwd, scratch);
+      for (let at = 0; at < 384; at += 1) await fileResponse(found.info, true, false, null, null, undefined, found.within);
+      const server = serveOnce(await fileResponse(found.info, true, false, null, null, undefined, found.within));
+      try {
+        const next = await fetch(server.url);
+        expect(next.headers.get("content-length")).toBe(String(size));
+        expect(Buffer.from(await next.arrayBuffer()).equals(bytes)).toBe(true);
+      } finally { await server.stop(true); }
+    })();
+    await bodiesCollected();
+  });
+
+  it("holds no more such bodies than a quarter of this process's open files (#2286)", async () => {
+    if (process.platform !== "linux") return;
+    const size = STREAM_CHUNK_BYTES + 4096;
+    const bytes = Buffer.from(Array.from({ length: size }, (_, at) => at % 251));
+    const { cwd, scratch } = fixture("big.bin", "", "OUTSIDE-SECRET");
+    writeFileSync(join(scratch, "big.bin"), bytes);
+    pageFileHooks.fastDiskMs = 60_000;
+    // a host whose hard limit is 1,024: the server's own sockets, terminals and file threads need the rest
+    pageFileHooks.openFiles = 1024;
+    await (async () => {
+      const found = await fromScratch("big.bin", cwd, scratch);
+      const held: Response[] = [];
+      for (let at = 0; at < 256; at += 1) held.push(await fileResponse(found.info, true, false, null, null, undefined, found.within));
+      const server = serveOnce(await fileResponse(found.info, true, false, null, null, undefined, found.within));
+      try {
+        const next = await fetch(server.url);
+        expect(held).toHaveLength(256);
+        expect(next.headers.get("content-length")).toBeNull();
+        expect(Buffer.from(await next.arrayBuffer()).equals(bytes)).toBe(true);
+      } finally { await server.stop(true); }
+    })();
+    await bodiesCollected();
+  });
+
+  it("answers a burst of ranges while many bodies are held without stopping the event loop for a collection (#2286)", async () => {
+    if (process.platform !== "linux") return;
+    const size = 4 * STREAM_CHUNK_BYTES;
+    const { cwd, scratch } = fixture("video.mp4", "", "OUTSIDE-SECRET");
+    writeFileSync(join(scratch, "video.mp4"), Buffer.alloc(size, 7));
+    pageFileHooks.fastDiskMs = 60_000;
+    pageFileHooks.openFiles = 524_288;
+    // a forced collection (`Bun.gc(true)`) holds every terminal and request on this thread for as long
+    // as it takes on the whole heap: hundreds of milliseconds each on a large one
+    const collect = Bun.gc;
+    const forced: boolean[] = [];
+    Bun.gc = (force?: boolean) => { forced.push(force === true); return collect(force); };
+    try {
+      await (async () => {
+        const found = await fromScratch("video.mp4", cwd, scratch);
+        const held: Response[] = [];
+        for (let at = 0; at < 384; at += 1) {
+          const first = (at * STREAM_CHUNK_BYTES) % (size - STREAM_CHUNK_BYTES - 1);
+          const request = new Request("http://localhost/", { headers: { range: `bytes=${first}-${first + STREAM_CHUNK_BYTES}` } });
+          const answer = await fileResponse(found.info, false, false, null, request, undefined, found.within);
+          expect(answer.status).toBe(206);
+          held.push(answer);
+        }
+        expect(forced.filter(Boolean)).toEqual([]);
+        for (const answer of held) await answer.body?.cancel();
+      })();
+    } finally { Bun.gc = collect; }
+    await bodiesCollected();
+  });
+
+  it("names the descriptor a file thread opens in the folder in its cell, and takes back one it refuses", async () => {
+    const { cwd, scratch, swap } = fixture("note.txt", "INSIDE", "OUTSIDE-SECRET");
+    const found = await fromScratch("note.txt", cwd, scratch);
+    const cell = () => { const opened = new Int32Array(new SharedArrayBuffer(4)); opened[0] = -1; return opened; };
+    const kept = cell();
+    let named = -1;
+    pageFileHooks.afterAuthorize = () => { named = Atomics.load(kept, 0); };
+    const opened = runFileTask({ op: "open", path: found.info.path, get: { range: null, ifRange: false }, opened: kept, within: found.within });
+    expect(named).toBeGreaterThanOrEqual(0);
+    expect(opened).toMatchObject({ bytes: new TextEncoder().encode("INSIDE") });
+    expect(Atomics.load(kept, 0)).toBe(-1);
+    delete pageFileHooks.afterAuthorize;
+    const refused = cell();
+    pageFileHooks.afterOpen = () => { delete pageFileHooks.afterOpen; swap(); };
+    expect(runFileTask({ op: "open", path: found.info.path, get: { range: null, ifRange: false }, opened: refused, within: found.within })).toBeNull();
+    // taken back before it was closed: the pool never closes that number again (`abandon`)
+    expect(Atomics.load(refused, 0)).toBe(-1);
+  });
+
+  it("names the descriptor a file thread describes a file in the folder from in its cell, and takes it back", async () => {
+    const { scratch } = fixture("note.txt", "INSIDE", "OUTSIDE-SECRET");
+    const described = new Int32Array(new SharedArrayBuffer(4));
+    described[0] = -1;
+    let named = -1;
+    pageFileHooks.afterAuthorize = () => { named = Atomics.load(described, 0); };
+    expect(runFileTask({ op: "describe", path: join(scratch, "note.txt"), folder: scratch, opened: described })).toMatchObject({ info: { size: 6 }, within: realpathSync(scratch) });
+    delete pageFileHooks.afterAuthorize;
+    expect(named).toBeGreaterThanOrEqual(0);
+    expect(Atomics.load(described, 0)).toBe(-1);
+  });
+
+  it("still serves the file in the folder whole, by range and to a HEAD", async () => {
+    const { cwd, scratch } = fixture("note.txt", "0123456789", "OUTSIDE-SECRET");
+    const found = await fromScratch("note.txt", cwd, scratch);
+    const whole = await fileResponse(found.info, false, false, null, null, undefined, found.within);
+    expect(whole.status).toBe(200);
+    expect(whole.headers.get("content-type")).toStartWith("text/plain");
+    expect(await whole.text()).toBe("0123456789");
+    const range = await fileResponse(found.info, false, false, null, new Request("http://ovis/", { headers: { range: "bytes=2-4" } }), undefined, found.within);
+    expect(range.status).toBe(206);
+    expect(range.headers.get("content-range")).toBe("bytes 2-4/10");
+    expect(await range.text()).toBe("234");
+    const head = await fileResponse(found.info, false, false, null, new Request("http://ovis/", { method: "HEAD" }), undefined, found.within);
+    expect(head.headers.get("content-length")).toBe("10");
+    expect(head.body).toBeNull();
   });
 });

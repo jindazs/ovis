@@ -1,32 +1,9 @@
-/* One PC per group: its name is the head of its workspaces. The monitor sits in the rows'
-   leading cell, over the workspaces' folders, and the state line starts where the name does.
-   The fold and the + close the header at its right. */
 .machine-list {
   position: relative;
-  flex: 1 1 0;
   min-height: 0;
-  padding-top: var(--space-2);
   overflow-y: auto;
   overscroll-behavior: contain;
   scroll-padding-bottom: var(--space-4);
-}
-
-/* When every PC is folded, keep this section at its headings instead of reserving the whole
-   flexible column, whether or not Agents has rows: a visible Agents list takes the space below
-   it (AgentSidebar.css) and the footer stays at the bottom (Sidebar.css). */
-.sidebar-shell:not(:has(.machine-list .machine-workspaces)) .machine-list {
-  flex: 0 1 auto;
-}
-
-/* a list that is cut fades out at its lower edge */
-.machine-list::after {
-  content: "";
-  position: sticky;
-  bottom: 0;
-  display: block;
-  height: var(--space-4);
-  background: linear-gradient(transparent, var(--bg-panel));
-  pointer-events: none;
 }
 
 .machine-list > .tree-state { padding-left: calc(var(--side-gutter) + var(--side-box)); }
@@ -35,14 +12,18 @@
   --machine-indent: calc(var(--side-gutter) + var(--side-box));
 }
 
-/* a PC the sidebar's filter hides stays in the list, hidden: the gap is between the groups that show */
-.machine-group:not([hidden]) ~ .machine-group { margin-top: var(--space-4); }
+.machine-group:not(.is-folded):not([hidden]) { padding-bottom: var(--space-2); }
 
 .machine-header {
   display: flex;
   align-items: center;
   padding: 0 var(--side-gutter);
+  /* a held press opens the PC's menu: no text selection or system callout under the finger */
+  -webkit-touch-callout: none;
+  user-select: none;
 }
+
+.machine-header.is-menu-open > .machine-title { background: var(--side-hover); }
 
 .machine-title {
   display: flex;
@@ -50,17 +31,72 @@
   flex: 1 1 auto;
   min-width: 0;
   min-height: var(--side-row);
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
   color: var(--text-strong);
+  font: inherit;
   font-size: var(--fs-sm);
   font-weight: var(--fw-semibold);
   line-height: var(--lh-tight);
+  text-align: left;
 }
+
+button.machine-title { cursor: pointer; }
+button.machine-title:focus-visible { outline-offset: calc(var(--ring-offset) * -1); }
+
+.machine-offline-toggle:hover { background: var(--side-hover); }
 
 .machine-name {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.machine-rename-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: calc(var(--control-h) - var(--space-2));
+  margin-left: calc(-1 * var(--space-1));
+  padding: 0 var(--space-2) 0 calc(var(--space-1) - var(--hairline));
+  font-weight: var(--fw-semibold);
+}
+
+.machine-rename-input:focus-visible {
+  outline-offset: var(--ring-inset-offset);
+}
+
+.machine-menu-head {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-half);
+  min-width: 0;
+  line-height: var(--lh-tight);
+}
+
+.machine-menu-name {
+  overflow: hidden;
+  color: var(--text-strong);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-semibold);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.row-sheet-head .machine-menu-name { font-size: var(--fs-md); }
+
+.machine-menu-state,
+.machine-menu-note {
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+}
+
+.machine-menu-note {
+  margin-top: var(--space-1);
+  overflow-wrap: anywhere;
 }
 
 .machine-kind {
@@ -81,6 +117,9 @@
 }
 
 .machine-dot.is-connected { background: var(--status-done); }
+
+/* a PC that is off fades its name, mark and dot to half, as an away PC's agent rows do (AgentSidebar.css) */
+.machine-group.is-offline > .machine-header .machine-title { opacity: 0.5; }
 .machine-dot.is-error { background: var(--status-blocked); }
 
 .machine-dot.is-connecting,
@@ -89,45 +128,64 @@
   animation: pulse var(--dur-pulse) var(--ease-pulse) infinite;
 }
 
-/* the + fills the rows' status cell */
-.machine-new { width: var(--side-box); }
+/* the PC this device reaches through the relay, its carrier lost: the dot is the button that says why */
+.machine-lost { width: var(--side-action); }
 
-/* An SSH PC's manage button takes no room until its header is hovered or focused, its panel is
-   open or the PC is not connected. It stays in the focus order. */
-.machine-manage {
-  width: 0;
+/*
+ * A pointer shows a PC's + at the row's end only while the row is hovered or focused (Tab still reaches it): at rest it
+ * takes no room, so the agent count ends the row as before, and the row makes room for it when it shows. A touch
+ * screen always shows it, on the same line.
+ */
+@media (hover: hover) and (pointer: fine) and (min-width: 769px) {
+  .machine-header:has(> .machine-new) { position: relative; }
+  .machine-header > .machine-new { position: absolute; inset-block: 0; right: var(--side-gutter); opacity: 0; }
+  .machine-header:has(> .machine-new):is(:hover, :focus-within) { padding-right: calc(var(--side-gutter) + var(--side-action)); }
+  .machine-header:is(:hover, :focus-within) > .machine-new { opacity: 1; }
+}
+.machine-lost > .machine-dot { margin-left: 0; }
+
+.machine-new-row {
+  display: flex;
+  align-items: center;
+  width: calc(100% - var(--side-gutter) * 2);
+  min-height: var(--side-row);
+  margin: 0 var(--side-gutter);
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-md);
+  color: var(--text-dim);
+  font: inherit;
+  font-size: var(--fs-md);
+  line-height: var(--lh-tight);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+
+.machine-new-row-label {
+  min-width: 0;
   overflow: hidden;
-  opacity: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.machine-header:focus-within > .machine-manage,
-.machine-manage[aria-expanded="true"],
-.machine-group.is-offline .machine-manage {
-  width: var(--side-action);
-  overflow: visible;
-  opacity: 1;
-}
+.machine-new-row:focus-visible { outline-offset: calc(var(--ring-offset) * -1); }
 
 @media (hover: hover) {
-  .machine-header:hover > .machine-manage {
-    width: var(--side-action);
-    overflow: visible;
-    opacity: 1;
+  .machine-new-row:hover {
+    background: var(--side-hover);
+    color: var(--text);
   }
 }
 
 @media (pointer: coarse) {
-  .machine-manage {
-    width: var(--side-action);
-    overflow: visible;
-    opacity: 1;
-  }
+  .machine-new-row { min-height: var(--touch-target); }
+}
 
-  .machine-new {
-    width: var(--touch-target);
-    height: var(--touch-target);
-    margin-right: calc((var(--side-box) - var(--touch-target)) / 2);
-  }
+@media (max-width: 768px) {
+  .machine-new-row:disabled { cursor: default; }
+  .machine-new-row:disabled > .sidebar-mark { opacity: 0.75; }
 }
 
 .machine-state {
@@ -140,6 +198,8 @@
   line-height: var(--lh-tight);
 }
 
+.machine-state.visually-hidden { padding: 0; }
+
 .machine-state-word {
   color: var(--text-dim);
   font-weight: var(--fw-medium);
@@ -149,19 +209,69 @@
 .machine-state.is-connecting .machine-state-word,
 .machine-state.is-reconnecting .machine-state-word { color: var(--status-working); }
 
-/* the server's own words can run long (socket paths): two lines, the full text on hover */
 .machine-state-detail {
   display: -webkit-box;
   overflow: hidden;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
   color: var(--text-dim);
+  line-height: var(--lh-base);
+  overflow-wrap: anywhere;
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
+}
+
+.machine-state-raw {
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: var(--fs-meta);
+  line-height: var(--lh-base);
+  overflow-wrap: anywhere;
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
+}
+
+.machine-state-next {
+  color: var(--text);
+}
+
+.machine-off {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: 0 var(--side-gutter) var(--space-2) var(--machine-indent);
+}
+
+/* a narrow sidebar puts Check again under the words rather than squeezing them */
+.machine-off .machine-state {
+  flex: 1 1 8rem;
+  min-width: 0;
+  padding: 0;
+}
+
+/* why it is off is the row's point, and a touch screen has no tooltip: shown whole */
+.machine-off .machine-state-detail {
+  display: block;
+  overflow: visible;
   overflow-wrap: anywhere;
 }
 
-/* the step to take when the server's words name one (MachineSidebar.tsx): a notch above its words */
-.machine-state-next {
-  color: var(--text);
+.machine-recheck {
+  flex: none;
+}
+
+.btn.machine-recheck[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: default;
+}
+
+@media (hover: hover) {
+  .btn.machine-recheck[aria-disabled="true"]:hover {
+    background: var(--bg-elevated);
+  }
 }
 
 .machine-empty {
@@ -169,76 +279,6 @@
 }
 
 .machine-offline { opacity: 0.5; }
-
-.machine-controls {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  min-width: 0;
-  gap: var(--space-2);
-  margin: 0 var(--space-3) var(--space-2);
-  padding: var(--space-3);
-  background: var(--bg-elevated);
-  border: var(--hairline) solid var(--border);
-  border-radius: var(--radius-md);
-}
-
-/* the rename form reflows: Rename sits at the end of the name field's row where the two fit, and
-   under the field, at its start, where they do not (a 240px sidebar, a phone's drawer) */
-.machine-controls form {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-end;
-  min-width: 0;
-  gap: var(--space-2);
-}
-
-.machine-controls form > .field {
-  flex: 1 1 10rem;
-}
-
-/* buttons that share a row share its height (the default stretch), so a wrapped label never
-   leaves its neighbours hanging from the row's bottom edge */
-.machine-control-buttons {
-  display: flex;
-  flex-wrap: wrap;
-  min-width: 0;
-  gap: var(--space-2);
-}
-
-.machine-controls .field {
-  min-width: 0;
-  margin-bottom: 0;
-}
-
-/* a one-line label is the standard control's height (--control-h as a floor; the block padding is
-   small enough to stay under it); only a label that wraps grows its button */
-.machine-controls .btn {
-  max-width: 100%;
-  min-width: 0;
-  min-height: var(--control-h);
-  height: auto;
-  padding-block: var(--space-1);
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-
-/* fingers: a touch-sized Rename is taller than the field, so it keeps its own line under it */
-@media (pointer: coarse) {
-  .machine-controls .btn {
-    min-height: var(--touch-target);
-  }
-
-  .machine-controls form > .field {
-    flex-basis: 100%;
-  }
-}
-
-/* only the removal in flight (MachineSidebar.tsx marks it aria-busy) keeps its full strength, so its
-   warning stays readable while the request runs: dimmed even to 0.9, its text fell under 4.5:1 in
-   Tokyo Night. Disabled because another action of the panel is running, it dims like its neighbours */
-.machine-controls .btn-danger[aria-busy="true"] {
-  opacity: 1;
-}
 
 .machine-dialog {
   width: min(560px, calc(100vw - 24px));
@@ -257,16 +297,13 @@
   .machine-dialog {
     width: 100%;
     max-width: none;
-    max-height: 92%;
+    max-height: min(92%, calc(100% - env(safe-area-inset-top, 0px) - var(--space-2)));
     margin: auto auto 0;
     border-radius: var(--radius-xl) var(--radius-xl) 0 0;
     padding-bottom: env(safe-area-inset-bottom, 0px);
   }
 }
 
-/* the phone's keyboard is up (lib/viewport.ts): as the sheet does, this one ends where the
-   keyboard begins instead of sitting behind it — the same reason styles.css drops the sheet's
-   bottom padding here */
 @media (max-width: 640px) {
   [data-keyboard] .machine-dialog {
     inset-block-start: 0;
@@ -278,6 +315,8 @@
 }
 
 .machine-dialog::backdrop { background: var(--scrim); }
+
+.machine-dialog .modal-footer { flex-wrap: wrap; }
 
 .machine-dialog .modal-title {
   display: flex;
@@ -293,9 +332,28 @@
 
 .machine-advanced { padding-top: var(--space-3); }
 
+.machine-check {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--pointer-target);
+  cursor: pointer;
+}
+
+@media (pointer: coarse) {
+  .machine-check { min-height: var(--touch-target); }
+}
+
 .machine-dialog summary {
   padding: var(--space-2) 0;
   cursor: pointer;
+}
+
+@media (pointer: coarse) {
+  .machine-dialog summary {
+    min-height: var(--touch-target);
+    padding-block: max(var(--space-2), calc((var(--touch-target) - 1lh) / 2));
+  }
 }
 
 .machine-challenge pre {
@@ -304,7 +362,6 @@
   overflow-wrap: anywhere;
 }
 
-/* the host-key question: the fingerprint to compare, one sentence, ssh's own words folded */
 .machine-fingerprint-label {
   margin: 0 0 var(--space-1);
   color: var(--text-dim);
@@ -331,13 +388,11 @@
   cursor: pointer;
 }
 
-/* a finger's floor: the toggle keeps its one line and takes a --touch-target hit area, both ways,
-   through an invisible expander around it */
 @media (pointer: coarse) {
-  .machine-ssh-fold > summary::before {
-    content: "";
-    position: absolute;
-    inset: calc((1lh - var(--touch-target)) / 2) min(0px, calc((100% - var(--touch-target)) / 2));
+  .machine-ssh-fold > summary {
+    min-width: var(--touch-target);
+    min-height: var(--touch-target);
+    padding-block: calc((var(--touch-target) - 1lh) / 2);
   }
 }
 
@@ -352,7 +407,6 @@
   overflow-wrap: anywhere;
 }
 
-/* what ssh printed while it waits: a check URL to visit, a banner; bounded, the newest lines stay */
 .machine-ssh-output {
   max-height: 9em;
   margin: var(--space-2) 0 0;
@@ -403,7 +457,6 @@
   .machine-dot.is-reconnecting { animation: none; }
 }
 
-/* a PC that retrying cannot reconnect: the next step, spelled out, with its button */
 .machine-action {
   display: flex;
   flex-direction: column;
@@ -431,7 +484,6 @@
   font-weight: var(--fw-medium);
 }
 
-
 .machine-action-buttons {
   display: flex;
   flex-wrap: wrap;
@@ -442,69 +494,75 @@
   overflow-wrap: anywhere;
 }
 
+/* a choice that names its port and an update note wraps on a phone instead of running off the card */
+.machine-action-choice {
+  height: auto;
+  min-height: var(--control-h);
+  max-width: 100%;
+  padding-block: var(--space-1);
+  white-space: normal;
+  text-align: start;
+}
+
+.machine-action-more { align-self: stretch; }
+.machine-action-more summary { cursor: pointer; color: var(--text-dim); }
+.machine-action-more[open] summary { margin-bottom: var(--space-2); }
+
 .machine-action.is-updating {
   border-color: var(--border);
   width: calc(100% - var(--space-3) - var(--machine-indent));
 }
 
-/* a bridge install: the step, a bar, the bytes and time left */
-.bridge-progress {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-  width: 100%;
-}
-
-.bridge-progress-step {
-  display: flex;
-  justify-content: space-between;
-  gap: var(--space-2);
-  margin: 0;
-  color: var(--text-strong);
-}
-
-.bridge-progress-count,
-.bridge-progress-detail {
-  color: var(--text-dim);
-  font-variant-numeric: tabular-nums;
-}
-
-.bridge-progress-detail { margin: 0; }
-
-.bridge-progress-bar {
-  position: relative;
-  height: 6px;
-  overflow: hidden;
-  border-radius: var(--radius-pill);
-  background: var(--bg);
-}
-
-.bridge-progress-bar span {
-  position: absolute;
-  inset: 0 auto 0 0;
-  border-radius: inherit;
-  background: var(--status-working);
-  transition: width 0.3s ease;
-}
-
-/* no size to measure (install, restart): a band that keeps moving */
-.bridge-progress-bar span.is-indeterminate {
-  width: 35%;
-  animation: bridge-progress-slide 1.4s ease-in-out infinite;
-}
-
-@keyframes bridge-progress-slide {
-  from { left: -35%; }
-  to { left: 100%; }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .bridge-progress-bar span { transition: none; }
-  .bridge-progress-bar span.is-indeterminate { left: 0; width: 100%; animation: none; opacity: 0.5; }
-}
-
-/* an update in progress is news, not an error */
 .machine-action.is-updating .machine-action-text strong { color: var(--status-working); }
 
 .machine-action.is-setup { border-color: var(--border); }
 .machine-action.is-setup .machine-action-text strong { color: var(--text); }
+
+.machine-own-address {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin: 0;
+  color: var(--text-dim);
+}
+
+.machine-own-address-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+p.machine-own-address {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-2);
+}
+
+.machine-own-address code {
+  overflow-wrap: anywhere;
+  color: var(--text-strong);
+  font-family: var(--font-mono);
+}
+
+.machine-header.is-compact .machine-title {
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-regular);
+}
+
+.machine-list:has(.machine-group:nth-of-type(2)) .machine-header:not(.is-compact) .machine-title:not(.is-current) {
+  color: var(--text);
+  font-weight: var(--fw-medium);
+}
+
+.machine-list:has(.machine-group:nth-of-type(2)) .machine-header.is-compact .machine-title.is-current {
+  color: var(--text);
+  font-weight: var(--fw-selected);
+}
+
+/* a PC dragged over another's group: the line says where it lands, as a workspace row's does (Sidebar.css) */
+.machine-group[data-drop="before"] { box-shadow: inset 0 calc(2 * var(--hairline)) 0 var(--accent); }
+.machine-group[data-drop="after"] { box-shadow: inset 0 calc(-2 * var(--hairline)) 0 var(--accent); }
+.machine-group.is-dragging > .machine-header { opacity: 0.5; }

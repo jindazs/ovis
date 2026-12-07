@@ -1,19 +1,15 @@
 import type { QueuedQuestion } from "./codex.ts";
 import type { InteractivePrompt } from "../shared/protocol.ts";
-import { ANSI_RE, cleanLine, findLastIndex, finishPrompt, normalizeText, publicPrompt, type ParsedPrompt } from "./dialogs/shared.ts";
+import { ANSI_RE, cleanLine, findLastIndex, finishPrompt, normalizeText, own, publicPrompt, type ParsedPrompt } from "./dialogs/shared.ts";
 import { CODEX_ASYNC_ASK_HINT_RE, CODEX_QUEUE_HEADER_RE } from "./dialogs/codex.ts";
 import { sameText } from "./dialogs/omo.ts";
 
 const CODEX_QUEUE_COUNT_RE = /^\?\s*(\d+)\s+questions?\b/;
 
 /**
- * How many questions wait in Codex's collapsed queue at the bottom of the screen, with the
- * main prompt right under it; 0 otherwise. The card (codexQueuedPrompt) and the send path
- * (codexQuestionsCollapsed) both read this count, so they cannot disagree.
- * - A message of the user's own waiting to be submitted replaces the questions' block
- *   (alt+↑ then opens nothing, checked on Codex 0.156.1): no count then.
- * - An open question (its "enter submit … skip" hint) or an approval under the queue holds the
- *   input itself: no count either.
+ * In Codex, a message of the user's own waiting to be submitted replaces the questions' block
+ * (alt+↑ then opens nothing, checked on Codex 0.156.1), and an open question (its "enter submit …
+ * skip" hint) or an approval under the queue holds the input itself.
  */
 export function queuedQuestionCount(screen: string): number {
   const lines = screen.replace(ANSI_RE, "").split(/\r?\n/).map(cleanLine).filter(Boolean);
@@ -22,12 +18,12 @@ export function queuedQuestionCount(screen: string): number {
   if (header < 0 || lines.length - header > 16) return 0;
   if (lines.slice(header).some((line) => /^↳\s/.test(line) || /Messages to be submitted/i.test(line) || CODEX_ASYNC_ASK_HINT_RE.test(line))) return 0;
   const at = lines.findIndex((line, index) => index > header && index <= header + 7 && CODEX_QUEUE_COUNT_RE.test(line));
-  // (the main prompt, not a numbered menu row the parser did not recognise)
-  if (at < 0 || !/\bto answer$/i.test(lines[at + 1] ?? "") || !/^›\s(?!\d+\.)/.test(lines[at + 2] ?? "")) return 0;
+  // (the main prompt, not a numbered menu row the parser did not recognise; Codex 0.164 draws
+  // the main prompt as » at Ultra reasoning effort, numbered menu rows keep ›)
+  if (at < 0 || !/\bto answer$/i.test(lines[at + 1] ?? "") || !/^[›»]\s(?!\d+\.)/.test(lines[at + 2] ?? "")) return 0;
   return Number(lines[at]!.match(CODEX_QUEUE_COUNT_RE)![1]);
 }
 
-/** The question a pane's queue opened on, as it showed there, when that was not the card's. */
 export interface QueueFront { question: string; options: string[] }
 
 /**
@@ -36,14 +32,12 @@ export interface QueueFront { question: string; options: string[] }
  */
 function queuedPrompt(count: number, unanswered: QueuedQuestion[], front: QueueFront | null = null): ParsedPrompt | null {
   const waiting = unanswered.slice(-count);
-  // the question the queue opened on last time, when that was not the newest guess: by its
-  // title and its options, the newest such one (an older skipped one may share the title)
   const first = (front !== null ? [...unanswered].reverse().find((question) => sameText(front.question, question.title)
     && question.options.length === front.options.length && question.options.every((option, index) => sameText(front.options[index]!, option))) : undefined)
     ?? waiting[0];
   if (!first || waiting.length !== count || !first.title.trim()) return null;
   return finishPrompt("codex", {
-    kind: "question", title: count > 1 ? `Question 1 of ${count}` : "Question", question: normalizeText(first.title), body: null,
+    kind: "question", title: count > 1 ? own("Question {n} of {total}", { n: 1, total: count }) : own("Question"), question: normalizeText(first.title), body: null,
     options: first.options.map((label) => ({ label, description: null })),
     multi_select: false, custom_option_index: first.options.length, queued: "collapsed",
   }, {
@@ -52,7 +46,6 @@ function queuedPrompt(count: number, unanswered: QueuedQuestion[], front: QueueF
   });
 }
 
-/** The card for Codex's collapsed queue on this screen, from the rollout's unanswered questions. */
 export function codexQueuedPrompt(screen: string, unanswered: QueuedQuestion[], front: QueueFront | null = null): InteractivePrompt | null {
   const count = queuedQuestionCount(screen);
   const queued = count > 0 ? queuedPrompt(count, unanswered, front) : null;

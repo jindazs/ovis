@@ -1,17 +1,19 @@
 /**
  * herdr's `[ui] copy_on_select = false` (#1559): a plain drag in the desktop terminal selects without
  * copying, a buttonless move over the grid keeps the selection (herdr reports no hover to a pane that
- * holds one), and Ctrl+C then copies it instead of interrupting the program. Its own server reads a
- * temp config; the pane runs on the isolated test herdr. Run by ui-contexts-checks.ts.
+ * holds one), and Ctrl+C then copies it instead of interrupting the program.
  */
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Browser } from "playwright-core";
+import type { Browser, Response } from "playwright-core";
 import { paneSendText, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
 import { createServer } from "../server/index.ts";
 import { UsageService } from "../server/usage.ts";
+import { withBrowserPage } from "./browser-page.ts";
+import { withLiveBrowser } from "./live-browser-harness.ts";
+import { shownRow, shownRows } from "./shown-rows.ts";
 
 export async function checkTerminalCopyOff(browser: Browser): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "ovis-copy-off-"));
@@ -34,59 +36,58 @@ setInterval(() => {}, 1000);
     const created = await workspaceCreate({ cwd: root, label: "ovis-test-copy-off" });
     workspace = created.workspace.workspace_id;
     const pane = created.root_pane.pane_id;
-    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
-    try {
-      await context.addInitScript((id) => {
-        localStorage.setItem(`ovis:view:${id}`, "terminal");
-        // a press reads the pane's scroll position, and only a release after it has arrived asks herdr for
-        // the range: count the reads still open so a drag can wait for its own
-        const reads = { asked: 0, open: 0 };
-        (window as any).scrollReads = reads;
-        // clipboard writes still on their way: a write reserved for herdr's text ends once that text arrives
-        const writes = { pending: 0 };
-        (window as any).clipboardWrites = writes;
-        for (const method of ["write", "writeText"] as const) {
-          const original = navigator.clipboard[method].bind(navigator.clipboard);
-          (navigator.clipboard as any)[method] = (value: any) => {
-            writes.pending++;
-            return original(value).finally(() => { writes.pending--; });
-          };
-        }
-        const fetchPage = window.fetch.bind(window);
-        (window as any).fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
-          const url = new URL(input instanceof Request ? input.url : String(input), location.href);
-          if (!url.pathname.endsWith("/pane/scroll")) return fetchPage(input, init);
-          reads.asked++;
-          reads.open++;
-          let closed = false;
-          const close = (): void => { if (!closed) reads.open--; closed = true; };
-          try {
-            const response = await fetchPage(input, init);
-            if (!response.ok) close();
-            const json = response.json.bind(response);
-            response.json = () => json().finally(close);
-            return response;
-          } catch (error) {
-            close();
-            throw error;
+    let preference!: Promise<Response>;
+    await withBrowserPage(browser, {
+      viewport: { width: 1280, height: 800 },
+      storage: { [`ovis:view:${pane}`]: "terminal" },
+      timeoutMs: 10_000,
+      url: `${origin}/?pane=${encodeURIComponent(pane)}`,
+      beforeGoto: async (page, context) => {
+        await context.addInitScript(() => {
+          const reads = { asked: 0, open: 0 };
+          (window as any).scrollReads = reads;
+          const writes = { pending: 0 };
+          (window as any).clipboardWrites = writes;
+          for (const method of ["write", "writeText"] as const) {
+            const original = navigator.clipboard[method].bind(navigator.clipboard);
+            (navigator.clipboard as any)[method] = (value: any) => {
+              writes.pending++;
+              return original(value).finally(() => { writes.pending--; });
+            };
           }
-        };
-      }, pane);
-      await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
-      const page = await context.newPage();
-      page.setDefaultTimeout(10_000);
-      // the preference is read as the terminal mounts: a drag before its answer would copy nothing either way
-      const preference = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/herdr-ui");
-      await page.goto(`${origin}/?pane=${encodeURIComponent(pane)}`);
-      await page.locator(".pane-terminal .xterm-rows").waitFor();
-      assert.deepEqual(await (await preference).json(), { copy_on_select: false }, "the server reads herdr's copy_on_select");
+          const fetchPage = window.fetch.bind(window);
+          (window as any).fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+            const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+            if (!url.pathname.endsWith("/pane/scroll")) return fetchPage(input, init);
+            reads.asked++;
+            reads.open++;
+            let closed = false;
+            const close = (): void => { if (!closed) reads.open--; closed = true; };
+            try {
+              const response = await fetchPage(input, init);
+              if (!response.ok) close();
+              const json = response.json.bind(response);
+              response.json = () => json().finally(close);
+              return response;
+            } catch (error) {
+              close();
+              throw error;
+            }
+          };
+        });
+        await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
+        // the preference is read as the terminal mounts: a drag before its answer would copy nothing either way
+        preference = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/herdr-ui");
+      },
+    }, async ({ page }) => {
+      await page.locator(shownRows()).first().waitFor();
+      assert.equal((await (await preference).json()).copy_on_select, false, "the server reads herdr's copy_on_select");
       await paneSendText(pane, `clear; node ${script}\r`);
-      const first = page.locator(".pane-terminal .xterm-rows > div", { hasText: "COPYOFF-first-line" });
+      const first = page.locator(shownRow(), { hasText: "COPYOFF-first-line" });
       await first.waitFor();
       const clipboard = (): Promise<string> => page.evaluate(() => navigator.clipboard.readText());
       await page.evaluate(() => navigator.clipboard.writeText("UNCHANGED"));
 
-      // a plain drag selects, offers the quote, and copies nothing
       const box = (await first.boundingBox())!;
       const y = box.y + box.height / 2;
       await page.mouse.move(box.x + 1, y);
@@ -100,16 +101,11 @@ setInterval(() => {}, 1000);
 
       // a buttonless move over the grid keeps the selection: xterm would clear it on the hover report
       for (const x of [box.x + 100, box.x + 300, box.x + 500, box.x + 150]) await page.mouse.move(x, y + box.height, { steps: 3 });
-      // Ctrl+C copies the kept selection (with none, it would reach the program as ^C)
       await page.keyboard.press("Control+c");
       assert.match(await clipboard(), /^COPYOFF-first-line/, "Ctrl+C copies the selection the hover kept");
       await page.locator(".terminal-banner", { hasText: "copied to clipboard" }).waitFor();
       console.log("PASS with herdr's copy_on_select off, a drag only selects, a hover keeps the selection, and Ctrl+C copies it");
 
-      /**
-       * Drags over the first line with herdr's answer for the range held, presses Ctrl+C, runs `meanwhile`,
-       * then lets herdr answer and returns the clipboard once no write is pending.
-       */
       const copyBeforeAnswer = async (meanwhile: () => Promise<void>): Promise<string> => {
         let answer!: () => void;
         const answered = new Promise<void>((resolve) => { answer = resolve; });
@@ -125,7 +121,6 @@ setInterval(() => {}, 1000);
           await page.mouse.move(box.x + 1, y);
           const reads = await page.evaluate(() => (window as any).scrollReads.asked as number);
           await page.mouse.down();
-          // only a release after the press's scroll read asks herdr for the range
           await page.waitForFunction((count) => {
             const { asked, open } = (window as any).scrollReads;
             return asked > count && open === 0;
@@ -146,12 +141,9 @@ setInterval(() => {}, 1000);
         }
       };
 
-      // Ctrl+C before herdr's text for the range arrives: the copy still ends with herdr's text, though
-      // the copy clears the selection meanwhile (a scrolled range holds rows the screen does not)
       assert.equal(await copyBeforeAnswer(async () => {}), "COPYOFF-herdr-whole-range", "Ctrl+C before herdr's answer copies herdr's text, not the visible rows");
       console.log("PASS Ctrl+C before herdr's text arrives copies herdr's whole range, not the visible rows");
 
-      // leaving the pane before herdr answers cancels that explicit copy: the clipboard keeps the visible rows
       const target = await workspaceCreate({ cwd: root, label: "ovis-test-copy-off-target" });
       targetWorkspace = target.workspace.workspace_id;
       const targetPane = target.root_pane.pane_id;
@@ -161,13 +153,11 @@ setInterval(() => {}, 1000);
       await row.waitFor();
       const left = await copyBeforeAnswer(async () => {
         await row.click();
-        await page.locator(".pane-terminal .xterm-rows > div", { hasText: "COPYOFF-target-pane" }).first().waitFor();
+        await page.locator(shownRow(), { hasText: "COPYOFF-target-pane" }).first().waitFor();
       });
       assert.match(left, /^COPYOFF-first-line/, "leaving the pane before herdr answers cancels the explicit copy of herdr's text");
       console.log("PASS leaving the pane before herdr answers cancels that explicit copy, which keeps the visible rows");
-    } finally {
-      await context.close();
-    }
+    });
   } finally {
     if (workspace) await workspaceClose(workspace).catch(() => {});
     if (targetWorkspace) await workspaceClose(targetWorkspace).catch(() => {});
@@ -177,14 +167,5 @@ setInterval(() => {}, 1000);
 }
 
 if (import.meta.main) {
-  await import("./test-herdr.ts");
-  const { chromium } = await import("playwright-core");
-  const { chromePath } = await import("./chrome-path.ts");
-  let browser: Browser | undefined;
-  try {
-    browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-    await checkTerminalCopyOff(browser);
-  } finally {
-    await browser?.close();
-  }
+  await withLiveBrowser({ tempPrefix: "ovis-copy-off-main-", server: false }, ({ browser }) => checkTerminalCopyOff(browser));
 }

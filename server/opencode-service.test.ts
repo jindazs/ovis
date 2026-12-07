@@ -20,6 +20,7 @@ import {
   type OpenCodeEvent,
   type OpenCodeServiceConfig,
 } from "./opencode-service.ts";
+import { withTempDir } from "../shared/fs-test-helpers.ts";
 
 async function withService(handler: (request: Request) => Response | Promise<Response>, run: (config: OpenCodeServiceConfig) => Promise<void>): Promise<void> {
   const service = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: handler });
@@ -37,9 +38,8 @@ describe("opencode-service", () => {
     let disconnects = 0;
     const socketCount = () => readdirSync("/proc/self/fd").filter((fd) => {
       try { return readlinkSync(`/proc/self/fd/${fd}`).startsWith("socket:"); }
-      catch { return false; } // The directory read's own descriptor has already closed.
+      catch { return false; }
     }).length;
-    // A wedged service does not send its half of the FIN handshake.
     const service = createServer({ allowHalfOpen: true }, (socket) => {
       sockets.add(socket);
       socket.once("data", () => { if (++requests === 5) connected.resolve(); });
@@ -56,11 +56,9 @@ describe("opencode-service", () => {
       await connected.promise;
       expect(socketCount() - before - sockets.size).toBe(5);
       expect(await result).toEqual([null, null, null, null, null]);
-      // Subscribe before the request; the bound is a failure deadline, not a delay.
       await Promise.race([ended.promise, new Promise<never>((_, reject) => {
         deadline = setTimeout(() => reject(new Error("Timed-out client did not disconnect")), 500);
       })]);
-      // Discount the fixture's accepted socket, which deliberately stays half open.
       expect(socketCount() - before - sockets.size).toBe(0);
     } finally {
       clearTimeout(deadline);
@@ -104,36 +102,23 @@ describe("opencode-service", () => {
       expect(direct).toEqual(["GET", "POST"]);
     } finally { service.stop(true); proxy.stop(true); }
   });
-  it.each(["http://localhost:4000", "https://127.0.0.1:4000", "http://example.com:4000", "file:///tmp/service", "not a URL"])("rejects untrusted service URL %s even with a port", (url) => {
-    const tmp = mkdtempSync(join(tmpdir(), "opencode-service-test-"));
-    try {
-      writeFileSync(join(tmp, "service.json"), JSON.stringify({ url, port: 4000, pid: process.pid, password: "fixture" }));
-      expect(readOpenCodeService(tmp)).toBeNull();
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
+  it.each(["http://localhost:4000", "https://127.0.0.1:4000", "http://example.com:4000", "file:///tmp/service", "not a URL"])("rejects untrusted service URL %s even with a port", (url) => withTempDir("opencode-service-test-", (tmp) => {
+    writeFileSync(join(tmp, "service.json"), JSON.stringify({ url, port: 4000, pid: process.pid, password: "fixture" }));
+    expect(readOpenCodeService(tmp)).toBeNull();
+  }));
 
-  it("rejects oversized service files", () => {
-    const tmp = mkdtempSync(join(tmpdir(), "opencode-service-test-"));
-    try {
-      writeFileSync(join(tmp, "service.json"), JSON.stringify({ port: 4000, pid: process.pid, password: "x".repeat(65_536) }));
-      expect(readOpenCodeService(tmp)).toBeNull();
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
+  it("rejects oversized service files", () => withTempDir("opencode-service-test-", (tmp) => {
+    writeFileSync(join(tmp, "service.json"), JSON.stringify({ port: 4000, pid: process.pid, password: "x".repeat(65_536) }));
+    expect(readOpenCodeService(tmp)).toBeNull();
+  }));
 
   it("rejects dead process ids", async () => {
-    const tmp = mkdtempSync(join(tmpdir(), "opencode-service-test-"));
-    const child = Bun.spawn([process.execPath, "-e", ""], { stdout: "ignore", stderr: "ignore" });
-    await child.exited;
-    try {
+    await withTempDir("opencode-service-test-", async (tmp) => {
+      const child = Bun.spawn([process.execPath, "-e", ""], { stdout: "ignore", stderr: "ignore" });
+      await child.exited;
       writeFileSync(join(tmp, "service.json"), JSON.stringify({ port: 4000, pid: child.pid, password: "fixture" }));
       expect(readOpenCodeService(tmp)).toBeNull();
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
+    });
   });
 
   it.skipIf(process.platform === "win32")("rejects a FIFO without waiting for its writer", async () => {
@@ -179,40 +164,29 @@ describe("opencode-service", () => {
     expect(opencodeStateDir({}, "/home/user")).toBe("/home/user/.local/state/opencode");
   });
 
-  it("reads service.json when valid and returns null on missing or invalid file", () => {
-    const tmp = mkdtempSync(join(tmpdir(), "opencode-service-test-"));
-    try {
-      expect(readOpenCodeService(tmp)).toBeNull();
+  it("reads service.json when valid and returns null on missing or invalid file", () => withTempDir("opencode-service-test-", (tmp) => {
+    expect(readOpenCodeService(tmp)).toBeNull();
 
-      writeFileSync(join(tmp, "service.json"), "invalid json");
-      expect(readOpenCodeService(tmp)).toBeNull();
+    writeFileSync(join(tmp, "service.json"), "invalid json");
+    expect(readOpenCodeService(tmp)).toBeNull();
 
-      writeFileSync(join(tmp, "service.json"), JSON.stringify({ port: 4000, pid: 1234 }));
-      expect(readOpenCodeService(tmp)).toBeNull();
+    writeFileSync(join(tmp, "service.json"), JSON.stringify({ port: 4000, pid: 1234 }));
+    expect(readOpenCodeService(tmp)).toBeNull();
 
-      // With port
-      writeFileSync(join(tmp, "service.json"), JSON.stringify({ port: 4000, pid: process.pid, password: "test-password" }));
-      expect(readOpenCodeService(tmp)).toEqual({ baseUrl: "http://127.0.0.1:4000", port: 4000, pid: process.pid, password: "test-password" });
+    writeFileSync(join(tmp, "service.json"), JSON.stringify({ port: 4000, pid: process.pid, password: "test-password" }));
+    expect(readOpenCodeService(tmp)).toEqual({ baseUrl: "http://127.0.0.1:4000", port: 4000, pid: process.pid, password: "test-password" });
 
-      // With url (OpenCode 2.0.32 format)
-      writeFileSync(join(tmp, "service.json"), JSON.stringify({ url: "http://127.0.0.1:49374", pid: process.pid, password: "secret" }));
-      expect(readOpenCodeService(tmp)).toEqual({ baseUrl: "http://127.0.0.1:49374", port: 49374, pid: process.pid, password: "secret" });
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
+    // With url (OpenCode 2.0.32 format)
+    writeFileSync(join(tmp, "service.json"), JSON.stringify({ url: "http://127.0.0.1:49374", pid: process.pid, password: "secret" }));
+    expect(readOpenCodeService(tmp)).toEqual({ baseUrl: "http://127.0.0.1:49374", port: 49374, pid: process.pid, password: "secret" });
+  }));
 
-  it("reads the version service.json records", () => {
-    const tmp = mkdtempSync(join(tmpdir(), "opencode-service-test-"));
-    try {
-      writeFileSync(join(tmp, "service.json"), JSON.stringify({ url: "http://127.0.0.1:49374", pid: process.pid, password: "secret", version: "2.0.32" }));
-      expect(readOpenCodeService(tmp)?.version).toBe("2.0.32");
-      writeFileSync(join(tmp, "service.json"), JSON.stringify({ url: "http://127.0.0.1:49374", pid: process.pid, password: "secret", version: 2 }));
-      expect(readOpenCodeService(tmp)).toBeNull();
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
+  it("reads the version service.json records", () => withTempDir("opencode-service-test-", (tmp) => {
+    writeFileSync(join(tmp, "service.json"), JSON.stringify({ url: "http://127.0.0.1:49374", pid: process.pid, password: "secret", version: "2.0.32" }));
+    expect(readOpenCodeService(tmp)?.version).toBe("2.0.32");
+    writeFileSync(join(tmp, "service.json"), JSON.stringify({ url: "http://127.0.0.1:49374", pid: process.pid, password: "secret", version: 2 }));
+    expect(readOpenCodeService(tmp)).toBeNull();
+  }));
 
   it("verifies the process at the URL by the pid and version service.json names", async () => {
     let info: Record<string, unknown> = { version: "2.0.32", pid: process.pid, urls: [], paths: { tmp: "/tmp" } };
@@ -271,7 +245,6 @@ describe("opencode-service", () => {
         skills: [{ id: "effect", name: "effect", description: "Apply Effect", path: "/home/u/.config/opencode/skills/effect/SKILL.md" }],
       });
       expect(seen.sort()).toEqual(["/api/command?/work/proj", "/api/skill?/work/proj"]);
-      // a location still loading answers no skills at all, not even the bundled ones
       skills = [];
       expect(await listOpenCodeCatalog(config, "/work/proj")).toBeNull();
     });
@@ -340,7 +313,6 @@ describe("opencode-service", () => {
         chmodSync(file, 0o000);
         forgetOpenCodeService();
         expect((await openCodeService(root))?.version).toBe("2.0.32");
-        // a changed file is read again
         utimesSync(file, mtime, new Date(mtime.getTime() + 2_000));
         forgetOpenCodeService();
         expect(await openCodeService(root)).toBeNull();
@@ -360,10 +332,8 @@ describe("opencode-service", () => {
       Object.defineProperty(process, "platform", { value: "win32" });
       try {
         forgetOpenCodeService();
-        // the catalog and its observers keep scan rows on Windows
         expect(await openCodeService(root)).toBeNull();
         forgetOpenCodeService();
-        // the question card and its answer: the same HTTP identity check, on Windows too
         expect((await openCodeService(root, undefined, { onWindows: true }))?.version).toBe("2.0.32");
       } finally {
         Object.defineProperty(process, "platform", platform);
@@ -385,7 +355,6 @@ describe("opencode-service", () => {
           start(controller) {
             const encoder = new TextEncoder();
             controller.enqueue(encoder.encode("data: {\"type\":\"server.connected\",\"data\":{}}\n\n"));
-            // one event that never ends, past the 4 MiB buffer; the stream itself stays open
             if (first) controller.enqueue(encoder.encode(`data: ${"x".repeat(5 * 1024 * 1024)}`));
           },
         }), { headers: { "content-type": "text/event-stream" } });

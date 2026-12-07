@@ -1,9 +1,9 @@
 import { describe, expect, it } from "bun:test";
 
-import { createRequest, firstMessageOf, firstMessageOutcome, newSessionLaunch, startNewSession } from "./newSession.ts";
+import { createRequest, dialogLaunch, firstMessageOf, firstMessageOutcome, newSessionLaunch, startNewSession } from "./newSession.ts";
 import { inFlightGuard } from "./sessionHistory.ts";
 
-const plain = { claudeLaunchMode: "default", codexLaunchMode: "default" } as const;
+const plain = { claudeLaunchMode: "default", codexLaunchMode: "default", agentPermissions: {} } as const;
 
 describe("newSessionLaunch", () => {
   it("passes Codex's prompt behind the separator and queues nothing for it", () => {
@@ -16,6 +16,9 @@ describe("newSessionLaunch", () => {
     const claude = newSessionLaunch({ agent: "claude", model: "opus", effort: "high", prompt: "Fix it" }, { ...plain, claudeLaunchMode: "plan" });
     expect(claude).toEqual({ agent: { kind: "claude", args: ["--permission-mode", "plan", "--model", "opus", "--effort", "high"] }, prompt: { text: "Fix it", via: "pending" } });
     expect(firstMessageOf(claude)).toBe("Fix it");
+    expect(newSessionLaunch({ agent: "claude", model: "", effort: "medium", ultracode: true, prompt: "Fix it" }, plain))
+      .toEqual({ agent: { kind: "claude", args: ["--effort", "medium", "--settings", "{\"ultracode\":true}"] }, prompt: { text: "Fix it", via: "pending" } });
+    expect(newSessionLaunch({ agent: "claude", model: "", effort: "", ultracode: false, prompt: "" }, plain)).toEqual({ agent: { kind: "claude" }, prompt: null });
     const omp = newSessionLaunch({ agent: "omp", model: "", effort: "", prompt: "Plan the config file" }, plain);
     expect(omp).toEqual({ agent: { kind: "omp" }, prompt: { text: "Plan the config file", via: "pending" } });
     expect(firstMessageOf(omp)).toBe("Plan the config file");
@@ -24,11 +27,26 @@ describe("newSessionLaunch", () => {
   });
 
   it("names the first choice an agent's launch does not take, and queues nothing for it", () => {
-    expect(newSessionLaunch({ agent: "omp", model: "gpt-5", effort: "", prompt: "" }, plain)).toEqual({ fault: "model" });
+    expect(newSessionLaunch({ agent: "opencode", model: "gpt-5", effort: "", prompt: "" }, plain)).toEqual({ fault: "model" });
+    expect(newSessionLaunch({ agent: "omp", model: "gpt-5", effort: "", prompt: "" }, plain)).toEqual({ agent: { kind: "omp", args: ["--model", "gpt-5"] }, prompt: null });
     expect(newSessionLaunch({ agent: "omp", model: "", effort: "high", prompt: "" }, plain)).toEqual({ fault: "effort" });
     expect(newSessionLaunch({ agent: "codex", model: "", effort: "ultracode", prompt: "" }, plain)).toEqual({ fault: "effort" });
+    // Ultracode is no level of Claude Code's effort list, and no agent but Claude Code takes the switch
+    expect(newSessionLaunch({ agent: "claude", model: "", effort: "ultracode", prompt: "" }, plain)).toEqual({ fault: "effort" });
+    expect(newSessionLaunch({ agent: "codex", model: "", effort: "", ultracode: true, prompt: "go" }, plain)).toEqual({ fault: "ultracode" });
     expect(newSessionLaunch({ agent: "", model: "", effort: "", prompt: "a shell runs no agent" }, plain)).toEqual({ fault: "prompt" });
     expect(firstMessageOf({ fault: "prompt" })).toBeNull();
+  });
+});
+
+describe("the dialog's launch", () => {
+  it("drops the Ultracode switch where the agent's launch does not take it, so a switch no longer shown never disables Start", () => {
+    expect(dialogLaunch({ agent: "", model: "", effort: "", ultracode: true, prompt: "" }, plain)).toEqual({ agent: null, prompt: null });
+    expect(dialogLaunch({ agent: "codex", model: "", effort: "", ultracode: true, prompt: "go" }, plain))
+      .toEqual({ agent: { kind: "codex", args: ["--", "go"] }, prompt: { text: "go", via: "positional" } });
+    expect(dialogLaunch({ agent: "claude", model: "", effort: "", ultracode: true, prompt: "" }, plain))
+      .toEqual({ agent: { kind: "claude", args: ["--settings", "{\"ultracode\":true}"] }, prompt: null });
+    expect(dialogLaunch({ agent: "claude", model: "two words", effort: "", ultracode: true, prompt: "" }, plain)).toEqual({ fault: "model" });
   });
 });
 
@@ -72,7 +90,6 @@ describe("what became of the first message", () => {
 
 describe("Start's in-flight guard", () => {
   it("sends one create however often Start is pressed while the first is in flight, then takes the next", async () => {
-    // the dialog's own Start: its guard, its request and startNewSession, with the create stood in for
     const guard = inFlightGuard();
     const sent: unknown[] = [];
     let release = (): void => {};

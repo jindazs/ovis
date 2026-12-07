@@ -150,7 +150,7 @@ function customCommandFiles(root: string, origin: "user" | "project"): SlashComm
             const name = relative(root, path).slice(0, -3).split(sep).join(":");
             commands.push({ name, description: description(readFileSync(path, "utf8")), source: origin, id: realpathSync(path) });
           }
-        } catch { continue; /* broken links or unreadable files are skipped */ }
+        } catch { continue; }
       }
     } finally { ancestors.delete(canonical); }
   };
@@ -170,7 +170,7 @@ export const source: AgentCommandSource = {
     const agentDir = expand(environ.GJC_CODING_AGENT_DIR || environ.PI_CODING_AGENT_DIR || join(home, ".gjc", "agent"));
     const configDir = environ.GJC_CONFIG_DIR || environ.PI_CONFIG_DIR || ".gjc";
     const config = settings(agentDir);
-    const ancestors = cwd ? ancestorsToRepoRoot(cwd) : [];
+    const ancestors = cwd ? ancestorsToRepoRoot(cwd, home) : [];
     const projectRootConfig = cwd ? settings(join(cwd, ".gjc")) : {};
     const projectConfig = record(projectRootConfig.skills);
     const requestedProfile = environ.GJC_PROFILE || environ.PI_PROFILE ||

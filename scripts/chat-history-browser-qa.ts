@@ -1,4 +1,4 @@
-/** Real React + browser regressions with controlled HTTP timing. No herdr panes are touched. */
+/** No herdr panes are touched. */
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -8,7 +8,6 @@ import { VOICE_DEFAULTS, type VoiceStatus } from "../shared/voice.ts";
 import type { HerdrUiConfig } from "../shared/protocol.ts";
 import type {} from "./chat-history-fixture.tsx";
 import { parseAgyTranscript } from "../server/agy.ts";
-import { buildXtermSource } from "./build-xterm.ts";
 import { chromePath } from "./chrome-path.ts";
 
 const root = mkdtempSync(join(tmpdir(), "herdr-history-browser-"));
@@ -28,14 +27,7 @@ function nextRoute(name: string): Promise<void> {
 }
 try {
   // the app's own xterm, as Vite aliases it: the patched source, not the package's minified build
-  const xterm = buildXtermSource(join(import.meta.dir, ".."));
-  const build = await Bun.build({ entrypoints: ["scripts/chat-history-fixture.tsx"], outdir: root, target: "browser", define: { "process.env.NODE_ENV": '"development"' }, plugins: [{
-    name: "xterm-source-aliases",
-    setup(build) {
-      build.onResolve({ filter: /^@xterm\/xterm$/ }, () => ({ path: join(xterm, "browser/public/Terminal.js") }));
-      build.onResolve({ filter: /^(browser|common)\// }, ({ path }) => ({ path: join(xterm, path + ".js") }));
-    },
-  }] });
+  const build = await Bun.build({ entrypoints: ["scripts/chat-history-fixture.tsx"], outdir: root, target: "browser", define: { "process.env.NODE_ENV": '"development"' } });
   assert.ok(build.success, String(build.logs));
   server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch(request) {
     const path = new URL(request.url).pathname;
@@ -46,8 +38,18 @@ try {
     if (path === "/api/herdr-ui") return Response.json({ copy_on_select: true } satisfies HerdrUiConfig, { headers: { "cache-control": "no-store" } });
     if (path.endsWith("/pane/commands")) return Response.json({ commands: [] });
     if (path.endsWith("/pane/omo-tasks")) return Response.json({ tasks: [], runs: [] });
+    // the composer's model pill asks whether the pane's agent takes a model change; this fictional server's agents do not
+    if (path.endsWith("/pane/model")) return Response.json({ error: { code: "no_model_control", message: "This pane's agent takes no model change from here" } }, { status: 404 });
     // a desktop's composer asks whether dictation can work here before it shows the mic
     if (path === "/api/voice") return Response.json({ configured: false, source: null, ...VOICE_DEFAULTS } satisfies VoiceStatus);
+    // the app checks the bridge's health; this fictional server has none. Served from the folder below, the read threw
+    // ENOENT in this handler, and Bun ends the run with exit 1 after every check passed
+    if (path === "/api/health") return new Response(null, { status: 404 });
+    // a count asks the server whether counting is on; this fictional server has no telemetry, and a page not answered
+    // counts nothing (src/lib/usageCounters.ts). Served from the folder, it would throw ENOENT as above
+    if (path === "/api/telemetry") return new Response(null, { status: 404 });
+    // the terminal's libghostty module, which the app fetches beside its own files
+    if (path === "/shared/ghostty/ghostty-vt.wasm") return new Response(Bun.file(join(import.meta.dir, "../shared/ghostty/ghostty-vt.wasm")));
     return path === "/" ? new Response('<html><head><link rel="stylesheet" href="/chat-history-fixture.css"></head><body><div id="root"></div><script type="module" src="/chat-history-fixture.js"></script></body></html>', { headers: { "Content-Type": "text/html" } }) : new Response(Bun.file(join(root, path.slice(1))));
   } });
   browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
@@ -58,11 +60,15 @@ try {
   page.on("pageerror", (error) => { errors.push(error.message); console.error(error.stack); });
   let epoch = "one", newest = "old newest", before: string | null = "one:100";
   let holdOlder = false;
+  let holdResume = false, resumeRevision = 0;
+  let notice = false;
+  let olderNext: string | null = null;
   let product = false;
+  let switchSession = "A";
   let unavailable = false, terminalFails = false;
+  let readPending = false, gapPending = false;
   let holdTerminal = false;
   let terminalText = "Fictional terminal fallback";
-  /** product panes ("machine/pane") whose conversation requests wait for the script, and those that fail */
   const held = new Set<string>(), failing = new Set<string>();
   const pending: Array<{ key: string; answer: (status: number) => Promise<void> }> = [];
   const user = (text: string) => ({ role: "user", ts: text, parts: [{ kind: "text", text }] });
@@ -75,10 +81,23 @@ try {
   });
   await page.route("**/api/**/conversation?*", async (route) => {
     const url = new URL(route.request().url());
+    if (url.searchParams.get("pane_id") === "resume") {
+      const answer = { source: "claude-transcript", history_id: "resume-history", cursor: null, turns: [user(`resume revision ${resumeRevision}`)] };
+      if (holdResume) {
+        holdResume = false;
+        await new Promise<void>((resolve) => {
+          releases.push(() => { void route.fulfill({ json: answer }).catch(() => {}).finally(resolve); });
+          routeEvents.dispatchEvent(new Event("resume-held"));
+        });
+      } else await route.fulfill({ json: answer });
+      return;
+    }
     if (product) {
       const pane = url.searchParams.get("pane_id") ?? url.searchParams.get("pane") ?? "";
       const key = `${/\/api\/machines\/([^/]+)\//.exec(url.pathname)?.[1] ?? "local"}/${pane}`;
-      const answer = (status: number) => status === 200
+      const answer = (status: number) => status === 200 && key === "local/switch"
+        ? route.fulfill({ json: { source: "claude-transcript", history_id: `switch-${switchSession}`, cursor: null, turns: [user(`session ${switchSession}`)] }, headers: { etag: `"switch-${switchSession}"` } })
+        : status === 200
         ? route.fulfill({ json: key === "local/agy" ? { source: "agy-transcript", history_id: "synthetic-agy-session", cursor: null, turns: parseAgyTranscript([
           { step_index: 0, type: "USER_INPUT", status: "DONE", content: "Summarize the last three fictional commits." },
           { step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [{ name: "run_command", args: { CommandLine: "git log -3 --oneline" } }] },
@@ -105,6 +124,19 @@ try {
       await route.fulfill({ json: { source: "scrollback", turns: [] } });
       return;
     }
+    if (readPending || (gapPending && url.searchParams.has("before"))) {
+      const displayed = url.searchParams.get("history_id");
+      if (displayed !== null && displayed !== epoch) {
+        await route.fulfill({ status: 409, json: { error: { code: "history_changed", message: "reload history" } } });
+        return;
+      }
+      if (displayed === null && !url.searchParams.has("before") && !url.searchParams.has("from")) {
+        await route.fulfill({ json: { source: "scrollback", turns: [] } });
+        return;
+      }
+      await route.fulfill({ status: 503, json: { error: { code: "conversation_read_pending", message: "The conversation could not be read; try again shortly." } } });
+      return;
+    }
     const captured = epoch;
     const cursor = url.searchParams.get("before") ?? url.searchParams.get("from");
     if (cursor && !cursor.startsWith(`${epoch}:`)) {
@@ -114,15 +146,52 @@ try {
     if (url.searchParams.has("before")) {
       routeEvents.dispatchEvent(new Event("older"));
       if (holdOlder) await new Promise<void>((resolve) => releases.push(resolve));
-      await route.fulfill({ json: { source: "omp-transcript", history_id: captured, cursor: null, turns: [user("old earlier")] } });
+      await route.fulfill({ json: { source: "omp-transcript", history_id: captured, cursor: olderNext ?? url.searchParams.get("since"), turns: [user("old earlier")] } });
     } else {
-      const tool = { role: "assistant", ts: "reused", parts: [{ kind: "tool", name: "Read", summary: "same", input: "{}", output: "preview", output_ref: "reused", output_size: 9000 }] };
-      await route.fulfill({ json: { source: "omp-transcript", history_id: epoch, cursor: before, turns: newest ? [user(newest), tool] : [] } });
+      const tool = { role: "assistant", ts: "reused", parts: [{ kind: "tool", name: "Read", summary: "same", input: "{}", output: notice ? "preview, read again" : "preview", output_ref: "reused", output_size: 9000 }] };
+      const held = { role: "user", ts: "held", parts: [{ kind: "notice", text: "Message held", source: "informational" }] };
+      await route.fulfill({ json: { source: "omp-transcript", history_id: epoch, cursor: before, turns: newest ? [user(newest), ...(notice ? [held] : []), tool] : [] } });
     }
   });
   await page.goto(`http://127.0.0.1:${server.port}/`);
   await page.getByText("old newest", { exact: true }).waitFor();
   const refresh = () => page.evaluate(() => window.qa.refresh());
+  await page.locator(".work-block-head").click();
+  await page.locator(".work-row-head").click();
+  const retainedTurn = await page.getByText("old newest", { exact: true }).elementHandle();
+  for (const gap of [false, true]) {
+    readPending = !gap; gapPending = gap;
+    if (gap) before = "one:200";
+    const failed = page.waitForResponse((response) => response.url().includes("/conversation?") && response.status() === 503);
+    await refresh();
+    await failed;
+    await page.getByText("Couldn't load the conversation", { exact: true }).waitFor();
+    assert.equal(await retainedTurn!.evaluate((node) => node.isConnected), true, "failed newest/gap reads keep the same mounted turn");
+    assert.equal(await page.locator(".work-block-head").getAttribute("aria-expanded"), "true", "failed reads keep opened work");
+    assert.equal(await page.locator(".work-row-head").getAttribute("aria-expanded"), "true", "failed reads keep opened tool details");
+    assert.equal(await page.locator(".chat-terminal-fallback").count(), 0, "a retryable read does not replace the conversation");
+    readPending = false; gapPending = false;
+    await refresh();
+    await page.getByText("Couldn't load the conversation", { exact: true }).waitFor({ state: "hidden" });
+    assert.equal(await page.getByText("old newest", { exact: true }).isVisible(), true);
+  }
+  await page.evaluate(() => window.qa.chat("switched-before-read"));
+  await page.waitForFunction(() => window.qa.answered.includes("local/switched-before-read"));
+  await page.getByText("old newest", { exact: true }).waitFor();
+  const switchedTurn = await page.getByText("old newest", { exact: true }).elementHandle();
+  epoch = "different-session"; before = null; readPending = true;
+  const rejectedHistory = page.waitForResponse((response) => response.url().includes("/conversation?") && response.status() === 409);
+  const freshFallback = page.waitForResponse((response) => response.url().includes("/conversation?") && !new URL(response.url()).searchParams.has("history_id") && response.status() === 200);
+  await refresh();
+  await rejectedHistory; await freshFallback;
+  await page.getByText("old newest", { exact: true }).waitFor({ state: "hidden" });
+  assert.equal(await switchedTurn!.evaluate((node) => node.isConnected), false, "an unpaged history mismatch clears old turns even when its fresh retry fails");
+  assert.equal(await page.getByText("old newest", { exact: true }).count(), 0);
+  readPending = false;
+  epoch = "one-reset"; before = "one-reset:100";
+  await refresh();
+  await page.getByText("old newest", { exact: true }).waitFor();
+  console.log("PASS newest and gap read failures retain mounted messages, opened work and tool details, then recover");
   const output = page.locator("#output");
   await page.locator("#fetch-output").click();
   assert.equal(await page.evaluate(() => window.qa.requests.length), 1, "duplicate load deduplicated");
@@ -142,7 +211,6 @@ try {
   assert.equal(await output.textContent(), "idle:");
   console.log("PASS duplicate requests, pane/ref/history changes, abort, late success and late failure");
 
-  // Start an older-page request, then observe clear before it completes.
   holdOlder = true;
   const olderStarted = nextRoute("older");
   await page.locator(".chat-older").click();
@@ -161,7 +229,6 @@ try {
   newest = "new newest";
   await refresh();
   await page.getByText(newest, { exact: true }).waitFor();
-  // a settled turn's work is folded: open the block, then its row
   await page.locator(".work-block-head").click();
   await page.locator(".work-row-head").click();
   await page.locator(".chat-tool-more").click();
@@ -171,7 +238,6 @@ try {
   await page.getByText(newest, { exact: true }).waitFor();
   await page.waitForFunction((i) => window.qa.requests[i].signal.aborted, requestIndex);
   await page.evaluate((i) => window.qa.requests[i].resolve("STALE TOOL OUTPUT"), requestIndex);
-  // the cleared history brought a new turn, folded like any settled one
   assert.equal(await page.locator(".work-block-head").getAttribute("aria-expanded"), "false");
   await page.locator(".work-block-head").click();
   await page.locator(".work-row-head").click();
@@ -185,19 +251,41 @@ try {
   await page.evaluate((i) => window.qa.requests[i].reject(), remoteIndex);
   await page.getByText(newest, { exact: true }).waitFor();
   assert.equal(await page.getByText("Couldn't load the whole output — retry", { exact: true }).count(), 0);
-  // Already loaded older history must be discarded when a held cursor gets 409.
+  epoch = "notice"; newest = "before a notice"; before = null;
+  await page.evaluate(() => window.qa.chat("notice"));
+  await page.getByText(newest, { exact: true }).waitFor();
+  await page.locator(".work-block-head").click();
+  await page.locator(".work-row-head").click();
+  const openedWork = await page.locator(".work-block-head").elementHandle();
+  notice = true;
+  await refresh();
+  await page.locator(".chat-notice").waitFor();
+  assert.equal(await openedWork!.evaluate((node) => node.isConnected), true, "a notice before the last turn keeps that turn mounted");
+  assert.equal(await page.locator(".work-row-head").getAttribute("aria-expanded"), "true", "a notice before the last turn keeps its opened tool details");
+  notice = false;
+  console.log("PASS a notice written before the last turn keeps that turn's row and what the reader opened");
   epoch = "four"; newest = "loaded history newest"; before = "four:100"; holdOlder = false;
   await page.evaluate(() => window.qa.chat("b"));
   await page.getByText(newest, { exact: true }).waitFor();
   await page.locator(".chat-older").click();
   await page.getByText("old earlier", { exact: true }).waitFor();
   epoch = "five"; newest = "after held cursor reset"; before = null;
-  await refresh();
-  await page.getByText(newest, { exact: true }).waitFor();
+  const between = await page.evaluate((text) => new Promise<string[]>((resolve) => {
+    const seen: string[] = [];
+    const observer = new MutationObserver(() => {
+      const shown = document.body.textContent ?? "";
+      if (shown.includes("Loading conversation…")) seen.push("Loading conversation…");
+      else if (document.querySelectorAll(".chat-turn").length === 0) seen.push("no turns");
+      if (shown.includes(text)) { observer.disconnect(); resolve(seen); }
+    });
+    observer.observe(document.body, { subtree: true, childList: true, characterData: true });
+    setTimeout(() => resolve([...seen, "timeout"]), 10_000);
+    window.qa.refresh();
+  }), newest);
+  assert.deepEqual(between, [], "a held cursor's 409 shows no empty or loading chat before the new history");
   assert.equal(await page.getByText("old earlier", { exact: true }).count(), 0);
   assert.equal(await page.locator(".chat-older").count(), 0);
 
-  // A stale cursor discovered by the Earlier button also triggers a fresh poll.
   epoch = "six"; newest = "before older cursor reset"; before = "six:100";
   await refresh();
   await page.getByText(newest, { exact: true }).waitFor();
@@ -206,6 +294,20 @@ try {
   await page.getByText(newest, { exact: true }).waitFor();
   assert.equal(await page.locator(".chat-older").count(), 0);
   console.log("PASS held-cursor and older-page 409 recovery discard history and immediately reload");
+
+  epoch = "eight"; newest = "paged newest"; before = "eight:100"; olderNext = "eight:50";
+  await refresh();
+  await page.getByText(newest, { exact: true }).waitFor();
+  const olderAsked = async () => {
+    const answered = page.waitForResponse((response) => response.url().includes("/conversation?") && new URL(response.url()).searchParams.has("before"));
+    await page.locator(".chat-older").click();
+    const response = await answered;
+    await response.finished();
+    return new URL(response.url()).searchParams.get("prompts");
+  };
+  assert.equal(await olderAsked(), "10", "older pages are asked for at the chat's page size");
+  olderNext = null;
+  console.log("PASS an older page is asked for at the chat's page size");
   assert.deepEqual(errors, []);
   console.log("PASS reused tool ids after clear, machine switch and unmount cancellation; no browser errors");
 
@@ -244,27 +346,67 @@ try {
   }
   console.log("PASS refusal clears latest/older history and late whole output, including failed terminal fallback; recovery reloads");
 
+  const priorViewport = page.viewportSize()!;
+  for (const width of [390, 1440]) {
+    await page.setViewportSize({ width, height: 844 });
+    resumeRevision += 1;
+    await page.evaluate(() => { window.qa.chat("resume"); window.qa.refresh(); });
+    await page.getByText(`resume revision ${resumeRevision}`, { exact: true }).waitFor();
+    holdResume = true;
+    const started = nextRoute("resume-held");
+    await page.evaluate(() => window.qa.refresh());
+    await started;
+    const cancelled = page.waitForEvent("requestfailed", { predicate: (request) => new URL(request.url()).searchParams.get("pane_id") === "resume", timeout: 2_000 });
+    await page.evaluate(() => window.qa.visible(false));
+    await cancelled;
+    resumeRevision += 1;
+    const shownAt = Date.now();
+    await page.evaluate(() => window.qa.visible(true));
+    await page.waitForFunction((text) => [...document.querySelectorAll<HTMLElement>("[data-chat-row]")].some((row) => {
+      if (!row.textContent?.includes(text)) return false;
+      const rect = row.getBoundingClientRect(), view = row.closest<HTMLElement>(".chat-view")?.getBoundingClientRect();
+      if (!view || rect.height <= 0 || rect.bottom <= view.top || rect.top >= view.bottom) return false;
+      for (let node: HTMLElement | null = row; node; node = node.parentElement) {
+        const style = getComputedStyle(node);
+        if (style.opacity === "0" || style.visibility !== "visible" || style.display === "none") return false;
+      }
+      return true;
+    }), `resume revision ${resumeRevision}`, { timeout: 2_000 });
+    const elapsed = Date.now() - shownAt;
+    releases.splice(0).forEach((release) => release());
+    console.log(JSON.stringify({ check: "same mounted chat visible return", width, freshVisibleMs: elapsed, oldRequestCancelled: true }));
+  }
+  await page.setViewportSize(priorViewport);
+  await page.evaluate(() => window.qa.chat("b"));
+  await page.getByText(newest, { exact: true }).waitFor();
+  console.log("PASS hidden chat cancels its held read; visible return paints a fresh answer before the abandoned read is released");
+
   // Keep the existing scrollback change detector: clearing the signature on every fallback
   // poll would suppress the New messages chip while the reader is scrolled up.
   unavailable = true;
   terminalText = Array.from({ length: 100 }, (_, i) => `Fictional terminal line ${i}`).join("\n");
   await refresh();
   await page.getByText(/Fictional terminal line 99/).waitFor();
-  await page.getByRole("log").evaluate((node) => { node.scrollTop = 0; node.dispatchEvent(new Event("scroll")); });
+  await page.waitForFunction(() => {
+    const log = document.querySelector(".chat-view[role=log]");
+    return log !== null && log.scrollTop > 0 && log.scrollHeight - log.clientHeight - log.scrollTop <= 1;
+  });
+  await page.getByRole("log").hover();
+  await page.mouse.wheel(0, -10_000);
+  // The read checks stickToBottom, so changing scrollTop alone is not the handoff.
+  await page.getByRole("button", { name: "Jump to latest", exact: true }).waitFor();
   terminalText += "\nFictional terminal appended line";
   await refresh();
   await page.getByText(/Fictional terminal appended line/).waitFor();
-  await page.locator(".chat-new-messages").waitFor();
+  await page.getByRole("button", { name: "New messages", exact: true }).waitFor();
   unavailable = false;
   console.log("PASS changing terminal fallback retains the New messages indicator while scrolled up");
 
-  // Exercise the actual product owner. A profiler observes every committed DOM, not just the final frame.
   const select = async (pane: string, machine: string, agent?: string) => {
     product = true;
     // the log is cleared in the task that switches: no commit of the pane being left slips in between
     await page.evaluate(([p, m, a]) => { window.qa.commits.length = 0; window.qa.select(p!, m!, a); }, [pane, machine, agent]);
   };
-  /** The expected chat is up, and no commit since the switch showed the other pane's. */
   const shows = async (expected: string, forbidden: string) => {
     await page.getByText(`history ${expected}`, { exact: true }).waitFor();
     const commits = await page.evaluate(() => window.qa.commits);
@@ -279,7 +421,6 @@ try {
   await shows("local/a", "local/b");
   await select("a", "remote-pc");
   await shows("remote-pc/a", "local/a");
-  // A late success and a late error from B must neither replace nor erase A's chat.
   for (const status of [200, 503]) {
     held.add("remote-pc/b");
     const ended = await page.evaluate(() => window.qa.answered.filter((key) => key === "remote-pc/b").length);
@@ -325,11 +466,35 @@ try {
   await page.getByText("Summarize the last three fictional commits.", { exact: true }).waitFor();
   await page.getByText("Synthetic Agy answer", { exact: true }).waitFor();
   await page.locator(".work-block-head").click();
-  assert.equal(await page.locator(".work-row-head").count(), 2, "Agy planner call and independent result remain separate");
-  await page.locator(".work-row-head").last().click();
+  assert.equal(await page.locator(".work-row-head").count(), 1, "Agy's result is drawn in the planner call it answers, not as a row of its own");
+  await page.locator(".work-row-head").click();
   await page.getByText("Fictional commit log", { exact: true }).waitFor();
   assert.equal(await page.getByText("Synthetic Claude prompt", { exact: true }).count(), 0);
-  console.log("PASS Agy native parser output renders user/assistant text and independent expandable tool results");
+  console.log("PASS Agy native parser output renders user/assistant text and its tool call with the result it returned");
+  // A press reads a chat before its pick renders (#2562). herdr moves the pane to another session after
+  // that read answered and before the click lands: the chat opened shows the new session, never the old one.
+  await page.evaluate(() => { window.qa.session("switch", "a"); window.qa.press("switch"); });
+  await page.waitForFunction(() => window.qa.answered.includes("local/switch"));
+  switchSession = "B";
+  await page.evaluate(() => window.qa.session("switch", "b"));
+  await select("switch", "local", "claude");
+  await page.getByText("session B", { exact: true }).waitFor();
+  assert.ok((await page.evaluate(() => window.qa.commits)).every((turns) => !turns.some((turn) => turn.includes("session A"))), "a chat opened on session B never drew the press read of session A");
+  console.log("PASS a press read of the session herdr left is neither drawn nor taken by the chat it opens");
+  await select("a", "local");
+  await page.getByText("history local/a", { exact: true }).waitFor();
+  switchSession = "C";
+  await page.evaluate(() => { window.qa.session("switch", "c"); window.qa.press("switch"); });
+  await page.waitForFunction(() => window.qa.answered.filter((key) => key === "local/switch").length >= 3);
+  await select("switch", "local", "claude");
+  await page.getByText("session C", { exact: true }).waitFor();
+  // right after one of the chat's 2 s polls, so only the read the roster change starts can show D in time
+  const polled = await page.evaluate(() => window.qa.answered.filter((key) => key === "local/switch").length);
+  await page.waitForFunction((count) => window.qa.answered.filter((key) => key === "local/switch").length > count, polled);
+  switchSession = "D";
+  await page.evaluate(() => window.qa.session("switch", "d"));
+  await page.getByText("session D", { exact: true }).waitFor({ timeout: 1_000 });
+  console.log("PASS a chat open when the roster names its pane's next session reads that session at once");
   assert.deepEqual(errors, []);
   console.log("PASS synthetic Devin bubbles and tools render; switching to Claude clears Devin history");
   console.log("PASS product pane commits across A→B→A, another PC, and late or failed answers");

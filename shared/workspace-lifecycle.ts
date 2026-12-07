@@ -25,6 +25,8 @@ export interface CreateWorkspaceRequest {
    * closes before the message went, the message is held for an explicit Send now or Discard.
    */
   first_message_connection?: string;
+  /** environment variables for the new pane's shell (and an agent it starts); see POST /api/workspace/create in shared/protocol.ts */
+  env?: Record<string, string> | null;
 }
 
 /** POST /api/tab/move: the boundary is counted BEFORE removing the source tab. */
@@ -34,12 +36,19 @@ export interface TabMoved {
   tabs: HerdrTab[];
 }
 
+/** POST /api/tab/move-to-workspace: where the tab's pane is now, under its new ID. */
+export interface MoveTabToWorkspaceRequest { tab_id: string; workspace_id: string; }
+export interface TabMovedToWorkspace {
+  ok: true;
+  pane_id: string;
+  tab_id: string;
+}
+
 /** POST /api/tab/create: the workspace is required; `label` names the new tab. */
 export interface CreateTabRequest extends CreateWorkspaceRequest {
   workspace_id: string;
 }
 
-/** POST /api/workspace/create: the workspace herdr made and the pane the agent (if any) runs in. */
 /** POST /api/worktree/create: branch is the new checkout's branch (created from base, or HEAD, unless it exists). */
 export interface CreateWorktreeRequest {
   workspace_id: string;
@@ -77,6 +86,14 @@ export interface WorktreeOpened {
 export interface RemoveWorktreeRequest {
   workspace_id: string;
   force?: boolean;
+  /**
+   * The checkout the confirmation showed: its folder, and the `git_id` its row carried. herdr-core
+   * refuses the delete when the workspace now names another folder, or the folder holds another
+   * checkout (worktree_target_changed); herdr keeps a workspace's checkout from its start and ignores
+   * them. Older clients send neither and delete as before.
+   */
+  expected_checkout?: string;
+  expected_git_id?: string;
 }
 
 export interface WorktreeRemoved {
@@ -104,6 +121,20 @@ export interface WorktreeListing {
   worktrees: WorktreeEntry[];
 }
 
+/** The most workspaces one GET /api/worktree/inventory may name; a client asks for more in several reads. */
+export const MAX_INVENTORY_WORKSPACES = 64;
+
+/** One workspace in GET /api/worktree/inventory: its listing, or the error GET /api/worktree/list would have answered. */
+export type WorktreeInventoryEntry =
+  | { workspace_id: string; listing: WorktreeListing }
+  | { workspace_id: string; error: { status: number; code: string; message: string } };
+
+/** GET /api/worktree/inventory: several workspaces' checkouts in one read, each workspace once, in the order asked. */
+export interface WorktreeInventory {
+  entries: WorktreeInventoryEntry[];
+}
+
+/** POST /api/workspace/create: the workspace herdr made and the pane the agent (if any) runs in. */
 export interface WorkspaceCreated {
   workspace_id: string;
   pane_id: string;
@@ -114,9 +145,11 @@ export interface WorkspaceCreated {
   /**
    * with `first_message` in the request: the pending message it was queued as; null when the agent did
    * not start; `error` when the agent started but the message could not be queued (the page keeps its
-   * text). Absent from a bridge that predates `first_message`.
+   * text). Absent from a bridge that predates `first_message`. `held`: the message is held from the
+   * start rather than queued, with its pending code (`first_message_unattended` when the request named
+   * no page connection that could type it); it waits for Send now or Discard. Absent when queued.
    */
-  first_message?: { id: string } | { error: { code: string; message: string } } | null;
+  first_message?: { id: string; held?: string } | { error: { code: string; message: string } } | null;
 }
 
 /**

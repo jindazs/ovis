@@ -4,8 +4,27 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { socketAddress } from "../server/herdr/client.ts";
-import { windowsProcessTable } from "../server/windows-processes.ts";
+import { descendantProcesses, windowsProcessTable } from "../server/windows-processes.ts";
 import { updateStateDir } from "../server/update-state.ts";
+
+/**
+ * Removes a fixture's scratch folder, again while Windows still holds something in it: a process the
+ * test started, or a scan of an executable it copied there, can keep a handle open for a moment
+ * after the process is gone (#1907). Still fails, with the last error, once 10 s have passed.
+ */
+async function removeScratch(scratch: string): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    try {
+      rmSync(scratch, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      if (!["EPERM", "EBUSY", "ENOTEMPTY"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+      if (Date.now() > deadline) throw error;
+    }
+    await Bun.sleep(100);
+  }
+}
 
 it.skipIf(process.platform !== "win32")("runs the Windows launcher with executable and npm shim installations in literal percent paths", async () => {
   const scratch = mkdtempSync(join(tmpdir(), "ovis bun shim "));
@@ -15,7 +34,7 @@ it.skipIf(process.platform !== "win32")("runs the Windows launcher with executab
   const launcher = join(prefix, "plugin.ps1");
   copyFileSync(join(import.meta.dir, "plugin.ps1"), launcher);
   const result = join(scratch, "arguments.json");
-  writeFileSync(join(prefix, "plugin.ts"), `
+  writeFileSync(join(prefix, "plugin-launch.ts"), `
     await Bun.write(${JSON.stringify(result)}, JSON.stringify(process.argv.slice(2)));
     process.exit(process.argv[2] === "status" ? 7 : 0);
   `);
@@ -36,9 +55,11 @@ it.skipIf(process.platform !== "win32")("runs the Windows launcher with executab
       ]);
       expect(resolutionCode, resolutionError).toBe(0);
       expect(resolved.trim().split(/\r?\n/)).toEqual(["Application", join(bin, `bun.${installation}`)]);
-      for (const command of ["start", "status"]) {
+      // a command's flags go on with it (link --code); anything that is not a plain flag is refused before Bun runs
+      for (const [command, ...rest] of [["start"], ["status"], ["link", "--code", "--google"], ["link", "a&b"], ["link", "--code=%OS%"]] as [string, ...string[]][]) {
+        const refused = rest.some((flag) => !/^--[a-z][a-z-]*$/.test(flag));
         rmSync(result, { force: true });
-        const child = Bun.spawn(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", launcher, command], {
+        const child = Bun.spawn(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", launcher, command, ...rest], {
           windowsHide: true,
           env: { ...process.env, USERPROFILE: prefix, HERDR_PLUGIN_STATE_DIR: scratch },
           stdout: "pipe", stderr: "pipe",
@@ -48,15 +69,20 @@ it.skipIf(process.platform !== "win32")("runs the Windows launcher with executab
           const [out, err, code] = await Promise.all([
             new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
           ]);
+          if (refused) {
+            expect(code, `${installation} ${command} ${rest.join(" ")}: ${out}${err}`).not.toBe(0);
+            expect(existsSync(result)).toBe(false);
+            continue;
+          }
           expect(code, `${installation} ${command}: ${out}${err}`).toBe(command === "status" ? 7 : 0);
-          expect(JSON.parse(readFileSync(result, "utf8"))).toEqual([command]);
+          expect(JSON.parse(readFileSync(result, "utf8"))).toEqual([command, ...rest]);
         } finally {
           clearTimeout(timeout);
         }
       }
     }
   } finally {
-    rmSync(scratch, { recursive: true, force: true });
+    await removeScratch(scratch);
   }
 }, 70_000);
 
@@ -166,11 +192,11 @@ it.skipIf(process.platform !== "win32")("starts after its launcher exits, stops 
   mkdirSync(config);
   writeFileSync(join(config, ".env"), `HOST=127.0.0.1\nPORT=${port}\n`);
   const env: Record<string, string | undefined> = { ...process.env, HOME: undefined, USERPROFILE: scratch, APPDATA: join(scratch, "appdata"),
-    // A running Herdr without Bun on PATH: the manifest's real Windows launcher must find it.
     Path: ["taskkill", "powershell", "git"].map(tool => dirname(Bun.which(tool)!)).join(";"),
     HERDR_SOCKET: socket, HERDR_SOCKET_PATH: socket, HERDR_PLUGIN_ROOT: undefined,
     HERDR_PLUGIN_STATE_DIR: state, HERDR_PLUGIN_CONFIG_DIR: config, OVIS_STATE_DIR: join(scratch, "app-state"),
-    OVIS_AUTO_UPDATE: "0", OVIS_TOKEN: "", HOST: "127.0.0.1", PORT: String(port) };
+    OVIS_AUTO_UPDATE: "0", OVIS_TOKEN: "", HOST: "127.0.0.1", PORT: String(port),
+    OVIS_FROM_SOURCE: "1" };
   delete env["PATH"];
   const run = async (command: string, expectedCode = 0) => {
     const entry = command === "start" ? manifest.startup.find(entry => entry.platforms.includes("windows"))
@@ -182,10 +208,8 @@ it.skipIf(process.platform !== "win32")("starts after its launcher exits, stops 
   };
   try {
     await run("start");
-    // start's process has exited, but the managed server and its children must still answer.
     const health = await (await fetch(`http://127.0.0.1:${port}/api/health`)).json() as { herdr: { terminal_mirror: boolean } };
     expect(health.herdr.terminal_mirror).toBe(true);
-    // The "not built yet" notice is a 200 too: the page itself must come back.
     expect(await (await fetch(`http://127.0.0.1:${port}/`)).text()).toContain('<div id="root"');
     const history = await (await fetch(`http://127.0.0.1:${port}/api/pane/conversation?pane_id=history`)).json() as { source: string; turns: unknown[] };
     expect(history.source).toBe("omp-transcript");
@@ -195,17 +219,23 @@ it.skipIf(process.platform !== "win32")("starts after its launcher exits, stops 
     expect(updates.current_revision).toMatch(/^[a-f0-9]{40}$/);
     const pid = Number(readFileSync(join(state, "server.pid"), "utf8").trim());
     const rows = await windowsProcessTable(30_000);
-    const owned = new Set([pid]);
-    for (const parent of owned) for (const row of rows) if (row.parent === parent) owned.add(row.pid);
+    // Windows keeps a dead parent's number on its children and hands that number on: a plain parent
+    // walk can reach unrelated processes (this test's own runner among them) that never exit
+    const owned = new Set([pid, ...descendantProcesses(rows, pid).map(member => member.pid)]);
+    const birth = new Map(rows.map(row => [row.pid, row.started]));
     expect(owned.size).toBeGreaterThanOrEqual(3);
-    for (let attempt = 0; attempt < 3; attempt++) await run("start"); // fast successful exits keep their exit code
+    for (let attempt = 0; attempt < 3; attempt++) await run("start");
     expect(Number(readFileSync(join(state, "server.pid"), "utf8"))).toBe(pid);
     const record = statSync(join(state, "server.pid"));
+    const owner = readFileSync(join(state, "server.owner"), "utf8");
     try {
+      // with no creation time recorded, a matching app started after an old PID record is not its owner
+      // (a recorded creation time that matches decides alone: plugin-stop-identity.test.ts)
+      writeFileSync(join(state, "server.owner"), `${JSON.stringify({ pid, birth_unknown: true })}\n`);
       utimesSync(join(state, "server.pid"), record.atime, new Date(0));
-      await run("stop", 1); // a matching app started after an old PID record is not its owner
+      await run("stop", 1);
       expect((await fetch(`http://127.0.0.1:${port}/api/health`)).ok).toBe(true);
-    } finally { utimesSync(join(state, "server.pid"), record.atime, record.mtime); }
+    } finally { writeFileSync(join(state, "server.owner"), owner); utimesSync(join(state, "server.pid"), record.atime, record.mtime); }
     await run("stop");
     const deadline = Date.now() + 10_000;
     const stillOwned = () => [...owned].filter(member => {
@@ -216,6 +246,14 @@ it.skipIf(process.platform !== "win32")("starts after its launcher exits, stops 
     while (remaining.length > 0 && Date.now() < deadline) {
       await Bun.sleep(50);
       remaining = stillOwned();
+    }
+    if (remaining.length > 0) {
+      // a number Windows handed to a new process after the stop is no longer the owned member
+      const now = new Map((await windowsProcessTable(30_000)).map(row => [row.pid, row.started]));
+      remaining = stillOwned().filter(member => {
+        const before = birth.get(member), after = now.get(member);
+        return before === undefined || after === undefined || before === after;
+      });
     }
     expect(remaining, "control: wait up to ten seconds for the Windows-owned process tree to disappear").toEqual([]);
     expect(existsSync(join(state, "server.pid"))).toBe(false);
@@ -237,9 +275,11 @@ it.skipIf(process.platform !== "win32")("starts after its launcher exits, stops 
       expect((await fetch(`http://127.0.0.1:${port}/api/health`)).ok).toBe(true);
       expect(() => process.kill(unrelated.pid, 0)).not.toThrow();
       await run("stop");
-      // Simulate PID reuse after taskkill: the real CLI must leave this live fixture alone.
+      // Simulate PID reuse after the process table was read: the table names the server, but the live process that holds
+      // the number now started at another time. The real CLI checks that on the process's handle, ends nothing and fails
+      // keeping the record: the table's time and the handle's can also differ by the DST hour for the server itself (#4006).
       const preload = join(scratch, "stop-boundaries.ts");
-      for (const missingIdentity of [false, true]) {
+      {
         writeFileSync(join(state, "server.pid"), String(unrelated.pid));
         writeFileSync(preload, `
           Bun.spawnSync = ({ cmd }) => {
@@ -247,23 +287,22 @@ it.skipIf(process.platform !== "win32")("starts after its launcher exits, stops 
             console.log("simulated tree termination");
             return { exitCode: 0, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), pid: 0 };
           };
-          let reads = 0;
           Bun.spawn = (command) => {
             if (command[0] !== "powershell") throw new Error("unexpected probe");
-            const first = reads++ === 0;
             const row = { ProcessId: ${unrelated.pid}, ParentProcessId: 0, ExecutablePath: process.execPath,
-              CommandLine: '"' + process.execPath + '" "' + ${JSON.stringify(join(root, "server", "managed.ts"))} + '"',
-              ...(first ? { Started: 1 } : ${missingIdentity} ? {} : { Started: 2 }) };
+              CommandLine: '"' + process.execPath + '" "' + ${JSON.stringify(join(root, "server", "managed.ts"))} + '"', Started: 1 };
             return { exited: Promise.resolve(0), stdout: new Blob([JSON.stringify([row])]) };
           };
         `);
         const stop = Bun.spawn([process.execPath, "--preload", preload, join(root, "scripts", "plugin.ts"), "stop"],
           { cwd: root, windowsHide: true, env, stdout: "pipe", stderr: "pipe" });
         const [out, err, code] = await Promise.all([new Response(stop.stdout).text(), new Response(stop.stderr).text(), stop.exited]);
-        expect(out).toContain("simulated tree termination");
-        expect(code, out + err).toBe(missingIdentity ? 1 : 0);
+        expect(out, "regression (fails on main): taskkill was sent to a number another process holds now").not.toContain("simulated tree termination");
+        expect(code, out + err).toBe(1);
+        expect(err).toContain("could not stop Ovis: pid");
+        expect(out, "a mismatch on the handle is never reported as a reused pid").not.toContain("belongs to another process");
         expect(() => process.kill(unrelated.pid, 0)).not.toThrow();
-        expect(existsSync(join(state, "server.pid"))).toBe(missingIdentity);
+        expect(existsSync(join(state, "server.pid")), "the record is kept").toBe(true);
       }
     } finally {
       unrelated.kill(); await unrelated.exited;
@@ -274,6 +313,6 @@ it.skipIf(process.platform !== "win32")("starts after its launcher exits, stops 
   } finally {
     if (existsSync(join(state, "server.pid"))) await run("stop");
     await new Promise<void>(resolve => peer.close(() => resolve()));
-    rmSync(scratch, { recursive: true, force: true });
+    await removeScratch(scratch);
   }
 }, 90_000);

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from "bun:test";
-import { paneStorageId } from "../../shared/machines.ts";
+import { paneStorageId, type Machine } from "../../shared/machines.ts";
 import { deviceBusy, deviceInUse, followsHerdrFocus, movingHerdrFocus, movingHerdrFocusOn, OWN_MOVE_HOLD_MS, unsentDraft, type PaneDrafts } from "./followFocus.ts";
+import { paneLifetimes } from "./paneLifetime.ts";
 import { writeTerminalDraft } from "./terminalDraft.ts";
 
 const base = {
@@ -8,7 +9,7 @@ const base = {
   machineId: "local",
   paneId: "w1:p2",
   selection: { machineId: "local", paneId: "w1:p1" },
-  splitOther: null,
+  splitOthers: [],
   linkPending: false,
   busy: false,
   ownMove: false,
@@ -30,8 +31,9 @@ describe("following herdr's focus", () => {
 
   it("leaves a pane already in front where it is", () => {
     expect(followsHerdrFocus({ ...base, paneId: "w1:p1" })).toBe(false);
-    expect(followsHerdrFocus({ ...base, splitOther: { machineId: "local", paneId: "w1:p2" } })).toBe(false);
-    expect(followsHerdrFocus({ ...base, splitOther: { machineId: "remote", paneId: "w1:p2" } })).toBe(true);
+    expect(followsHerdrFocus({ ...base, splitOthers: [{ machineId: "local", paneId: "w1:p2" }] })).toBe(false);
+    expect(followsHerdrFocus({ ...base, splitOthers: [{ machineId: "remote", paneId: "w1:p2" }] })).toBe(true);
+    expect(followsHerdrFocus({ ...base, splitOthers: [{ machineId: "remote", paneId: "w1:p2" }, { machineId: "local", paneId: "w1:p2" }] })).toBe(false);
   });
 
   it("lets a link that is still landing go first", () => {
@@ -83,7 +85,6 @@ describe("a focus move this device asked for", () => {
       expect(movingHerdrFocusOn("local")).toBe(true);
       jest.advanceTimersByTime(1);
       expect(movingHerdrFocusOn("local")).toBe(false);
-      // a late answer to the stalled request does not end the hold of a request made since
       const later = deferred();
       const answered = movingHerdrFocus("local", later.promise);
       stalled.resolve("w1:p5");
@@ -133,7 +134,6 @@ describe("a device in use", () => {
 });
 
 describe("an unsent message on the pane this device has open", () => {
-  // the real stores, on a page's storage: each pane below holds a different draft
   const descriptors = new Map<string, PropertyDescriptor | undefined>();
   let data: Map<string, string>;
   beforeEach(() => {
@@ -142,6 +142,8 @@ describe("an unsent message on the pane this device has open", () => {
     const storage = { getItem: (key: string) => data.get(key) ?? null, setItem: (key: string, value: string) => { data.set(key, value); }, removeItem: (key: string) => { data.delete(key); } };
     Object.defineProperty(globalThis, "localStorage", { configurable: true, value: storage });
     Object.defineProperty(globalThis, "window", { configurable: true, value: { localStorage: storage } });
+    data.set("ovis:pane-lifetime:local", "test-herdr");
+    paneLifetimes.observe([{ id: "local", snapshot: { panes: [], herdr_lifetime: "test-herdr" } } as unknown as Machine], (item) => item.pane_id);
   });
   afterEach(() => {
     for (const [key, descriptor] of descriptors) {

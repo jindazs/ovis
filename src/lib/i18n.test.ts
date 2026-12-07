@@ -8,21 +8,14 @@ import { resolveLanguage, translate } from "./i18n.ts";
 
 const root = join(import.meta.dir, "..");
 
-/**
- * Every string literal in the first argument of a `t(…)` / `tt(…)` call in the client, ternaries
- * included (`t(open ? "Hide" : "Show")`). A key built any other way is not allowed: label maps
- * are listed below instead.
- */
 function keysInCode(): Map<string, string[]> {
   const found = new Map<string, string[]>();
   for (const file of new Bun.Glob("**/*.{ts,tsx}").scanSync({ cwd: root })) {
-    // the dictionaries: i18n.ko.ts and the like, and the parts in lib/i18n/
     if (file.endsWith(".test.ts") || /i18n\.\w+\.ts$/.test(file) || /^lib[\\/]i18n[\\/]/.test(file)) continue;
     const text = readFileSync(join(root, file), "utf8");
     for (const match of text.matchAll(/(?<![\w.])(?:t|tt)\(/g)) {
       const firstArg = firstArgument(text, match.index + match[0].length);
       for (const literal of firstArg.matchAll(/"((?:[^"\\]|\\.)*)"/g)) {
-        // a literal a condition compares against (`kind === "here" ? …`) is not shown to anyone
         if (/[=!]==?\s*$/.test(firstArg.slice(0, literal.index))) continue;
         const key = literal[1]!.replace(/\\"/g, '"').replace(/\\'/g, "'");
         found.set(key, [...(found.get(key) ?? []), file]);
@@ -32,7 +25,6 @@ function keysInCode(): Map<string, string[]> {
   return found;
 }
 
-/** The text of a call's first argument: up to the first comma or the closing paren at depth zero, strings and nesting respected. */
 function firstArgument(text: string, from: number): string {
   let depth = 0;
   let quote: string | null = null;
@@ -51,13 +43,12 @@ function firstArgument(text: string, from: number): string {
   return text.slice(from);
 }
 
-/** Label maps the UI translates at the display site (`t(MAP[x])`): their values are keys too, used in the map's file. */
 function labelMapUses(): [key: string, file: string][] {
   const grab = (file: string, name: string, valuePattern: RegExp): [string, string][] => {
     const text = readFileSync(join(root, file), "utf8");
     const start = text.indexOf(`const ${name}`);
     if (start < 0) throw new Error(`${name} not found in ${file}`);
-    const end = text.indexOf("\n};", start) > 0 && (text.indexOf("\n];", start) < 0 || text.indexOf("\n};", start) < text.indexOf("\n];", start)) ? text.indexOf("\n};", start) : text.indexOf("\n];", start);
+    const end = Math.min(...["\n};", "\n];", "\n] as const;"].map((closer) => text.indexOf(closer, start)).filter((at) => at > 0));
     return [...text.slice(start, end).matchAll(valuePattern)].flatMap((m) => m.slice(1).filter((v): v is string => v !== undefined).map((key): [string, string] => [key, file]));
   };
   const value = /^\s+\w+: "([^"]*)",?$/gm;
@@ -65,8 +56,9 @@ function labelMapUses(): [key: string, file: string][] {
     ...grab("lib/status.ts", "STATUS_WORD", value),
     ...grab("components/MachineSidebar.tsx", "STATE_WORD", value),
     ...grab("components/Composer.tsx", "SOURCE_LABEL", value),
-    ...grab("components/DevicesPanel.tsx", "VIA", value),
-    ...grab("components/SettingsDialog.tsx", "THEME_NAMES", /^\s+"?[\w-]+"?: "([^"]*)",?$/gm),
+    ...grab("../shared/portal.ts", "PORTAL_AUTH_PROBLEMS", value),
+    ...grab("components/ThemeCard.tsx", "THEME_NAMES", /^\s+"?[\w-]+"?: "([^"]*)",?$/gm),
+    ...grab("components/SettingsShortcutsPage.tsx", "HERDR_ACTION_LABELS", value),
     ...grab("components/KeyBar.tsx", "ARROWS", /label: "([^"]+)"/g),
     ...grab("components/KeyBar.tsx", "KEY_SPOKEN_NAMES", /label: "([^"]+)"/g),
     ...grab("lib/shortcuts.ts", "SHORTCUTS", /label: "([^"]+)"/g),
@@ -74,16 +66,56 @@ function labelMapUses(): [key: string, file: string][] {
     ...grab("lib/updateProgress.ts", "STEPS", /label: "([^"]+)"/g),
     ...grab("lib/workBlocks.ts", "CATEGORY_LABEL", /\["([^"]+)", "([^"]+)"\]/g),
     ...grab("lib/usage.ts", "WINDOW_LABEL", value),
-    ...grab("lib/toolVerbs.ts", "VERB_LABEL", value),
     ...grab("components/KanbanDashboard.tsx", "GROUP_LABEL", value),
     ...grab("components/KanbanDashboard.tsx", "STATE_LABEL", value),
     ...grab("components/KanbanDashboard.tsx", "AGENT_STATUS_LABEL", value),
     ...grab("components/KanbanBoard.tsx", "COLUMN_LABEL", value),
     ...grab("components/KanbanBoard.tsx", "ATTENTION_LABEL", value),
+
+    ...grab("lib/toolVerbs.ts", "VERB_LABEL", value),
+    ...grab("../shared/card-text.ts", "CARD_TEXT", /^\s+"([^"]+)",$/gm).map(([key, file]): [string, string] => [key.replaceAll("\\n", "\n"), file]),
   ];
 }
 
 const DICTIONARIES = { Korean: KO, Japanese: JA, Chinese: ZH };
+
+describe.each([["Korean", KO, /연결|접속/], ["Japanese", JA, /接続/], ["Chinese", ZH, /连接/]] as const)("%s Ready wording", (_name, dictionary, connected) => {
+  it.each(["Ready", "Ready · not in the account yet"])("does not say connected in %p", (key) => {
+    expect(dictionary[key]).toBeString();
+    expect(dictionary[key]).not.toMatch(connected);
+  });
+});
+
+describe.each(Object.entries(DICTIONARIES))("%s state words", (_name, dictionary) => {
+  it.each([
+    ["Ready", "Ready · not in the account yet"],
+    ["Offline", "Offline · {when}"],
+  ])("reuses the %p word inside %p", (word, composed) => {
+    expect(dictionary[composed]).toBeString();
+    expect(dictionary[composed]).toContain(dictionary[word]!);
+  });
+});
+
+describe.each([["Korean", KO, ["업데이트", "갱신"]], ["Japanese", JA, ["アップデート", "更新"]], ["Chinese", ZH, ["更新", "升级"]]] as const)("%s update journey", (_name, dictionary, synonyms) => {
+  it("names the update with one word", () => {
+    const term = synonyms.find((word) => dictionary["Update needed"]?.includes(word));
+    expect(term).toBeString();
+    const journey = [
+      "Update needed",
+      "Update Ovis on {name}",
+      "Update the app",
+      "{name} needs a newer version of this app.",
+      "Update it from here: the PC installs the latest release and restarts Ovis, then this app reconnects.",
+      "Update now",
+      "Its Ovis does not update itself. On the PC, run the installer:",
+      "Asking the PC to update…",
+      "The update did not finish.",
+      "{name} and this app speak different versions of the relay protocol. Update Ovis on the PC, then try again.",
+    ];
+    const mixed = journey.filter((key) => !dictionary[key]?.includes(term!) || synonyms.some((word) => word !== term && dictionary[key]!.includes(word)));
+    expect(mixed).toEqual([]);
+  });
+});
 
 describe.each(Object.entries(DICTIONARIES))("%s dictionary", (_name, dictionary) => {
   const inCode = keysInCode();
@@ -109,38 +141,39 @@ describe.each(Object.entries(DICTIONARIES))("%s dictionary", (_name, dictionary)
   });
 
   it("is not just the English repeated", () => {
-    // product names and key caps read the same in every language; Chinese UIs leave "Shell" and "Agent" in English;
-    // theme brand names stay as their projects write them (the color words Amber and Charcoal are translated)
     const themeNames = ["Codex", "Catppuccin", "Catppuccin Latte", "Tokyo Night", "Tokyo Night Day", "Gruvbox", "Gruvbox Light", "One Dark", "One Light", "Solarized", "Solarized Light", "Kanagawa", "Kanagawa Lotus", "Rosé Pine", "Rosé Pine Dawn", "Dracula", "Nord", "Vesper"];
-    const sameOnPurpose = new Set(["TestFlight", "PC {name}", "Control C", "Control D", "Control Z", "Shift Tab", "Enter", "Shell", "Agent", ...themeNames]);
+    const sameOnPurpose = new Set(["TestFlight", "PC {name}", "SSH PC", "CPU", "CPU {value}", "Control C", "Control D", "Control Z", "Shift Tab", "Enter", "Shell", "Agent", "Ultracode", ...themeNames]);
     const same = Object.entries(dictionary).filter(([en, text]) => en === text && /[a-z]{3}/i.test(en) && !sameOnPurpose.has(en));
     expect(same.map(([en]) => en)).toEqual([]);
   });
 });
 
-/** Each part's files: a part holds the keys that only its files use (CONTRIBUTING.md, UI text). */
 const PART_FILES: Record<string, string[]> = {
-  settings: ["components/SettingsDialog.tsx", "components/KeyBarSettings.tsx", "lib/paletteSettings.ts", "components/TelemetryControls.tsx", "components/SettingsControls.tsx"],
+  kanban: ["components/KanbanBoard.tsx", "components/KanbanDashboard.tsx", "lib/kanban.ts", "lib/useKanban.ts"],
+  settings: ["components/SettingsDialog.tsx", "components/SettingsAppearancePage.tsx", "components/SettingsChatPage.tsx", "components/SettingsTerminalPage.tsx", "components/SettingsAlertsPage.tsx", "components/SettingsExperimentalPage.tsx", "components/SettingsShortcutsPage.tsx", "components/SettingsDevicesPage.tsx", "components/SettingsAboutPage.tsx", "lib/herdrWindow.ts", "components/SignOutRow.tsx", "components/KeyBarSettings.tsx", "components/KeyBarEditor.tsx", "components/KeyBarPalette.tsx", "components/KeyBarNewKey.tsx", "lib/paletteSettings.ts", "components/TelemetryControls.tsx", "components/SettingsControls.tsx", "components/AlertWebhookGroup.tsx", "components/ThemeFiles.tsx", "components/LinkBrowserRow.tsx", "components/TerminalCommandRow.tsx", "components/SettingsBrowserPage.tsx", "components/SettingsEnvironmentsPage.tsx"],
   terminal: ["components/PaneTerminal.tsx", "lib/useTerminalMount.ts", "lib/useComposerSends.ts", "lib/usePeekReturn.ts", "lib/useTypedKeys.ts", "components/PaneCanvas.tsx", "components/KeyBar.tsx", "components/FindBar.tsx", "components/TerminalViewportTools.tsx", "components/SplitDropPreview.tsx", "components/TabStrip.tsx", "lib/terminalLabel.ts", "lib/tabName.ts"],
-  composer: ["components/Composer.tsx", "components/ComposerNotices.tsx", "components/VoiceInput.tsx", "components/SecretInput.tsx", "components/TerminalInput.tsx", "components/PendingMessages.tsx", "lib/compose.ts", "components/PromptCard.tsx", "lib/promptAnswer.ts"],
-  chat: ["components/ChatView.tsx", "components/Markdown.tsx", "components/MermaidLightbox.tsx", "components/ChatMinimap.tsx", "components/ImageLightbox.tsx", "components/BackgroundTasks.tsx", "components/BackgroundAgentDetail.tsx", "lib/workBlocks.ts", "lib/toolVerbs.ts", "lib/outcomeChip.ts", "lib/chatTimestamp.ts", "lib/chatReadDeadline.ts"],
-  sidebar: ["components/Sidebar.tsx", "components/AgentSidebar.tsx", "components/SidebarResizer.tsx"],
-  machines: ["components/MachineSidebar.tsx", "components/MachineDialog.tsx", "lib/bridgeProgress.ts"],
-  workspace: ["components/NewSessionDialog.tsx", "components/WorktreeDialog.tsx", "components/DirectoryBrowser.tsx", "components/RecentFolderChips.tsx", "components/SessionHistory.tsx", "lib/sessionHistory.ts"],
-  files: ["components/FileViewer.tsx", "components/FilesDialog.tsx", "components/FileReader.tsx", "components/TextFileView.tsx", "components/FilePathLink.tsx", "components/FilePanelResizer.tsx", "components/HighlightedCode.tsx", "components/RepoDiffViewer.tsx", "components/RepoChanges.tsx", "components/RepoDiff.tsx", "lib/repoDiff.ts", "components/WebPanel.tsx"],
-  devices: ["components/DevicesPanel.tsx", "components/PhonePanel.tsx", "components/PortalPanel.tsx", "components/PushTestControls.tsx", "components/AccessGate.tsx", "components/LanExposureNotice.tsx", "lib/install.ts"],
-  usage: ["components/UsageSettings.tsx", "components/UsageAccountDialog.tsx", "components/UsageLocalLogin.tsx", "components/UsageHubConnect.tsx", "components/CLIProxyLogin.tsx", "components/UsageMeters.tsx", "lib/usage.ts"],
+  composer: ["components/Composer.tsx", "components/SideQuestions.tsx", "components/ComposerModel.tsx", "components/ReplyComments.tsx", "components/ComposerNotices.tsx", "components/VoiceInput.tsx", "components/SecretInput.tsx", "components/TerminalInput.tsx", "components/PendingMessages.tsx", "lib/compose.ts", "components/PromptCard.tsx", "lib/promptAnswer.ts", "../shared/card-text.ts"],
+  chat: ["components/ChatView.tsx", "components/ChatWork.tsx", "components/ChatTurn.tsx", "lib/chatImages.ts", "components/SentWaiting.tsx", "components/Markdown.tsx", "components/MermaidLightbox.tsx", "components/ChatMinimap.tsx", "components/ImageLightbox.tsx", "components/BackgroundTasks.tsx", "components/BackgroundAgentDetail.tsx", "components/Artifacts.tsx", "components/OmpBtw.tsx", "components/MarkdownLinkMenu.tsx", "lib/workBlocks.ts", "lib/toolVerbs.ts", "lib/outcomeChip.ts", "lib/chatTimestamp.ts", "lib/chatReadDeadline.ts", "components/ConversationSearch.tsx"],
+  sidebar: ["components/Sidebar.tsx", "components/AgentSidebar.tsx", "components/agentOwnMenu.ts", "components/agentTabMenu.ts", "components/SidebarResizer.tsx", "components/SidebarSplit.tsx", "components/FoldHelpersRow.tsx", "components/InboxList.tsx", "lib/inboxRow.ts"],
+  machines: ["components/MachineSidebar.tsx", "components/MachineHeader.tsx", "components/MachineDialog.tsx", "components/FoundHerdrChoices.tsx", "lib/bridgeProgress.ts", "components/MachineStats.tsx", "lib/systemReport.ts"],
+  workspace: ["components/NewSessionDialog.tsx", "components/WorktreeDialog.tsx", "components/DirectoryBrowser.tsx", "components/RecentFolderChips.tsx", "components/SessionHistory.tsx", "lib/sessionHistory.ts", "lib/useAgentSkills.ts"],
+  files: ["lib/fileFailure.ts", "components/Visualization.tsx", "components/FileViewer.tsx", "components/RelayRenderedPage.tsx", "components/FilesDialog.tsx", "components/FileReader.tsx", "components/TextFileView.tsx", "components/TextFileEditor.tsx", "components/FilePathLink.tsx", "components/FilePanelResizer.tsx", "components/HighlightedCode.tsx", "components/RepoDiffViewer.tsx", "components/RepoChanges.tsx", "components/RepoDiff.tsx", "lib/repoDiff.ts", "lib/diffLineNotes.ts", "components/WebPanel.tsx", "components/PullRequestPanel.tsx", "lib/pullRequest.ts", "components/FileTextSizeRow.tsx", "components/FilesPanelRow.tsx", "components/MarkdownDocuments.tsx", "components/MarkdownOutline.tsx", "components/BrowserSidePanel.tsx", "components/ServerBrowserLive.tsx"],
+  devices: ["components/DevicesPanel.tsx", "components/AccountManage.tsx", "components/RegisteredDevices.tsx", "components/ConnectPhoneDialog.tsx", "components/OtherAccountNotice.tsx", "lib/account/useAccountPcs.ts", "components/SidebarAccountPcs.tsx", "components/RelaySignIn.tsx", "components/CompactPair.tsx", "components/PhonePanel.tsx", "components/PortalPanel.tsx", "components/RelayPanel.tsx", "components/RelayNotice.tsx", "components/PortalAuth.tsx", "components/PortalInvite.tsx", "components/PushTestControls.tsx", "components/AccessGate.tsx", "components/LanExposureNotice.tsx", "components/DevicePairedNotice.tsx", "components/DeviceSigninNotice.tsx", "components/StrictModePanel.tsx", "components/PendingKeys.tsx", "components/JoinWait.tsx", "components/BlockOutcomes.tsx", "components/InstallHint.tsx", "components/DesktopAppHint.tsx", "lib/install.ts", "lib/installHint.ts", "lib/portalAuth.ts", "../shared/portal.ts"],
+  usage: ["components/UsageAccountDialog.tsx", "components/UsageSignInDialog.tsx", "components/UsageLocalLogin.tsx", "components/UsageHubConnect.tsx", "components/CLIProxyLogin.tsx", "components/UsageMeters.tsx", "components/UsageRemoveAccount.tsx", "lib/usage.ts"],
   updates: ["components/UpdateControls.tsx", "lib/updateProgress.ts"],
   palette: ["components/CommandPalette.tsx"],
-  kanban: ["components/KanbanBoard.tsx", "components/KanbanDashboard.tsx"],
+  setup: ["components/AddAgentPanel.tsx", "components/AgentTile.tsx", "components/AgentsSettings.tsx", "components/SettingsAgentTopics.tsx", "components/AgentCallsRows.tsx"],
+  relay: ["components/RelayShell.tsx", "components/RelayShellScreens.tsx", "components/NoPcOnline.tsx", "components/RelayAddPc.tsx", "components/ConnectStart.tsx", "components/AccountPcs.tsx", "lib/relay/shell.tsx", "lib/relay/accountController.ts", "components/relayFailureText.ts"],
+  guide: ["components/SetupGuide.tsx", "components/RelayOnlyWarning.tsx"],
+  dashboard: ["components/AddPcSheet.tsx", "components/relayPcState.tsx"],
+  "runtime-move": ["components/RuntimeMove.tsx", "components/RuntimeMoveViews.tsx", "lib/runtimeMove.ts"],
+  memory: ["components/MemorySettings.tsx"],
 };
 
-/** Parts in src/lib/i18n/ hold the keys only one feature uses; the base dictionary holds the rest. */
 const PARTS = { Korean: [KO, KO_PARTS], Japanese: [JA, JA_PARTS], Chinese: [ZH, ZH_PARTS] } as const;
 
 describe("dictionary parts", () => {
   it.each(Object.entries(PARTS))("%s keeps each key in one part", (_name, [dictionary, parts]) => {
-    // the dictionary is the parts spread together, and a spread keeps only the last copy of a key
     const seen = new Map<string, string>();
     const twice = Object.entries(parts).flatMap(([part, entries]) => Object.keys(entries).flatMap((key) => {
       const first = seen.get(key);
@@ -168,6 +201,23 @@ describe("dictionary parts", () => {
     expect(Object.keys(KO_PARTS).filter((part) => part !== "base" && !(part in PART_FILES))).toEqual([]);
   });
 
+  it("writes Korean particles per word, never as a dual-particle template", () => {
+    const relayFiles = [...(PART_FILES.relay ?? []), ...(PART_FILES.dashboard ?? []), "components/RelayPairingPrompt.tsx", "components/AccountApprovalPrompt.tsx"];
+    const templated = [...keysInCode()]
+      .filter(([, files]) => files.every((file) => relayFiles.includes(file)))
+      .map(([key]) => key)
+      .filter((key) => /\((?:를|을|가|이|와|과|은|는)\)/.test(KO[key] ?? ""))
+      .sort();
+    expect(templated).toEqual([]);
+  });
+
+  it("writes the phone app's own Korean (app/web, its text inline) with no dual-particle template either", () => {
+    const web = join(root, "..", "app", "web");
+    const templated = [...new Bun.Glob("*.{js,html}").scanSync({ cwd: web })].sort()
+      .flatMap((file) => [...readFileSync(join(web, file), "utf8").matchAll(/\S{0,30}\((?:를|을|가|이|와|과|은|는)\)/g)].map(([match]) => `${file}: ${match}`));
+    expect(templated).toEqual([]);
+  });
+
   it("keeps each part file at 400 lines or fewer", () => {
     const long = [...new Bun.Glob("lib/i18n/*.ts").scanSync({ cwd: root })].filter((file) => readFileSync(join(root, file), "utf8").split("\n").length > 400);
     expect(long).toEqual([]);
@@ -175,6 +225,13 @@ describe("dictionary parts", () => {
 });
 
 describe("translate", () => {
+  it.each(["ko", "ja", "zh"] as const)("uses the same %s agent state in groups, rows and alert filters", (language) => {
+    for (const [group, row] of [["Idle", "READY"], ["Working", "RUN"], ["Needs input", "INPUT"], ["Finished", "DONE"]] as const) {
+      if (language === "ko" && group === "Idle") continue;
+      expect(translate(language, group)).toBe(translate(language, row));
+    }
+  });
+
   it("fills placeholders, falls back to English, and leaves unknown placeholders alone", () => {
     expect(translate("en", "Worked for {duration}", { duration: "7s" })).toBe("Worked for 7s");
     expect(translate("ko", "Worked for {duration}", { duration: "7초" })).toBe(KO["Worked for {duration}"]!.replace("{duration}", "7초"));
@@ -182,6 +239,24 @@ describe("translate", () => {
     expect(translate("ja", "Settings")).toBe(JA["Settings"]!);
     expect(translate("zh", "Settings")).toBe(ZH["Settings"]!);
     expect(translate("en", "{a} and {b}", { a: 1 })).toBe("1 and {b}");
+  });
+
+  // a device's name (Android · Chrome, the Ovis app on iPhone) can end in any letter: its banner's Korean takes no
+  // 을(를)/이(가) after it, and says the connection was cut
+  it("the device-removed banners read in Korean without a doubled particle after the name", () => {
+    for (const key of ["{name} was removed from this PC at {time}.", "{name} was revoked on this PC at {time}.", "{name} was removed from this PC at {time}, by {by}."]) {
+      const line = translate("ko", key, { name: "Android · Chrome", time: "오전 05:58", by: "Desk" });
+      expect(line).not.toMatch(/\(를\)|\(을\)|\(가\)|\(이\)/);
+      expect(line).toContain("Android · Chrome의 연결");
+    }
+  });
+
+  it("looks a key with a |context up as it is, and shows English or a missing entry as the part before the |", () => {
+    expect(translate("en", "Off|pc state")).toBe("Off");
+    expect(translate("ko", "Off|pc state")).toBe(KO["Off|pc state"]!);
+    expect(KO["Off|pc state"]).not.toBe(KO["Off"]);
+    expect(translate("ko", "not a key|somewhere")).toBe("not a key");
+    expect(translate("en", "Remove {name}|somewhere", { name: "GitHub" })).toBe("Remove GitHub");
   });
 
   it("follows the browser only when asked to", () => {

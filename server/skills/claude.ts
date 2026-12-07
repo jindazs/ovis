@@ -1,7 +1,11 @@
 import { basename, dirname, join, resolve } from "node:path";
 import type { AgentCommandSource } from "./index.ts";
 import { readFileSync, realpathSync } from "node:fs";
-import { ancestorsToRepoRoot, createWalkBudget, customCommands, environValue, plainObject, walkSkills } from "./walk.ts";
+import { readJsonSync } from "../fs-json.ts";
+import {
+  ancestorsToRepoRoot, BARE_OTHER_TERMINAL, BARE_TERMINAL, BARE_TERMINAL_OTHER_NONE, BARE_UNKNOWN,
+  createWalkBudget, customCommands, environValue, formMap, plainObject, walkSkills,
+} from "./walk.ts";
 import type { WalkBudget } from "./walk.ts";
 import type { CommandForm, SlashCommand } from "../../shared/protocol.ts";
 
@@ -31,7 +35,6 @@ export const terminalBound = [
 /** The reference's menu section: these four are typed in full and never shown in the `/` menu. */
 const agentHidden = ["agents", "heapdump", "setup-bedrock", "setup-vertex"] as const;
 
-/** Every row of the reference table but the removed ones, alphabetical. */
 const REFERENCE: readonly string[] = [
     "add-dir", "advisor", "agents", "artifact-capabilities", "artifact-diagramming", "artifacts", "auto-mode-setup",
     "autocompact", "autofix-pr", "background", "batch", "branch", "btw", "bug", "cd", "chrome", "claude-api",
@@ -62,7 +65,6 @@ const BUNDLED: ReadonlySet<string> = new Set([
 /** Claude's own commands, without the bundled skills: an echo of one of these is a command, not a skill. */
 export const claudeCommandNames = (): string[] => REFERENCE.filter((name) => !BUNDLED.has(name));
 
-/** Whitespace and the Unicode default-ignorable code points (soft hyphen, joiners, variation selectors, BOM...). */
 const IGNORED = /[\s\p{Default_Ignorable_Code_Point}]/gu;
 
 /**
@@ -94,23 +96,18 @@ export function comparableName(name: string): string {
 }
 
 const PIN = "2.1.301";
-/** `/review` is the reference's alias of `/code-review`, so both are typed the same way. */
-const reviewForms: CommandForm[] = [{ match: "bare", interaction: "unknown" }];
 const forms: Record<string, CommandForm[]> = {
   model: [{ match: "bare", interaction: "dialog", dialog: "claude-model" }, { match: "other", interaction: "none" }],
   effort: [{ match: "bare", interaction: "dialog", dialog: "claude-effort" }, { match: "other", interaction: "none" }],
   goal: [{ match: "bare", interaction: "dialog", dialog: "claude-goal" }, { match: { sub: "clear" }, interaction: "none" }, { match: "other", interaction: "none" }],
-  btw: [{ match: "bare", interaction: "terminal" }, { match: "other", interaction: "terminal" }],
-  rewind: [{ match: "bare", interaction: "terminal" }],
+  btw: BARE_OTHER_TERMINAL,
+  rewind: BARE_TERMINAL,
   // bare opens a picker; given a value they set it and return
-  fast: [{ match: "bare", interaction: "terminal" }, { match: "other", interaction: "none" }],
-  autocompact: [{ match: "bare", interaction: "terminal" }, { match: "other", interaction: "none" }],
-  advisor: [{ match: "bare", interaction: "terminal" }, { match: "other", interaction: "none" }],
-  export: [{ match: "bare", interaction: "terminal" }, { match: "other", interaction: "none" }],
+  ...formMap(["fast", "autocompact", "advisor", "export"], BARE_TERMINAL_OTHER_NONE),
   // `/plan open` opens the plan in the PC's editor
   plan: [{ match: "bare", interaction: "unknown" }, { match: { sub: "open" }, interaction: "terminal" }, { match: "other", interaction: "unknown" }],
-  "code-review": reviewForms,
-  review: reviewForms,
+  "code-review": BARE_UNKNOWN,
+  review: BARE_UNKNOWN,
 };
 
 /** Skills docs: boolean frontmatter takes yes, no, on, off, 1 and 0 in any letter case. */
@@ -118,7 +115,6 @@ function isOff(value: unknown): boolean {
   return value === false || value === 0 || (typeof value === "string" && ["false", "no", "off", "0"].includes(value.trim().toLowerCase()));
 }
 
-/** The canonical file path is the row's identity, so one file reached through links is one row. */
 function canonical(path: string): string {
   try { return realpathSync(path); } catch { return path; }
 }
@@ -152,17 +148,16 @@ function claudeCommands(root: string, source: SlashCommand["source"], budget: Wa
  * `skillOverrides` from settings, lowest scope first so a later scope wins: user, project, local, managed.
  * "off" hides a skill from the `/` menu; the other three states still list it.
  */
-function skillOverrides(config: string, ancestors: readonly string[]): Map<string, string> {
-  const read = (path: string): Record<string, unknown> => { try { return plainObject(plainObject(JSON.parse(readFileSync(path, "utf8"))).skillOverrides); } catch { return {}; } };
+function skillOverrides(config: string, ancestors: readonly string[], managed: string): Map<string, string> {
   const near = [...ancestors].reverse();
   const files = [
     join(config, "settings.json"),
     ...near.map((directory) => join(directory, ".claude", "settings.json")),
     ...near.map((directory) => join(directory, ".claude", "settings.local.json")),
-    join(managedSettingsDir(), "managed-settings.json"),
+    join(managed, "managed-settings.json"),
   ];
   const result = new Map<string, string>();
-  for (const file of files) for (const [name, state] of Object.entries(read(file))) if (typeof state === "string") result.set(name, state);
+  for (const file of files) for (const [name, state] of Object.entries(plainObject(plainObject(readJsonSync(file)).skillOverrides))) if (typeof state === "string") result.set(name, state);
   return result;
 }
 
@@ -177,9 +172,9 @@ function mainCheckout(repo: string): string | null {
   } catch { return null; /* not a linked worktree */ }
 }
 
-function managedSettingsDir(): string {
+function managedSettingsDir(serverEnv: Readonly<Record<string, string | undefined>>): string {
   if (process.platform === "darwin") return "/Library/Application Support/ClaudeCode";
-  if (process.platform === "win32") return join(process.env.ProgramFiles ?? "C:\\Program Files", "ClaudeCode");
+  if (process.platform === "win32") return join(serverEnv["ProgramFiles"] ?? "C:\\Program Files", "ClaudeCode");
   return "/etc/claude-code";
 }
 
@@ -188,9 +183,8 @@ function managedSettingsDir(): string {
  * offers them: `/<plugin>:<name>`.
  */
 function pluginCommands(config: string, budget: WalkBudget): SlashCommand[] {
-  const read = (path: string): unknown => { try { return JSON.parse(readFileSync(path, "utf8")); } catch { return null; } };
-  const enabled = (read(join(config, "settings.json")) as { enabledPlugins?: Record<string, unknown> } | null)?.enabledPlugins ?? {};
-  const installed = (read(join(config, "plugins", "installed_plugins.json")) as { plugins?: Record<string, Array<{ installPath?: unknown }>> } | null)?.plugins ?? {};
+  const enabled = (readJsonSync<{ enabledPlugins?: Record<string, unknown> }>(join(config, "settings.json")))?.enabledPlugins ?? {};
+  const installed = (readJsonSync<{ plugins?: Record<string, Array<{ installPath?: unknown }>> }>(join(config, "plugins", "installed_plugins.json")))?.plugins ?? {};
   const result: SlashCommand[] = [];
   for (const [id, on] of Object.entries(enabled)) {
     if (on !== true) continue;
@@ -205,7 +199,6 @@ function pluginCommands(config: string, budget: WalkBudget): SlashCommand[] {
 
 
 export const source: AgentCommandSource = {
-  // The reference's rows that are not bundled skills; the bundled ones come from discover so that skillOverrides can hide them.
   builtins: REFERENCE.filter((name) => !BUNDLED.has(name)),
   forms,
   terminalBound,
@@ -263,23 +256,24 @@ export const source: AgentCommandSource = {
     verify: "Confirm a code change works by running your app", "workflow-authoring": "Load the reference for writing workflow scripts",
     voice: "Toggle voice mode", "web-setup": "Set up cloud sessions with GitHub", workflows: "Browse workflows",
   },
-  discover({ home, cwd, env, version }) {
+  discover({ home, cwd, env, version, serverEnv = process.env }) {
     const budget = createWalkBudget();
+    const managed = managedSettingsDir(serverEnv);
     const config = environValue(env, "CLAUDE_CONFIG_DIR") || join(home, ".claude");
-    const ancestors = cwd ? ancestorsToRepoRoot(cwd) : [];
+    const ancestors = cwd ? ancestorsToRepoRoot(cwd, home) : [];
     const projectSkills = ancestors.flatMap((directory) => claudeSkills(join(directory, ".claude", "skills"), "project", budget));
     const repo = ancestors.at(-1);
     if (repo && projectSkills.length === 0) {
       const main = mainCheckout(repo);
       if (main) projectSkills.push(...claudeSkills(join(main, ".claude", "skills"), "project", budget));
     }
-    const overrides = skillOverrides(config, ancestors);
+    const overrides = skillOverrides(config, ancestors, managed);
     const shown = ({ name }: SlashCommand): boolean => !reservedName(name);
     const visible = (command: SlashCommand): boolean => shown(command) && overrides.get(command.name) !== "off";
     // Skills beat legacy command files; within each kind enterprise > personal > nearest project.
     // Plugin rows are namespaced, and skillOverrides never applies to them.
     const candidates = [
-      ...claudeSkills(join(managedSettingsDir(), ".claude", "skills"), "user", budget).filter(visible),
+      ...claudeSkills(join(managed, ".claude", "skills"), "user", budget).filter(visible),
       ...claudeSkills(join(config, "skills"), "user", budget).filter(visible),
       ...projectSkills.filter(visible),
       ...claudeCommands(join(config, "commands"), "user", budget).filter(visible),

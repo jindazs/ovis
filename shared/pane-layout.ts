@@ -51,6 +51,30 @@ export interface PaneSwapped {
 }
 
 /**
+ * POST /api/pane/move: the pane leaves its place for `side` of another pane, taking half of that pane's: of its
+ * own tab, or of another tab, which it then joins (a tab it leaves empty closes). A bridge before that answers
+ * cross_tab for a target in another tab.
+ */
+export interface MovePaneRequest {
+  pane_id: string;
+  target_pane_id: string;
+  side: PaneDirection;
+}
+
+/**
+ * `changed` false names why nothing moved: same_pane, or cross_tab for a target in another tab where the
+ * bridge moves none there (one before panes moved between tabs).
+ * `changed` true with a reason: the pane moved but stayed right of or below its target, herdr having
+ * refused, or failed, the swap that puts it left or above. An error means the pane is not beside its
+ * target: its message says it went back into its tab, or where it waits.
+ */
+export interface PaneMoved {
+  ok: true;
+  changed: boolean;
+  reason: string | null;
+}
+
+/**
  * POST /api/pane/resize: the border the pane shares with a neighbour moves `direction`-wards by
  * `amount` of the split that border belongs to, which herdr measures on the split's own extent,
  * not the tab's (0.25 in a 60-column half of a 120-column tab moves the border 15 columns, not

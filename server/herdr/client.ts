@@ -1,3 +1,5 @@
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { ConnectionDiagnostics, transportFailureCode } from "../connection-diagnostics.ts";
 import type {
@@ -15,8 +17,17 @@ import type {
 import type { AgentInfo, AgentManifestInfo, AgentStartParams, PaneInfo, PaneLayoutSnapshot, PaneProcessInfo, PaneScrollInfo, TabInfo, WorkspaceInfo } from "../../shared/herdr-api.generated.ts";
 import type { HerdrMethod, HerdrMethods, SingleHerdrMethod, UntypedHerdrMethod } from "./methods.ts";
 import type { HerdrIdentity } from "../../shared/machines.ts";
+import { runtimeIdentity } from "../runtime/capabilities.ts";
+import { makeLineReader } from "./line-reader.ts";
+import type { WorktreeInfo } from "./worktree-info.ts";
+import { liveSessionsRefused, sameSocket } from "./test-session.ts";
 
-const DEFAULT_TIMEOUT_MS = 10_000;
+const DEFAULT_TIMEOUT_MS = process.env["OVIS_HC_MACHINE"] ? 30_000 : 10_000;
+/**
+ * agent.prompt's answer: past the herdr-core adapter's own 30 s for hc's send (which waits for a person's
+ * typing and for the turn it starts), so that the adapter's answer, not a timeout here, is what the caller hears.
+ */
+const PROMPT_TIMEOUT_MS = 35_000;
 const diagnostics = new ConnectionDiagnostics("herdr.rpc");
 let pendingRpcs = 0;
 
@@ -28,12 +39,47 @@ export function herdrSocketPath(): string {
 }
 
 /**
+ * A process that names a test session never reaches herdr's default socket, the user's own session:
+ * a script whose scripts/test-herdr.ts import Bun dropped (its binding unused) would otherwise create,
+ * type into and close panes there. Both homes count (HOME may be changed for a fixture after the
+ * socket was chosen), and every spelling of the same socket.
+ * The XDG_CONFIG_HOME that counts is the one the test run started with (scripts/test-herdr.ts records
+ * it in OVIS_TEST_USER_XDG_CONFIG_HOME, and children inherit it), not one a test gave a child of its
+ * own: refusing that would refuse the test's own herdr. Without the record, this process's own counts.
+ */
+function refuseLiveHerdr(socketPath: string, env: Record<string, string | undefined> = process.env): void {
+  if (!liveSessionsRefused(env)) return;
+  const homes = [...new Set([env["HOME"], homedir()].filter((home): home is string => Boolean(home)))];
+  const config = env["OVIS_TEST_USER_XDG_CONFIG_HOME"] ?? env["XDG_CONFIG_HOME"];
+  const defaults = [
+    ...homes.map((home) => join(home, ".config", "herdr", "herdr.sock")),
+    ...(config ? [join(config, "herdr", "herdr.sock")] : []),
+    ...(process.platform === "win32" && env["APPDATA"] ? [`${env["APPDATA"]}\\herdr\\herdr.sock`] : []),
+  ].map(sameSocket);
+  if (defaults.includes(sameSocket(socketPath))) {
+    throw new HerdrError("live_herdr_refused", `HERDR_TEST_SESSION=${env["HERDR_TEST_SESSION"]} is set, but this call would reach the user's own herdr at ${socketPath}: import scripts/test-herdr.ts for its effect (import "./test-herdr.ts"), or set OVIS_ALLOW_LIVE_HERDR=1`);
+  }
+}
+
+/**
  * On Windows herdr.sock is a marker file (`pid:start`), and the server listens on a named
  * pipe of the same name: `\\.\pipe\C:\Users\…\herdr.sock` (live-verified, herdr 0.9.3).
  */
 export function socketAddress(socketPath: string): string {
-  return process.platform === "win32" && !socketPath.startsWith("\\\\.\\pipe\\") ? `\\\\.\\pipe\\${socketPath}` : socketPath;
+  refuseLiveHerdr(socketPath);
+  const checked = checkedHerdrSocket(socketPath);
+  return process.platform === "win32" && !checked.startsWith("\\\\.\\pipe\\") ? `\\\\.\\pipe\\${checked}` : checked;
 }
+
+/**
+ * The machine profile's check of a herdr socket before each connection to it, set once it pins its session
+ * (server/machine-profile.ts): the address to use instead, where nothing listens, while the socket fails it.
+ * An ordinary server sets none.
+ */
+let socketCheck: ((socketPath: string) => string) | null = null;
+export function checkHerdrSockets(check: (socketPath: string) => string): void { socketCheck = check; }
+/** Where a connection to herdr, or a herdr command it starts, goes: `socketPath`, unless the profile's check refuses it. */
+export function checkedHerdrSocket(socketPath: string): string { return socketCheck?.(socketPath) ?? socketPath; }
 
 /** herdr's `terminal attach` exists on Unix only (herdrdev/herdr#4821); its ping does not say so yet. */
 export function terminalAttachSupported(capabilities?: Record<string, unknown>): boolean {
@@ -43,18 +89,63 @@ export function terminalAttachSupported(capabilities?: Record<string, unknown>):
 
 export class HerdrError extends Error {
   readonly code: string;
+  declare readonly fromReply: boolean;
+  declare readonly failedCall?: true;
+  declare readonly outcome?: string;
 
-  constructor(code: string, message: string) {
+  constructor(code: string, message: string, fromReply = false, failedCall = false, outcome?: string) {
     super(message);
     this.name = "HerdrError";
     this.code = code;
+    Object.defineProperty(this, "fromReply", { value: fromReply, enumerable: false });
+    if (failedCall) markFailedCall(this);
+    if (outcome !== undefined) Object.defineProperty(this, "outcome", { value: outcome, enumerable: false });
   }
+}
+
+function markFailedCall(error: HerdrError): void { Object.defineProperty(error, "failedCall", { value: true, enumerable: false }); }
+
+export type HerdrFailureView = (error: HerdrError) => { code: string; message: string };
+export function herdrFault(error: HerdrError, view: HerdrFailureView | undefined): { code: string; message: string } {
+  return view !== undefined && error.failedCall === true ? view(error) : { code: error.code, message: error.message };
+}
+export function faultOf(error: unknown, code: string, view: HerdrFailureView | undefined): { code: string; message: string } {
+  if (error instanceof HerdrError) return herdrFault(error, view);
+  return { code, message: view !== undefined ? view(new HerdrError(code, "")).message : error instanceof Error ? error.message : String(error) };
 }
 
 let requestCounter = 0;
 function nextId(): string {
   requestCounter += 1;
   return `br-${Date.now().toString(36)}-${requestCounter}`;
+}
+
+export function herdrRpcCountRequested(env: Record<string, string | undefined> = process.env): boolean {
+  return env["HERDR_RPC_COUNT"] === "1";
+}
+
+let rpcCounts: Map<string, number> | null = null;
+
+export function herdrRpcCounts(): Readonly<Record<string, number>> {
+  return Object.fromEntries(rpcCounts ?? []);
+}
+
+export function herdrRpcCountingForTests(enabled: boolean): void {
+  rpcCounts = enabled ? new Map() : null;
+}
+
+/**
+ * The tally's one reader: as the process exits (the server's shutdown ends in process.exit), one
+ * JSON line on stderr, the sink herdr.rpc's ConnectionDiagnostics writes to, e.g.
+ * {"time":"…","event":"herdr.rpc.counts","counts":{"pane.read":42}}. Counts and method names
+ * only, which are code-owned literals; nothing else reads them or sends them anywhere. A process
+ * that made no request (the plugin's supervisor imports this module too) writes nothing.
+ */
+if (herdrRpcCountRequested()) {
+  rpcCounts = new Map();
+  process.once("exit", () => {
+    if (rpcCounts?.size) console.warn(JSON.stringify({ time: new Date().toISOString(), event: "herdr.rpc.counts", counts: herdrRpcCounts() }));
+  });
 }
 
 /**
@@ -77,97 +168,6 @@ function nextId(): string {
 export const LARGE_REPLY_BYTES = 64 * 1024 * 1024;
 export const LINE_BYTES = 16 * 1024 * 1024;
 const LARGE_REPLY_METHODS = new Set(["pane.read", "pane.selection.read", "session.snapshot"]);
-
-/**
- * A request line written whole. Bun's socket write sends only what the socket takes at once and
- * returns how many bytes that was: a macOS unix socket takes 8 KiB, so a longer line (a long
- * pane.send_text) went out cut short and herdr never answered. The rest goes out on each drain.
- * Exported for server/herdr/seam.test.ts.
- */
-type Writable = { write(data: Uint8Array): number };
-export function makeLineWriter(): { write(sock: Writable, line: string): void; drain(sock: Writable): void } {
-  let pending = Buffer.alloc(0);
-  const drain = (sock: Writable) => {
-    while (pending.byteLength > 0) {
-      const sent = sock.write(pending);
-      // 0: the socket is full until its next drain; below 0: it closed, which its close reports
-      if (sent <= 0) return;
-      pending = pending.subarray(sent);
-    }
-  };
-  return {
-    write(sock, line) {
-      pending = Buffer.concat([pending, Buffer.from(line)]);
-      drain(sock);
-    },
-    drain,
-  };
-}
-
-/**
- * Splits incoming bytes into newline-terminated lines of at most `limit` bytes each.
- * herdr frames arrive split across reads, so a partial tail is kept as bytes and decoded only
- * once its line is complete, which keeps a UTF-8 character split between reads whole. A line
- * that passes `limit` before its newline is reported once through `onOversize`, its bytes are
- * dropped, and the reader ignores everything after it. A chunk is split, and its partial tail kept,
- * before any callback runs, so a callback that throws loses no other line: every line of the chunk
- * is still delivered, and the first throw is rethrown after the last. Exported for
- * server/herdr/seam.test.ts.
- */
-export function makeLineReader(
-  limit: number,
-  onLine: (line: string, bytes: number) => void,
-  onOversize: (bytes: number) => void,
-): (chunk: Uint8Array) => void {
-  const decoder = new TextDecoder();
-  let parts: Uint8Array[] = [];
-  let held = 0;
-  let failed = false;
-  return (chunk: Uint8Array) => {
-    const lines: Uint8Array[] = [];
-    let oversize: number | null = null;
-    let start = 0;
-    while (!failed && start < chunk.length) {
-      const end = chunk.indexOf(0x0a, start);
-      const piece = chunk.subarray(start, end === -1 ? chunk.length : end);
-      if (held + piece.length > limit) {
-        failed = true;
-        oversize = held + piece.length;
-        parts = [];
-        held = 0;
-        break;
-      }
-      if (end === -1) {
-        // the socket may reuse its read buffer: keep a copy
-        parts.push(piece.slice());
-        held += piece.length;
-        break;
-      }
-      lines.push(held === 0 ? piece : Buffer.concat([...parts, piece]));
-      parts = [];
-      held = 0;
-      start = end + 1;
-    }
-    let thrown: { error: unknown } | null = null;
-    for (const bytes of lines) {
-      const line = decoder.decode(bytes).trim();
-      if (line.length === 0) continue;
-      try {
-        onLine(line, bytes.length);
-      } catch (error) {
-        thrown ??= { error };
-      }
-    }
-    if (oversize !== null) {
-      try {
-        onOversize(oversize);
-      } catch (error) {
-        thrown ??= { error };
-      }
-    }
-    if (thrown) throw thrown.error;
-  };
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -208,9 +208,12 @@ function readReply(frame: unknown, id: string): Reply | string {
  * The herdr server closes the connection after a single response, so a pooled
  * or reused socket would never see a second reply.
  *
- * `guard`, when given, is asked once more right before the request is written: the
- * connect is awaited, and a caller's right to send can lapse meanwhile. A guard that
- * answers false sends nothing and rejects with `cancelled`.
+ * `guard`, when given, is asked before every write of the request (a large one goes out over
+ * several drains): the connect is awaited, and a caller's right to send can lapse meanwhile. A
+ * foreground `confirm`, when needed, is awaited on the connected socket before the synchronous guard.
+ * A guard that answers false before the first byte sends nothing and rejects with `cancelled`;
+ * one that answers false mid-request ends the connection with the request cut short, which
+ * herdr cannot act on, and rejects with `socket_error`.
  */
 export function herdrRpc<M extends HerdrMethod>(
   method: SingleHerdrMethod<M>,
@@ -218,6 +221,7 @@ export function herdrRpc<M extends HerdrMethod>(
   socketPath?: string,
   timeoutMs?: number,
   guard?: () => boolean,
+  confirm?: () => Promise<boolean>,
 ): Promise<HerdrMethods[M]["result"]>;
 /**
  * Untyped fallback for a method `HerdrMethods` does not list yet. Outside server/herdr/ only
@@ -234,6 +238,7 @@ export function herdrRpc<T = unknown, M extends string = string>(
   socketPath?: string,
   timeoutMs?: number,
   guard?: () => boolean,
+  confirm?: () => Promise<boolean>,
 ): Promise<T>;
 export async function herdrRpc(
   method: string,
@@ -241,7 +246,9 @@ export async function herdrRpc(
   socketPath: string = herdrSocketPath(),
   timeoutMs: number = DEFAULT_TIMEOUT_MS,
   guard?: () => boolean,
+  confirm?: () => Promise<boolean>,
 ): Promise<unknown> {
+  if (rpcCounts) rpcCounts.set(method, (rpcCounts.get(method) ?? 0) + 1);
   const id = nextId();
   const started = performance.now();
   const key = JSON.stringify([socketPath, method]); // private bookkeeping only; never logged
@@ -256,8 +263,10 @@ export async function herdrRpc(
   try {
     const result = await new Promise<unknown>((resolve, reject) => {
       let settled = false;
-      let socket: { end: () => void } | null = null;
+      let socket: { end: () => void; write: (data: Uint8Array) => number } | null = null;
       let timer: ReturnType<typeof setTimeout> | null = null;
+      let request: Buffer | null = null;
+      let written = 0;
 
       const finish = (fn: () => void) => {
         if (settled) return;
@@ -266,7 +275,6 @@ export async function herdrRpc(
         try {
           socket?.end();
         } catch {
-          /* the server may already have closed it */
         }
         fn();
       };
@@ -293,13 +301,48 @@ export async function herdrRpc(
         }
         const reply = readReply(frame, id);
         if (typeof reply === "string") invalid(reply, bytes);
-        else if ("error" in reply) finish(() => reject(new HerdrError(reply.error.code, reply.error.message)));
+        else if ("error" in reply) finish(() => reject(new HerdrError(reply.error.code, reply.error.message, true)));
         else finish(() => resolve(reply.result));
       };
 
       const limit = LARGE_REPLY_METHODS.has(method) ? LARGE_REPLY_BYTES : LINE_BYTES;
       const onData = makeLineReader(limit, handleLine, (bytes) => invalid(`over the ${limit}-byte line limit`, bytes));
-      const request = makeLineWriter();
+      const connectFailed = (err: Error) => finish(() =>
+        reject(new HerdrError("connect_failed", `cannot reach herdr at ${socketPath}: ${err.message}`)));
+      let writing = false;
+      const writeRequest = async () => {
+        if (writing || settled || socket === null || request !== null && written === request.length) return;
+        writing = true;
+        try {
+          // The sender's authority is asked before every write. Before the first byte a revoked
+          // sender cancels. Once a frame has started it is never changed or replayed; if authority
+          // lapses mid-frame the connection ends with the frame cut short, which herdr cannot act
+          // on, and the outcome is reported as uncertain rather than as not sent
+          const confirmed = confirm ? await confirm() : true;
+          if (settled) return;
+          if (!confirmed || (guard && !guard())) {
+            finish(() => reject(written === 0
+              ? new HerdrError("cancelled", `herdr ${method} was not sent: the sender may no longer send`)
+              : new HerdrError("socket_error", `herdr ${method} was cut short: the sender lost the right to send mid-request`)));
+            return;
+          }
+          request ??= Buffer.from(`${JSON.stringify({ id, method, params })}\n`);
+          // Bun sockets are unbuffered: a partial write (or zero) leaves the suffix for drain.
+          // Offsets are UTF-8 bytes, never string indices; -1 means this connection is closed.
+          const accepted = socket.write(request.subarray(written));
+          if (accepted === -1) {
+            finish(() => reject(new HerdrError("closed", `herdr closed the connection before answering ${method}`)));
+            return;
+          }
+          written += accepted;
+        } catch (error) {
+          // A connected failure must not be mistaken for proof that no request was sent:
+          // prompt answers treat connect_failed as permission to retry the same asking.
+          finish(() => reject(new HerdrError("socket_error", (error as Error)?.message ?? "herdr socket error")));
+        } finally {
+          writing = false;
+        }
+      };
 
       Bun.connect({
         unix: socketAddress(socketPath),
@@ -307,8 +350,8 @@ export async function herdrRpc(
           data(_sock, chunk) {
             onData(chunk);
           },
-          drain(sock) {
-            request.drain(sock);
+          drain() {
+            writeRequest();
           },
           error(_sock, err) {
             finish(() => reject(new HerdrError("socket_error", err?.message ?? "herdr socket error")));
@@ -325,38 +368,52 @@ export async function herdrRpc(
             try {
               sock.end();
             } catch {
-              /* already gone */
             }
             return;
           }
-          if (guard && !guard()) {
-            finish(() => reject(new HerdrError("cancelled", `herdr ${method} was not sent: the sender may no longer send`)));
-            return;
-          }
-          request.write(sock, `${JSON.stringify({ id, method, params })}\n`);
-        })
-        .catch((err: Error) => {
-          finish(() =>
-            reject(new HerdrError("connect_failed", `cannot reach herdr at ${socketPath}: ${err.message}`)),
-          );
-        });
+          writeRequest();
+        }, connectFailed);
     });
     diagnostics.recovered(key, fields());
     return result;
   } catch (error) {
     const code = error instanceof HerdrError ? transportFailureCode(error.code) : null;
     if (code !== null) diagnostics.failed(key, code, fields());
+    if (error instanceof HerdrError && error.failedCall !== true) markFailedCall(error);
     throw error;
   } finally {
     pendingRpcs--;
   }
 }
 
-export async function ping(socketPath?: string): Promise<HerdrIdentity> {
-  const result = await herdrRpc<{ version: string; protocol: number; capabilities?: Record<string, unknown> }>("ping", {}, socketPath);
+/**
+ * Whether herdr may be listening on its socket; sends no request. Only proof says it is stopped: no
+ * socket, or one that refuses the connect (the file a killed herdr leaves behind, #2670). Anything
+ * else, a connect that does not settle within a second too, counts as listening.
+ */
+export function herdrMayListen(socketPath: string = herdrSocketPath()): Promise<boolean> {
+  return new Promise((resolve) => {
+    const settle = (listening: boolean) => { clearTimeout(timer); resolve(listening); };
+    const timer = setTimeout(() => settle(true), 1000);
+    const failed = (error: Error) => settle(!new Set(["ECONNREFUSED", "ENOENT"]).has((error as NodeJS.ErrnoException).code ?? ""));
+    Bun.connect({ unix: socketAddress(socketPath), socket: { open(socket) { socket.end(); settle(true); }, data() {}, connectError(_socket, error) { failed(error); } } })
+      .catch(failed);
+  });
+}
+
+/** Discovery offers only a socket this account actually connected to, never a permission error. */
+export async function herdrAcceptsConnection(socketPath: string): Promise<boolean> {
+  try {
+    const socket = await Bun.connect({ unix: socketAddress(socketPath), socket: { data() {} } });
+    socket.end();
+    return true;
+  } catch { return false; }
+}
+
+export async function ping(socketPath?: string, timeoutMs?: number): Promise<HerdrIdentity> {
+  const result = await herdrRpc<{ version: string; protocol: number; capabilities?: Record<string, unknown> }>("ping", {}, socketPath, timeoutMs);
   const attach = terminalAttachSupported(result.capabilities);
-  // without attach the web server repaints the pane's screen instead (server/mirror.ts)
-  return { version: result.version, protocol: result.protocol, terminal_attach: attach, ...(attach ? {} : { terminal_mirror: true }) };
+  return { version: result.version, protocol: result.protocol, terminal_attach: attach, ...(attach ? {} : { terminal_mirror: true }), ...runtimeIdentity(result.capabilities) };
 }
 
 export async function sessionSnapshot(socketPath?: string, timeoutMs?: number): Promise<SessionSnapshot> {
@@ -365,8 +422,8 @@ export async function sessionSnapshot(socketPath?: string, timeoutMs?: number): 
 }
 
 /** One pane's metadata; an unknown pane rejects with herdr's `pane_not_found`. */
-export async function paneGet(paneId: string, socketPath?: string): Promise<PaneInfo> {
-  const result = await herdrRpc<{ pane: PaneInfo }>("pane.get", { pane_id: paneId }, socketPath);
+export async function paneGet(paneId: string, socketPath?: string, timeoutMs?: number): Promise<PaneInfo> {
+  const result = await herdrRpc<{ pane: PaneInfo }>("pane.get", { pane_id: paneId }, socketPath, timeoutMs);
   return result.pane;
 }
 
@@ -374,7 +431,6 @@ export async function agentManifests(socketPath?: string): Promise<{ manifests: 
   return herdrRpc("server.agent_manifests", {}, socketPath);
 }
 
-/** herdr's `InstalledPluginInfo`, the fields the bridge reads. */
 export interface InstalledPluginInfo {
   plugin_id: string;
   name: string;
@@ -413,7 +469,6 @@ export interface PluginInvocationContext {
   invocation_source?: string;
 }
 
-/** herdr's `PluginCommandLogInfo`. */
 export interface PluginCommandLog {
   log_id: string;
   plugin_id: string;
@@ -449,8 +504,8 @@ export async function pluginLogList(pluginId: string, limit: number, socketPath?
 }
 
 /** herdr's built-in agent integrations and whether each is installed. Read only: this bridge never installs one. */
-export async function integrationList(socketPath?: string): Promise<AgentIntegration[]> {
-  return (await herdrRpc<{ integrations: AgentIntegration[] }>("integration.list", {}, socketPath)).integrations;
+export async function integrationList(socketPath?: string, timeoutMs?: number): Promise<AgentIntegration[]> {
+  return (await herdrRpc<{ integrations: AgentIntegration[] }>("integration.list", {}, socketPath, timeoutMs)).integrations;
 }
 
 export interface WorkspaceCreateResult {
@@ -461,12 +516,12 @@ export interface WorkspaceCreateResult {
 }
 
 export async function workspaceCreate(
-  options: { cwd?: string; label?: string; env?: Record<string, string> },
+  options: { cwd?: string; label?: string; env?: Record<string, string>; move?: string },
   socketPath?: string,
 ): Promise<WorkspaceCreateResult> {
   return herdrRpc(
     "workspace.create",
-    { ...(options.cwd === undefined ? {} : { cwd: options.cwd }), ...(options.label === undefined ? {} : { label: options.label }), ...(options.env === undefined ? {} : { env: options.env }), focus: false },
+    { ...(options.cwd === undefined ? {} : { cwd: options.cwd }), ...(options.label === undefined ? {} : { label: options.label }), ...(options.env === undefined ? {} : { env: options.env }), ...moveParam(options.move), focus: false },
     socketPath,
   );
 }
@@ -479,12 +534,12 @@ export interface TabCreateResult {
 
 /** Another tab in an existing workspace. Without `cwd` herdr uses the workspace's folder. */
 export async function tabCreate(
-  options: { workspaceId: string; cwd?: string; label?: string; env?: Record<string, string> },
+  options: { workspaceId: string; cwd?: string; label?: string; env?: Record<string, string>; move?: string },
   socketPath?: string,
 ): Promise<TabCreateResult> {
   return herdrRpc(
     "tab.create",
-    { workspace_id: options.workspaceId, ...(options.cwd === undefined ? {} : { cwd: options.cwd }), ...(options.label === undefined ? {} : { label: options.label }), ...(options.env === undefined ? {} : { env: options.env }), focus: false },
+    { workspace_id: options.workspaceId, ...(options.cwd === undefined ? {} : { cwd: options.cwd }), ...(options.label === undefined ? {} : { label: options.label }), ...(options.env === undefined ? {} : { env: options.env }), ...moveParam(options.move), focus: false },
     socketPath,
   );
 }
@@ -501,13 +556,31 @@ export async function tabMove(tabId: string, insertIndex: number, socketPath?: s
   return herdrRpc("tab.move", { tab_id: tabId, insert_index: insertIndex }, socketPath);
 }
 
-/** Closes the tab and every pane in it; a workspace's last tab takes the workspace with it. */
-export async function tabClose(tabId: string, socketPath?: string): Promise<void> {
-  await herdrRpc("tab.close", { tab_id: tabId }, socketPath);
+/**
+ * The pane leaves for a new tab of another workspace, its process running; herdr gives it a new
+ * ID there and closes the tab (and a workspace) it leaves empty. Focus stays where it is.
+ */
+export async function paneMoveToNewTab(paneId: string, workspaceId: string, label: string | null, socketPath?: string): Promise<{
+  pane: PaneInfo; closed_tab_id?: string | null; closed_workspace_id?: string | null;
+}> {
+  const result = await herdrRpc<{ move_result: { pane: PaneInfo; closed_tab_id?: string | null; closed_workspace_id?: string | null } }>("pane.move", {
+    pane_id: paneId, destination: { type: "new_tab", workspace_id: workspaceId, label }, focus: false,
+  }, socketPath);
+  return result.move_result;
 }
 
+/** Closes the tab and every pane in it; a workspace's last tab takes the workspace with it. */
+export async function tabClose(tabId: string, socketPath?: string): Promise<void> {
+  await queueHerdrFocus(socketPath, (socket) => herdrRpc("tab.close", { tab_id: tabId }, socket));
+}
+
+/**
+ * `program`: what the pane's shell runs in place of the agent's command name, the herdr-core adapter's only
+ * (the Command Code executable or a Codex launcher Ovis wrote); herdr itself takes none. `agentProgram`: the agent's own
+ * file, run with its args, the adapter's only too (one only an alias of the user's shell names, agent-launch.ts).
+ */
 export async function agentStart(
-  options: { name: string; kind: string; paneId: string; args?: string[]; timeoutMs?: number },
+  options: { name: string; kind: string; paneId: string; args?: string[]; timeoutMs?: number; program?: string; agentProgram?: string; toolDoor?: { socket: string; tokenFile: string }; browserDoor?: { url: string; tokenFile: string } },
   socketPath?: string,
 ): Promise<unknown> {
   return herdrRpc(
@@ -518,6 +591,11 @@ export async function agentStart(
       pane_id: options.paneId,
       ...(options.args === undefined ? {} : { args: options.args }),
       ...(options.timeoutMs === undefined ? {} : { timeout_ms: options.timeoutMs }),
+      // a field of the herdr-core adapter's own, outside herdr's schema
+      ...(options.program === undefined ? {} : { program: options.program } as unknown as Partial<AgentStartParams>),
+      ...(options.agentProgram === undefined ? {} : { agent_program: options.agentProgram } as unknown as Partial<AgentStartParams>),
+      ...(options.toolDoor ? { ovis_agent_socket: options.toolDoor.socket, ovis_agent_token_file: options.toolDoor.tokenFile } : {}),
+      ...(options.browserDoor ? { ovis_browser_url: options.browserDoor.url, ovis_browser_token_file: options.browserDoor.tokenFile } : {}),
     } satisfies AgentStartParams,
     socketPath,
     options.timeoutMs,
@@ -548,28 +626,24 @@ export async function workspaceMove(workspaceId: string, insertIndex: number, so
 
 /** closeGroup takes a repository workspace's open worktree workspaces with it; herdr refuses otherwise. */
 export async function workspaceClose(workspaceId: string, socketPath?: string, closeGroup = false): Promise<void> {
-  await herdrRpc("workspace.close", { workspace_id: workspaceId, ...(closeGroup ? { close_group: true } : {}) }, socketPath);
+  await queueHerdrFocus(socketPath, (socket) => herdrRpc("workspace.close", { workspace_id: workspaceId, ...(closeGroup ? { close_group: true } : {}) }, socket));
 }
 
 /** `git worktree add` or `remove` on a large checkout can take well over the default 10 s. */
 const WORKTREE_GIT_TIMEOUT_MS = 60_000;
 
-/** `git worktree remove` of the workspace's checkout; herdr closes the workspace with it and keeps the branch. */
-export async function worktreeRemove(workspaceId: string, force: boolean, socketPath?: string): Promise<{ type: "worktree_removed"; workspace_id: string; path: string; forced: boolean }> {
-  return herdrRpc("worktree.remove", { workspace_id: workspaceId, force }, socketPath, WORKTREE_GIT_TIMEOUT_MS);
+/**
+ * `git worktree remove` of the workspace's checkout; herdr closes the workspace with it and keeps the branch.
+ * A browser's confirmed checkout goes with worktree.remove (herdr-core refuses another, herdr ignores it); the
+ * screen's, with its core and repository, asks worktree.remove_checked, which a herdr without it refuses
+ * instead of deleting unchecked.
+ */
+export async function worktreeRemove(workspaceId: string, force: boolean, socketPath?: string, expected?: { expected_checkout?: string; expected_git_id?: string } | (WorktreeExpectation & { expected_checkout: string; expected_git_id: string })): Promise<{ type: "worktree_removed"; workspace_id: string; path: string; forced: boolean }> {
+  const method = expected && "expected_core" in expected ? "worktree.remove_checked" : "worktree.remove";
+  return queueHerdrFocus(socketPath, (socket) => herdrRpc(method, { workspace_id: workspaceId, force, ...expected }, socket, WORKTREE_GIT_TIMEOUT_MS));
 }
 
-/** herdr's view of one git checkout: `worktree.list` entries, and what create/open hand back. */
-export interface WorktreeInfo {
-  path: string;
-  branch: string | null;
-  label: string;
-  is_linked_worktree: boolean;
-  is_bare: boolean;
-  is_detached: boolean;
-  is_prunable: boolean;
-  open_workspace_id: string | null;
-}
+interface WorktreeExpectation { readonly expected_core: string; readonly expected_repo: string }
 
 export interface WorktreeSourceInfo {
   repo_key: string;
@@ -589,18 +663,18 @@ export interface WorktreeOpenResult {
   already_open?: boolean;
 }
 
-/** A git worktree of the workspace's repository, opened as a new workspace grouped with it. */
 export async function worktreeCreate(
-  options: { workspaceId: string; branch: string; base?: string; label?: string; path?: string },
+  options: { workspaceId: string; branch: string; base?: string; label?: string; path?: string; expected?: WorktreeExpectation },
   socketPath?: string,
 ): Promise<WorktreeOpenResult> {
-  return herdrRpc("worktree.create", {
+  return herdrRpc(options.expected ? "worktree.create_checked" : "worktree.create", {
     workspace_id: options.workspaceId,
     branch: options.branch,
     ...(options.base === undefined ? {} : { base: options.base }),
     ...(options.label === undefined ? {} : { label: options.label }),
     ...(options.path === undefined ? {} : { path: options.path }),
     focus: false,
+    ...options.expected,
   }, socketPath, WORKTREE_GIT_TIMEOUT_MS);
 }
 
@@ -627,7 +701,6 @@ export interface PaneReadOptions {
   format?: ReadFormat;
   lines?: number;
   stripAnsi?: boolean;
-  /** how long the answer is waited for; herdrRpc's default otherwise */
   timeoutMs?: number;
 }
 
@@ -647,13 +720,11 @@ export async function paneRead(options: PaneReadOptions, socketPath?: string): P
 /** A cell in a pane's whole history: rows count from the top of the scrollback. */
 export interface PaneTextPoint { row: number; col: number }
 
-/** Where the pane's viewport sits in its scrollback; null when herdr reports none. */
-export async function paneScrollInfo(paneId: string, socketPath?: string): Promise<PaneScrollInfo | null> {
-  const pane = await paneGet(paneId, socketPath);
+export async function paneScrollInfo(paneId: string, socketPath?: string, timeoutMs?: number): Promise<PaneScrollInfo | null> {
+  const pane = await paneGet(paneId, socketPath, timeoutMs);
   return pane.scroll ?? null;
 }
 
-/** Where a screen read starts in the pane's history: rows scrolled off above it, counted by herdr. */
 export function viewportTop(scroll: { max_offset_from_bottom: number; offset_from_bottom: number } | null | undefined): number | undefined {
   return scroll ? scroll.max_offset_from_bottom - scroll.offset_from_bottom : undefined;
 }
@@ -732,7 +803,6 @@ export async function paneSelectionRead(paneId: string, anchor: PaneTextPoint, c
   return result.text;
 }
 
-/** What herdr knows of the processes in a pane's terminal (`pane.process_info`). */
 export type ProcessInfo = PaneProcessInfo;
 
 /**
@@ -740,16 +810,24 @@ export type ProcessInfo = PaneProcessInfo;
  * `pane_id`: given `target`, herdr silently answers for the focused pane. Rejects as herdrRpc does.
  */
 export async function paneProcessInfo(paneId: string, socketPath?: string): Promise<ProcessInfo | undefined> {
-  return (await herdrRpc("pane.process_info", { pane_id: paneId }, socketPath)).process_info;
+  const askedAt = Date.now();
+  const info = (await herdrRpc("pane.process_info", { pane_id: paneId }, socketPath)).process_info;
+  if (info) processInfoAsks.set(info, askedAt);
+  return info;
 }
 
-/** The agent herdr tracks in a pane (`agent.get`), including the session it reported. */
+const processInfoAsks = new WeakMap<ProcessInfo, number>();
+
+export function processInfoAskedAt(info: ProcessInfo): number | undefined {
+  return processInfoAsks.get(info);
+}
+
 export async function agentGet(paneId: string, socketPath?: string): Promise<AgentInfo> {
   return (await herdrRpc("agent.get", { target: paneId }, socketPath)).agent;
 }
 
-export async function paneSendText(paneId: string, text: string, socketPath?: string, guard?: () => boolean): Promise<void> {
-  await herdrRpc("pane.send_text", { pane_id: paneId, text }, socketPath, undefined, guard);
+export async function paneSendText(paneId: string, text: string, socketPath?: string, guard?: () => boolean, confirm?: () => Promise<boolean>): Promise<void> {
+  await herdrRpc("pane.send_text", { pane_id: paneId, text }, socketPath, undefined, guard, confirm);
 }
 
 /**
@@ -759,20 +837,38 @@ export async function paneSendText(paneId: string, text: string, socketPath?: st
  * `guard`, when given, is asked once connected, right before the prompt is written (herdrRpc).
  */
 export async function agentPrompt(target: string, text: string, socketPath?: string, guard?: () => boolean): Promise<void> {
-  await herdrRpc("agent.prompt", { target, text }, socketPath, undefined, guard);
+  await herdrRpc("agent.prompt", { target, text }, socketPath, PROMPT_TIMEOUT_MS, guard);
 }
 
-export async function paneSendKeys(paneId: string, keys: string[], socketPath?: string, guard?: () => boolean): Promise<void> {
-  await herdrRpc("pane.send_keys", { pane_id: paneId, keys }, socketPath, undefined, guard);
+export async function paneSendKeys(paneId: string, keys: string[], socketPath?: string, guard?: () => boolean, confirm?: () => Promise<boolean>): Promise<void> {
+  await herdrRpc("pane.send_keys", { pane_id: paneId, keys }, socketPath, undefined, guard, confirm);
 }
 
 export async function paneClose(paneId: string, socketPath?: string): Promise<void> {
-  await herdrRpc("pane.close", { pane_id: paneId }, socketPath);
+  await queueHerdrFocus(socketPath, (socket) => herdrRpc("pane.close", { pane_id: paneId }, socket));
+}
+
+const focusQueues = new Map<string, Promise<void>>();
+
+function queueHerdrFocus<T>(socketPath: string | undefined, action: (socket: string) => Promise<T>): Promise<T> {
+  const socket = socketAddress(socketPath ?? herdrSocketPath());
+  const pending = (focusQueues.get(socket) ?? Promise.resolve()).then(() => action(socket));
+  const settled = pending.then(() => {}, () => {});
+  focusQueues.set(socket, settled);
+  void settled.then(() => { if (focusQueues.get(socket) === settled) focusQueues.delete(socket); });
+  return pending;
 }
 
 /** Focuses this exact pane, its tab and workspace, as a click in herdr's TUI does. */
 export async function paneFocus(paneId: string, socketPath?: string): Promise<void> {
-  await herdrRpc("pane.focus", { pane_id: paneId }, socketPath);
+  await queueHerdrFocus(socketPath, (socket) => herdrRpc("pane.focus", { pane_id: paneId }, socket));
+}
+
+const moveParam = (move: string | undefined): Record<string, string> => move === undefined ? {} : { move };
+
+export async function paneSplitForMove(paneId: string, direction: SplitPaneDirection, options: { cwd?: string; move: string }, socketPath: string): Promise<PaneInfo> {
+  const result = await herdrRpc<{ pane: PaneInfo }>("pane.split", { target_pane_id: paneId, direction, focus: false, ...(options.cwd === undefined ? {} : { cwd: options.cwd }), ...moveParam(options.move) }, socketPath);
+  return result.pane;
 }
 
 /**
@@ -780,11 +876,10 @@ export async function paneFocus(paneId: string, socketPath?: string): Promise<vo
  * herdr's focus stays where it is unless `focus` asks for the new pane, as its --focus does.
  */
 export async function paneSplit(paneId: string, direction: SplitPaneDirection, focus: boolean, socketPath?: string): Promise<PaneInfo> {
-  const result = await herdrRpc<{ pane: PaneInfo }>("pane.split", { target_pane_id: paneId, direction, focus }, socketPath);
+  const result = await queueHerdrFocus(socketPath, (socket) => herdrRpc<{ pane: PaneInfo }>("pane.split", { target_pane_id: paneId, direction, focus }, socket));
   return result.pane;
 }
 
-/** How herdr answers a layout change: whether anything moved, why not, and the tab's layout after it. */
 export interface PaneLayoutOutcome {
   changed: boolean;
   reason: string | null;
@@ -794,20 +889,194 @@ export interface PaneLayoutOutcome {
 
 /** herdr's prefix+z: the tab shows the pane alone (and focuses it), or every pane again. */
 export async function paneZoom(paneId: string, mode: "toggle" | "on" | "off", socketPath?: string): Promise<PaneLayoutOutcome & { zoomed: boolean }> {
-  const result = await herdrRpc<{ zoom: PaneLayoutOutcome & { zoomed: boolean; reason?: string | null } }>("pane.zoom", { pane_id: paneId, mode }, socketPath);
+  const result = await queueHerdrFocus(socketPath, (socket) => herdrRpc<{ zoom: PaneLayoutOutcome & { zoomed: boolean; reason?: string | null } }>("pane.zoom", { pane_id: paneId, mode }, socket));
   return { ...result.zoom, reason: result.zoom.reason ?? null };
 }
 
 /** herdr's prefix+shift+hjkl: the pane and its neighbour on that side change places; no_neighbor when it has none. */
 export async function paneSwap(paneId: string, direction: PaneDirection, socketPath?: string): Promise<PaneLayoutOutcome & { target_pane_id: string | null }> {
-  const result = await herdrRpc<{ swap: PaneLayoutOutcome & { target_pane_id?: string | null; reason?: string | null } }>("pane.swap", { pane_id: paneId, direction }, socketPath);
-  return { ...result.swap, reason: result.swap.reason ?? null, target_pane_id: result.swap.target_pane_id ?? null };
+  return queueHerdrFocus(socketPath, async (socket) => {
+    const result = await herdrRpc<{ swap: PaneLayoutOutcome & { target_pane_id?: string | null; reason?: string | null } }>("pane.swap", { pane_id: paneId, direction }, socket);
+    return { ...result.swap, reason: result.swap.reason ?? null, target_pane_id: result.swap.target_pane_id ?? null };
+  });
 }
 
-/** Explicit swaps use source_pane_id, not the directional form's pane_id (herdr's PaneSwapParams). */
 export async function paneSwapWith(paneId: string, targetPaneId: string, socketPath?: string): Promise<PaneLayoutOutcome & { target_pane_id: string | null }> {
-  const result = await herdrRpc<{ swap: PaneLayoutOutcome & { target_pane_id?: string | null; reason?: string | null } }>("pane.swap", { source_pane_id: paneId, target_pane_id: targetPaneId }, socketPath);
-  return { ...result.swap, reason: result.swap.reason ?? null, target_pane_id: result.swap.target_pane_id ?? null };
+  return queueHerdrFocus(socketPath, async (socket) => {
+    const focusedPaneId = (await sessionSnapshot(socket)).focused_pane_id;
+    // Explicit swaps use source_pane_id, not the directional form's pane_id (PaneSwapParams).
+    const result = await herdrRpc<{ swap: PaneLayoutOutcome & { target_pane_id?: string | null; reason?: string | null } }>("pane.swap", { source_pane_id: paneId, target_pane_id: targetPaneId }, socket);
+    if (result.swap.changed && focusedPaneId && focusedPaneId !== paneId) {
+      try {
+        if ((await sessionSnapshot(socket)).focused_pane_id === paneId) {
+          // Already inside the focus queue: do not enqueue recursively.
+          await herdrRpc("pane.focus", { pane_id: focusedPaneId }, socket);
+        }
+      } catch (error) {
+        // The layout is already committed. A failed restore must not invite a swap-back retry.
+        console.warn("pane swap focus restore failed", error);
+      }
+    }
+    return { ...result.swap, reason: result.swap.reason ?? null, target_pane_id: result.swap.target_pane_id ?? null };
+  });
+}
+
+/**
+ * The panes of a tab whose focused pane `paneMoveBeside` takes out and back in: herdr hands one of
+ * them its focus for a moment (a pane_focused event, measured on 0.9.5) that the user never gave.
+ */
+interface PassingFocus { moved: Set<string>; siblings: Set<string> }
+const passingFocus = new Set<PassingFocus>();
+const PASSING_FOCUS_MS = 5_000;
+
+export function focusFromMove(paneId: string): boolean {
+  let held = false;
+  for (const hold of passingFocus) {
+    if (hold.siblings.has(paneId)) held = true;
+    else if (hold.moved.has(paneId)) passingFocus.delete(hold);
+  }
+  return held;
+}
+
+/**
+ * The pane leaves its place for `side` of another pane, of its own tab or another one, its terminal
+ * running. herdr moves a pane into another tab in one call, right of or below its target (from another
+ * workspace with a new ID there), and closes a tab or workspace the pane leaves empty. herdr 0.9.5 moves
+ * a pane into a tab only from another one (`same_tab` otherwise): within its tab the pane first goes to
+ * a tab of its own in its workspace, which herdr closes again once the pane is back beside the target,
+ * and keeps its ID. A swap then puts it left of or above the target. A herdr that moves within a tab,
+ * and herdr-core, take the first call. A pane herdr will not move
+ * out of its tab (a zoomed tab, say) moves nothing, `changed: false`. A pane herdr will not
+ * bring back beside its target goes back beside another pane of its tab, and the error says so, or
+ * says where it waits. A swap herdr refuses, or that fails, leaves it moved, right of or below the
+ * target: `reason` says why. Queued with the other focus writers: herdr's focus, which a focused
+ * pane moved out or a swap takes, goes back where it was, unless something else took it meanwhile.
+ */
+export async function paneMoveBeside(paneId: string, targetPaneId: string, side: PaneDirection, socketPath?: string): Promise<{ changed: boolean; reason: string | null }> {
+  return queueHerdrFocus(socketPath, async (socket) => {
+    const before = await sessionSnapshot(socket);
+    const pane = before.panes.find((candidate) => candidate.pane_id === paneId);
+    const target = before.panes.find((candidate) => candidate.pane_id === targetPaneId);
+    if (!pane || !target) throw new HerdrError("pane_not_found", `pane ${pane ? targetPaneId : paneId} not found`);
+    if (paneId === targetPaneId) return { changed: false, reason: "same_pane" };
+    type Moved = { changed?: boolean; reason?: string | null; pane: PaneInfo; source_layout?: { focused_pane_id?: string | null } };
+    const move = async (id: string, destination: Record<string, unknown>) =>
+      (await herdrRpc<{ move_result: Moved }>("pane.move", { pane_id: id, destination, focus: false }, socket)).move_result;
+    const into = { type: "tab", tab_id: target.tab_id, target_pane_id: targetPaneId, split: side === "left" || side === "right" ? "right" : "down" };
+    /** herdr's focus back on `wanted` where the move took it (`took`), never over a choice made meanwhile. */
+    const restore = async (wanted: string | null, took: (at: string | null | undefined) => boolean): Promise<void> => {
+      if (!wanted) return;
+      try {
+        const at = (await sessionSnapshot(socket)).focused_pane_id;
+        // Already inside the focus queue: do not enqueue recursively.
+        if (at !== wanted && took(at)) {
+          await herdrRpc("pane.focus", { pane_id: wanted }, socket);
+          if (hold?.moved.has(wanted)) refocused = true;
+        }
+      } catch (error) {
+        // The layout is already committed, as after a swap.
+        console.warn("pane move focus restore failed", error);
+      }
+    };
+    let left: string | null = null;
+    let hold: PassingFocus | null = null;
+    let refocused = false;
+    const inTab = (now: { panes: PaneInfo[] } | null, out: string) => now?.panes.some((candidate) => candidate.pane_id === out && candidate.tab_id === target.tab_id) === true;
+    const strayed = async (out: string, why: HerdrError): Promise<never> => {
+      const now = await sessionSnapshot(socket).catch(() => null);
+      // a move herdr made without its answer arriving may have brought it back already
+      let back = inTab(now, out);
+      const panes = back ? [] : (now?.panes ?? []).filter((candidate) => candidate.tab_id === target.tab_id && candidate.pane_id !== out);
+      for (const beside of [...panes.filter((candidate) => candidate.pane_id === targetPaneId), ...panes.filter((candidate) => candidate.pane_id !== targetPaneId)]) {
+        back = await move(out, { type: "tab", tab_id: target.tab_id, target_pane_id: beside.pane_id, split: "right" }).then((home) => home.changed !== false, () => false);
+        if (back) break;
+      }
+      let read = now;
+      if (!back && panes.length > 0) {
+        read = await sessionSnapshot(socket).catch(() => null);
+        back = inTab(read, out);
+      }
+      if (!back) {
+        throw new HerdrError(why.code, `pane ${out} ${read === null ? "may wait" : "waits"} in a tab of its own: ${why.message}`, why.fromReply, why.failedCall === true,
+          read === null ? "The pane was not moved and may be in a tab of its own" : "The pane was not moved and is in a tab of its own");
+      }
+      if (left !== null) await restore(out, (at) => at === left);
+      throw new HerdrError(why.code, `pane ${out} went back into its tab: ${why.message}`, why.fromReply, why.failedCall === true, "The pane was not moved and is back in its tab");
+    };
+    const failed = (error: unknown) => error instanceof HerdrError ? error : new HerdrError("pane_not_moved", error instanceof Error ? error.message : String(error), false, true);
+    try {
+      let moved = await move(paneId, into);
+      if (moved.changed === false && moved.reason === "same_tab") {
+        // herdr moves no pane out of a zoomed tab (its PaneMoveReason zoomed_tab)
+        if (before.layouts.find((layout) => layout.tab_id === target.tab_id)?.zoomed) return { changed: false, reason: "zoomed_tab" };
+        if (before.focused_pane_id === paneId) {
+          hold = { moved: new Set([paneId]), siblings: new Set(before.panes.filter((candidate) => candidate.tab_id === target.tab_id && candidate.pane_id !== paneId).map((candidate) => candidate.pane_id)) };
+          passingFocus.add(hold);
+        }
+        let passing: Moved;
+        try {
+          passing = await move(paneId, { type: "new_tab", workspace_id: pane.workspace_id });
+        } catch (error) {
+          // herdr may have moved it before its answer was lost: then it comes back as from a refusal
+          const now = await sessionSnapshot(socket).catch(() => null);
+          const out = now?.panes.find((candidate) => candidate.pane_id === paneId && candidate.tab_id !== target.tab_id);
+          if (!out) throw error;
+          const at = now?.panes.find((candidate) => candidate.pane_id === now.focused_pane_id);
+          if (before.focused_pane_id === paneId && at?.tab_id === target.tab_id) left = at.pane_id;
+          hold?.moved.add(out.pane_id);
+          // awaited, or the finally below would end the hold while the pane is still on its way back
+          return await strayed(out.pane_id, failed(error));
+        }
+        if (passing.changed === false) return { changed: false, reason: passing.reason ?? null };
+        const out = passing.pane.pane_id;
+        hold?.moved.add(out);
+        if (before.focused_pane_id === paneId) left = passing.source_layout?.focused_pane_id ?? null;
+        try {
+          moved = await move(out, into);
+        } catch (error) {
+          return await strayed(out, failed(error));
+        }
+        if (moved.changed === false) return await strayed(out, new HerdrError("pane_not_moved", `herdr answered ${moved.reason ?? "unchanged"}`, false, true));
+      }
+      if (moved.changed === false) return { changed: false, reason: moved.reason ?? null };
+      const id = moved.pane.pane_id;
+      if (side === "left" || side === "up") {
+        // the focus just before the swap is the one kept, the move's own taken back to the moved pane;
+        // without it the swap would take herdr's focus with nothing to give back, so the pane stays put,
+        // its focus given back as after a move right or down
+        const focused = await sessionSnapshot(socket).then((now) => now.focused_pane_id ?? null, (error: unknown) => failed(error));
+        if (focused instanceof HerdrError) {
+          if (left !== null) await restore(id, (at) => at === left);
+          return { changed: true, reason: focused.code };
+        }
+        const kept = left !== null && focused === left ? id : focused;
+        // the move is committed whatever the swap does: a swap that fails leaves the pane right of or
+        // below its target, and one whose answer is lost is read from the layout
+        const swap = await herdrRpc<{ swap: { changed: boolean; reason?: string | null } }>("pane.swap", { source_pane_id: id, target_pane_id: targetPaneId }, socket)
+          .then((answer) => answer.swap, async (error: unknown) => {
+            const layout = await sessionSnapshot(socket).then((now) => now.layouts.find((candidate) => candidate.tab_id === target.tab_id), () => undefined);
+            const rect = (pane: string) => layout?.panes.find((candidate) => candidate.pane_id === pane)?.rect;
+            const [mine, theirs] = [rect(id), rect(targetPaneId)];
+            const first = mine !== undefined && theirs !== undefined && (side === "left" ? mine.x < theirs.x : mine.y < theirs.y);
+            return first ? { changed: true, reason: null } : { changed: false, reason: failed(error).code };
+          });
+        // an explicit swap focuses its source, the moved pane
+        if (swap.changed && hold !== null) {
+          hold.moved.add(id);
+          refocused = true;
+        }
+        await restore(kept, (at) => at === id || (left !== null && at === left));
+        if (!swap.changed) return { changed: true, reason: swap.reason ?? "unchanged" };
+      } else if (left !== null) await restore(id, (at) => at === left);
+      return { changed: true, reason: null };
+    } finally {
+      const ended = hold;
+      if (ended !== null) {
+        if (!refocused) passingFocus.delete(ended);
+        else setTimeout(() => passingFocus.delete(ended), PASSING_FOCUS_MS).unref();
+      }
+    }
+  });
 }
 
 /** A split's absolute ratio: [] is the root, false descends first, true descends second. */
@@ -827,7 +1096,6 @@ export async function paneResize(paneId: string, direction: PaneDirection, amoun
   return { ...result.resize, reason: result.resize.reason ?? null };
 }
 
-/** Clears the pane's terminal screen, as herdr's own `pane clear` does. */
 export async function paneClear(paneId: string, socketPath?: string): Promise<void> {
   await herdrRpc("pane.clear", { pane_id: paneId }, socketPath);
 }
@@ -863,13 +1131,14 @@ export function subscribeEvents(
   handlers: SubscribeHandlers,
   socketPath: string = herdrSocketPath(),
 ): Subscription {
+  if (rpcCounts) rpcCounts.set("events.subscribe", (rpcCounts.get("events.subscribe") ?? 0) + 1);
   let closed = false;
   let socket: { end: () => void } | null = null;
   let started = false;
   const id = nextId();
 
   // A frame that breaks the protocol ends this subscription, reported once as `bad_frame` and
-  // then closed; it is no proof that herdr stopped. The subscriber decides whether to reopen.
+  // then closed; it is no proof that herdr stopped.
   const invalid = (reason: string, bytes: number) => {
     if (closed) return;
     closed = true;
@@ -881,14 +1150,12 @@ export function subscribeEvents(
       try {
         socket?.end();
       } catch {
-        /* already gone */
       }
       handlers.onClose?.();
     }
   };
 
   const onData = makeLineReader(LINE_BYTES, (line, bytes) => {
-    // closed by the caller: frames still buffered belong to a subscription it replaced
     if (closed) return;
     let frame: unknown;
     try {
@@ -904,7 +1171,7 @@ export function subscribeEvents(
     if (!started || (!isEvent && isRecord(frame) && Object.hasOwn(frame, "error"))) {
       const reply = readReply(frame, id);
       if (typeof reply === "string") invalid(reply, bytes);
-      else if ("error" in reply) handlers.onError?.(new HerdrError(reply.error.code, reply.error.message));
+      else if ("error" in reply) handlers.onError?.(new HerdrError(reply.error.code, reply.error.message, true));
       else if (started || !isRecord(reply.result) || reply.result["type"] !== "subscription_started") invalid("unexpected acknowledgement", bytes);
       else {
         started = true;
@@ -919,16 +1186,12 @@ export function subscribeEvents(
     }
     handlers.onEvent(frame as EventFrame);
   }, (bytes) => invalid(`over the ${LINE_BYTES}-byte line limit`, bytes));
-  const request = makeLineWriter();
 
   Bun.connect({
     unix: socketAddress(socketPath),
     socket: {
       data(_sock, chunk) {
         onData(chunk);
-      },
-      drain(sock) {
-        request.drain(sock);
       },
       error(_sock, err) {
         if (!closed) handlers.onError?.(new HerdrError("socket_error", err?.message ?? "herdr socket error"));
@@ -947,11 +1210,10 @@ export function subscribeEvents(
         try {
           sock.end();
         } catch {
-          /* already gone */
         }
         return;
       }
-      request.write(sock, `${JSON.stringify({ id, method: "events.subscribe", params: { subscriptions } })}\n`);
+      sock.write(`${JSON.stringify({ id, method: "events.subscribe", params: { subscriptions } })}\n`);
     })
     .catch((err: Error) => {
       handlers.onError?.(new HerdrError("connect_failed", err.message));
@@ -971,7 +1233,6 @@ export function subscribeEvents(
       try {
         socket?.end();
       } catch {
-        /* already gone */
       }
     },
   };

@@ -12,8 +12,9 @@
  * helpers for that cookie live here too), and index.ts warns when a public bind address is
  * combined with neither.
  */
-
 import { timingSafeEqual } from "node:crypto";
+import type { AccessRefusal } from "../shared/access.ts";
+import { WINDOW_SECRET_HEADER } from "../shared/machines.ts";
 
 import { isLoopbackAddress } from "./access.ts";
 import { PAGE_MEDIA_ROUTE } from "./file-view.ts";
@@ -43,7 +44,7 @@ function clearCookie(name: string): string {
 /** Set with a fresh credential, so the browser stops sending the old name beside the new one. */
 export const CLEAR_LEGACY_TOKEN_COOKIE = clearCookie(LEGACY_TOKEN_COOKIE);
 export const CLEAR_LEGACY_DEVICE_COOKIE = clearCookie(LEGACY_DEVICE_COOKIE);
-const COOKIE_MAX_AGE_SECONDS = 31536000;
+export const COOKIE_MAX_AGE_SECONDS = 31536000;
 
 /**
  * Guessing budgets, per client address. A token is meant to be a long random string, but an
@@ -60,10 +61,10 @@ const COOKIE_MAX_AGE_SECONDS = 31536000;
 const AUTH_FAILURE_BUDGET = 5;
 const AUTH_BACKOFF_MS = 1_000;
 const AUTH_BACKOFF_MAX_MS = 60_000;
-/** addresses remembered; past the cap the ones whose wait is over are dropped first */
 export const AUTH_CLIENTS_MAX = 1024;
 const authAttempts = new Map<string, { failures: number; until: number }>();
 const BEARER_PREFIX = "bearer ";
+const DEVICE_PREFIX = "device ";
 const encoder = new TextEncoder();
 
 /** Malformed pairs are skipped: a junk cookie from another app must not deny the user. */
@@ -91,11 +92,28 @@ function matches(candidate: string, token: string): boolean {
   return left.length === right.length && timingSafeEqual(left, right);
 }
 
+/** The request carries the secret the desktop app started this server with (shared/machines.ts WINDOW_SECRET_ENV); never without one. */
+export function windowSecretMatches(request: Request, secret: string): boolean {
+  const presented = request.headers.get(WINDOW_SECRET_HEADER);
+  return secret !== "" && presented !== null && matches(presented, secret);
+}
+
 export function isAuthenticated(request: Request, token: string): boolean {
   if (token === "") return true;
   const cookie = tokenCookie(parseCookies(request.headers.get("cookie")));
   if (cookie !== undefined && matches(cookie, token)) return true;
   return bearerMatches(request, token);
+}
+
+/**
+ * A paired device's own token sent as `Authorization: Device <token>`, in place of its cookie: a
+ * script that paired for its token in JSON (#2744). Matched exactly as the cookie is, so the same
+ * role, last-seen and revocation hold; it is never the shared token.
+ */
+export function deviceAuthorizationValue(request: Request): string | undefined {
+  const authorization = request.headers.get("authorization") ?? "";
+  if (authorization.slice(0, DEVICE_PREFIX.length).toLowerCase() !== DEVICE_PREFIX) return undefined;
+  return authorization.slice(DEVICE_PREFIX.length) || undefined;
 }
 
 /** The token came in an `Authorization` header: a proxy or a script sends it with every request, so signing out cannot take it away. */
@@ -116,8 +134,11 @@ export function requiresAuth(pathname: string): boolean {
   return pathname !== "/api/health" && pathname !== "/api/auth" && pathname !== "/api/devices/pair";
 }
 
-export function unauthorizedJson(reason: "other_user" | "pairing_required" | "token_required" = "token_required"): Response {
+/** `why`: with `strict`, what this PC cannot read, said to its own window alone (it may name a folder of this PC). */
+export function unauthorizedJson(reason: AccessRefusal = "token_required", why?: string | null): Response {
   if (reason === "other_user") return jsonResponse({ error: { code: "other_user", message: "this PC belongs to another Tailscale user" } }, 403);
+  if (reason === "locked") return jsonResponse({ error: { code: "locked", message: "This PC is locked: only devices approved on its own screen can open it" } }, 403);
+  if (reason === "strict") return jsonResponse({ error: { code: "strict", message: "This PC cannot read its safety log: open it on its own screen, or run ovis recover there", ...(why ? { reason: why } : {}) } }, 403);
   return jsonResponse({ error: { code: "unauthorized", message: reason === "pairing_required" ? "pair this device, or use the token" : "token required" } }, 401);
 }
 
@@ -134,6 +155,9 @@ function sessionCookie(token: string, secure: boolean): string {
 export function deviceCookie(token: string, secure: boolean): string {
   return `${DEVICE_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${COOKIE_MAX_AGE_SECONDS}${secure ? "; Secure" : ""}`;
 }
+
+/** The Set-Cookie that drops a browser's device cookie: signing out, or revoking every device (its own included). */
+export const DEVICE_COOKIE_CLEARED = clearCookie(DEVICE_COOKIE);
 
 export function noContent(...setCookies: string[]): Response {
   const headers = new Headers();
@@ -282,7 +306,6 @@ function recordAuthFailure(client: string, budget: number): void {
   const wait = failures < budget ? 0 : Math.min(AUTH_BACKOFF_MS * 2 ** (failures - budget), AUTH_BACKOFF_MAX_MS);
   authAttempts.set(client, { failures, until: wait === 0 ? 0 : Date.now() + wait });
   if (authAttempts.size <= AUTH_CLIENTS_MAX) return;
-  // over the cap: an address whose wait is over first, else the oldest
   for (const [address, entry] of authAttempts) {
     if (authAttempts.size <= AUTH_CLIENTS_MAX / 2) return;
     if (entry.until !== 0 && entry.until > Date.now()) continue;
@@ -291,7 +314,6 @@ function recordAuthFailure(client: string, budget: number): void {
   while (authAttempts.size > AUTH_CLIENTS_MAX) authAttempts.delete(authAttempts.keys().next().value!);
 }
 
-/** Forget every address's budget (tests share this module's state). */
 export function forgetAuthAttempts(): void {
   authAttempts.clear();
   sharedFailures.clear();
@@ -304,7 +326,6 @@ export async function handleAuthRequest(request: Request, token: string, client:
     return noContent(clearCookie(TOKEN_COOKIE), clearCookie(DEVICE_COOKIE), CLEAR_LEGACY_TOKEN_COOKIE, CLEAR_LEGACY_DEVICE_COOKIE);
   }
   if (request.method !== "POST") return badRequest("method_not_allowed", "use POST or DELETE");
-  // Gate off: answering 204 without a cookie lets one client flow work either way.
   if (token === "") return noContent();
   const wait = waitLeft("sign-in", client);
   if (wait > 0) return tooManyAttempts(wait);

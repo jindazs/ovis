@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 
 import type { CommandOutcome, ConversationTurn } from "../../shared/protocol.ts";
 import { translate } from "./i18n.ts";
-import { noteCatalogChanges, outcomeChip, outcomeCommand, outcomeLabel, outcomeNote, outcomeResultText, outcomeRows } from "./outcomeChip.ts";
+import { afterMove, moveCommand, noteCatalogChanges, outcomeChip, outcomeCommand, outcomeLabel, outcomeNote, outcomeResultText, outcomeRows } from "./outcomeChip.ts";
 
 const en = (key: string, vars?: Record<string, string | number>): string => translate("en", key, vars);
 
@@ -80,6 +80,62 @@ describe("noteCatalogChanges", () => {
   });
 });
 
+describe("afterMove", () => {
+  const sent = (id: string, text: string, second: number) => outcome({ id, text, created_at: `2026-10-20T10:00:${String(second).padStart(2, "0")}.000Z` });
+  const compact = sent("compact", "/compact", 1), clear = sent("clear", "/clear", 3), after = sent("after", "/context", 4);
+  const ids = (outcomes: readonly CommandOutcome[]) => outcomes.map((shown) => shown.id);
+  const shown = (lists: readonly (readonly CommandOutcome[])[], held: readonly CommandOutcome[], options: { entered?: string[]; turns?: ConversationTurn[]; seenAt?: string } = {}) => {
+    const move = { held, entered: new Set(options.entered ?? []), seenAt: Date.parse(options.seenAt ?? "2026-10-20T10:00:05.000Z") };
+    let made: CommandOutcome | null = null;
+    return [held, ...lists].map((outcomes) => {
+      made ??= moveCommand(outcomes, move);
+      return ids(afterMove(outcomes, move, made, options.turns ?? []));
+    });
+  };
+
+  test("in the list held at the move, leaves out the sends before its newest /clear, /new or /resume, and all of them with none", () => {
+    expect(shown([], [after, clear, compact])).toEqual([["after", "clear"]]);
+    expect(shown([], [compact, sent("new", "/new", 2), clear])).toEqual([["clear"]]);
+    expect(shown([], [compact, sent("clearly", "/clearly", 2)])).toEqual([[]]);
+  });
+
+  test("in a later list, leaves out the sends before the move also when that list brings them first", () => {
+    expect(shown([[compact, clear], [clear, after, sent("resume", "/resume", 6)]], [])).toEqual([[], ["clear"], ["clear", "after", "resume"]]);
+  });
+
+  test("takes the move from a later list that lists it, not from an earlier poll's list without it", () => {
+    const done = { ...compact, state: "result-observed" as const };
+    expect(shown([[done], [done, clear]], [compact]).at(-1)).toEqual(["clear"]);
+  });
+
+  test("does not take a session change sent after the chat saw the move for the move", () => {
+    const btw = sent("btw", "/btw hello", 6), resume = sent("resume", "/resume", 8);
+    expect(shown([[btw], [btw, resume]], [after])).toEqual([[], ["btw"], ["btw", "resume"]]);
+  });
+
+  test("with no move listed (a /clear typed in the terminal), keeps a later list whole: a send to the new conversation shows", () => {
+    const later = [{ ...after, state: "result-observed" as const }];
+    expect(shown([later], [after])).toEqual([[], ["after"]]);
+  });
+
+  test("does not take the session change that brought the chat to the conversation it left for the move out of it", () => {
+    expect(shown([], [clear, after], { entered: ["clear"] })).toEqual([[]]);
+  });
+
+  test("after a /resume back, keeps the earlier sends whose turns are in the conversation it returned to", () => {
+    const context = sent("context", "/context", 1), resume = sent("resume", "/resume", 20);
+    const turns = [user("/context", "2026-10-20T10:00:01.000Z")];
+    expect(shown([[context, resume]], [clear], { turns, entered: ["clear"], seenAt: "2026-10-20T10:00:21.000Z" }).at(-1)).toEqual(["context", "resume"]);
+    expect(shown([], [context, resume], { turns })).toEqual([["context", "resume"]]);
+    expect(shown([[compact, clear]], [], { turns: [] }).at(-1)).toEqual(["clear"]);
+  });
+
+  test("after a /clear, a later identical command typed in the new conversation does not take an old send's chip", () => {
+    const typed = [user("/compact", "2026-10-20T10:00:05.000Z")];
+    expect(shown([[compact, clear]], [], { turns: typed }).at(-1)).toEqual(["clear"]);
+  });
+});
+
 describe("outcomeRows", () => {
   const earlier = [user("hello", "2026-10-20T09:00:00.000Z"), assistant("hi", "2026-10-20T09:00:05.000Z")];
 
@@ -144,7 +200,6 @@ describe("outcomeRows", () => {
       { kind: "turn", index: 0, outcome: null },
       { kind: "turn", index: 1, outcome: null },
     ]);
-    // only the send put back is cancelled: the latest one; an earlier identical send keeps its receipt
     const done = outcome({ id: "done", text: "/compact", created_at: "2026-10-20T10:00:00.000Z", state: "result-observed", evidence: [{ kind: "transcript", at: "2026-10-20T10:00:03.000Z" }] });
     const cancelled = outcome({ id: "cancelled", text: "/compact", created_at: "2026-10-20T10:05:00.000Z" });
     const turns = [...earlier, user("/compact", "2026-10-20T10:00:01.000Z"), assistant("Compacted.", "2026-10-20T10:00:03.000Z")];
@@ -165,6 +220,12 @@ describe("outcomeRows", () => {
     ]);
     expect(outcomeRows([], [old])).toEqual([{ kind: "sent", outcome: old }]);
   });
+
+  test("a bash-mode command sent as `!` takes its chip from the shell turn that records it", () => {
+    const sent = outcome({ text: '! echo "Hello"', created_at: "2026-10-20T10:00:00.000Z" });
+    const shell: ConversationTurn = { role: "user", ts: "2026-10-20T10:00:01.000Z", parts: [{ kind: "shell", command: 'echo "Hello"', stdout: "Hello", stderr: "" }] };
+    expect(outcomeRows([...earlier, shell], [sent]).filter((row) => row.outcome === sent)).toEqual([{ kind: "turn", index: 2, outcome: sent }]);
+  });
 });
 
 describe("outcomeResultText", () => {
@@ -175,7 +236,6 @@ describe("outcomeResultText", () => {
   test("shows a recognized result's text verbatim, line breaks kept, until it is dismissed here", () => {
     expect(outcomeResultText(recognized, false)).toBe(printed);
     expect(outcomeResultText(recognized, true)).toBeNull();
-    // dismissing only flips this view's flag: the outcome itself is untouched, so nothing is sent or changed
     expect(recognized.result_text).toBe(printed);
     expect(outcomeChip(recognized)).toEqual({ state: "result-observed", evidence: "recognized-result", action: null });
   });

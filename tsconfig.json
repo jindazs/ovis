@@ -21,6 +21,7 @@
     ],
     "allowImportingTsExtensions": true,
     "noEmit": true,
+    "disableSourceOfProjectReferenceRedirect": true,
     "resolveJsonModule": true,
     "paths": {
       "@shared/*": [
@@ -28,12 +29,16 @@
       ]
     }
   },
+  "references": [{ "path": "./shared/vendor/paseo-e2ee" }],
+  "exclude": ["shared/vendor/**"],
   "include": [
     "src",
     "server",
     "shared",
     "telemetry",
     "push-relay",
-    "vite.config.ts"
+    "relay",
+    "vite.config.ts",
+    "tui/emulator/wasm.d.ts"
   ]
 }

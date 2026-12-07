@@ -727,7 +727,7 @@ export function kanbanDeps(options: { queueFirstMessage: KanbanDeps["queueFirstM
     paneTail: async (paneId) => (await paneRead({ paneId, source: "recent", lines: 40 })).text,
     usageReport: options.usageReport,
     now: Date.now,
-    // fixed wait: the gap between polls of an agent coming up (bounded by READY_DEADLINE_MS), and after leaving a menu
-    sleep: (ms) => Bun.sleep(ms),
+    // The delay between promptWhenReady retries, bounded by READY_DEADLINE_MS.
+    sleep: Bun.sleep,
   };
 }

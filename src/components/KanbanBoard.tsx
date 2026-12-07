@@ -1,3 +1,4 @@
+import { ExternalLink } from "../lib/externalLink.ts";
 /**
  * The work board: ideas parked as cards, started as a git worktree of a project with an agent that
  * gets the card as its first message, a place for finished work, and a close that commits the
@@ -9,7 +10,7 @@
  */
 import { useEffect, useId, useMemo, useRef, useState, type ClipboardEvent, type FormEvent } from "react";
 import { createPortal } from "react-dom";
-import { Check, CircleAlert, ExternalLink, ImagePlus, Pencil, Play, Plus, RotateCcw, Trash2, X } from "lucide-react";
+import { Check, CircleAlert, ExternalLink as ExternalLinkGlyph, ImagePlus, Pencil, Play, Plus, RotateCcw, Trash2, X } from "lucide-react";
 
 import "./KanbanBoard.css";
 import { KanbanDashboard } from "./KanbanDashboard.tsx";
@@ -256,9 +257,9 @@ function Card({ card, snapshot, projects, onReload, onOpenPane, onConfirm }: Car
         <ul className="kanban-images" aria-label={t("Images")}>
           {card.images.map((image, index) => (
             <li key={image.name}>
-              <a className="kanban-thumb" href={kanbanImageUrl(card.id, image.name)} target="_blank" rel="noopener noreferrer" aria-label={t("Image {n}", { n: index + 1 })}>
+              <ExternalLink kind="ovis" className="kanban-thumb" href={kanbanImageUrl(card.id, image.name)} aria-label={t("Image {n}", { n: index + 1 })}>
                 <img src={kanbanImageUrl(card.id, image.name)} alt="" loading="lazy" decoding="async" />
-              </a>
+              </ExternalLink>
             </li>
           ))}
         </ul>
@@ -280,7 +281,7 @@ function Card({ card, snapshot, projects, onReload, onOpenPane, onConfirm }: Car
         )}
         {(card.column === "active" || card.column === "done") && (
           <>
-            {paneOpen && <button type="button" className="btn" onClick={() => onOpenPane(card.pane_id as string)}><ExternalLink aria-hidden="true" />{t("Open pane")}</button>}
+            {paneOpen && <button type="button" className="btn" onClick={() => onOpenPane(card.pane_id as string)}><ExternalLinkGlyph aria-hidden="true" />{t("Open pane")}</button>}
             {card.column === "active"
               ? <button type="button" className="btn" disabled={pending} onClick={() => void run(() => kanbanAction("update", { id: card.id, column: "done" }))}><Check aria-hidden="true" />{t("Move to done")}</button>
               : <button type="button" className="icon-button" aria-label={t("Back to work")} title={t("Back to work")} disabled={pending} onClick={() => void run(() => kanbanAction("update", { id: card.id, column: "active" }))}><RotateCcw aria-hidden="true" /></button>}

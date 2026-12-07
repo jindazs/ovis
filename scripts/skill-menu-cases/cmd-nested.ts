@@ -1,17 +1,31 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { paneCommands } from "../../server/commands.ts";
 import type { SlashCommand } from "../../shared/protocol.ts";
-import { agentBuiltins, type CaseRun } from "../skill-menu-case.ts";
+import type { CaseRun } from "../skill-menu-case.ts";
 
 export const agent = "cmd";
-export const commands: SlashCommand[] = [
-  ...agentBuiltins(agent),
-  { name: "component", description: "frontend · Build a component", source: "project", id: "fixture:frontend/component.md" },
-];
+const tree = mkdtempSync(join(tmpdir(), "cmd-nested-menu-"));
+export const commands: SlashCommand[] = (() => {
+  try {
+    const repo = join(tree, "repo");
+    const cwd = join(repo, "src", "nested");
+    const commandDir = join(repo, ".commandcode", "commands", "frontend");
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(join(repo, ".git"));
+    mkdirSync(commandDir, { recursive: true });
+    writeFileSync(join(commandDir, "component.md"), "Build a component");
+    return paneCommands(agent, cwd, join(tree, "home"));
+  } finally { rmSync(tree, { recursive: true, force: true }); }
+})();
 export const turnText = "The component is ready.";
 export const chips: string[] = [];
 export const widths = [1280, 390] as const;
 export const schemes = ["dark", "light"] as const;
 
-export const expect = async ({ box, menu, scenario, width, scheme, menuFits, rowsBrief }: CaseRun): Promise<void> => {
+export const expect = async ({ page, box, menu, scenario, width, scheme, menuFits, rowsBrief, submits }: CaseRun): Promise<void> => {
   await scenario(`nested command label at ${width}px ${scheme}`, `nested-${width}-${scheme}.png`, async (capture) => {
     await box.fill("/comp");
     const row = menu.locator(".menu-item").filter({ hasText: "component" });
@@ -21,5 +35,19 @@ export const expect = async ({ box, menu, scenario, width, scheme, menuFits, row
     await menuFits("nested command");
     await rowsBrief("nested command");
     await capture();
+  });
+  await scenario(`mode handoff stays listed and a hidden mode can still be typed at ${width}px ${scheme}`, `mode-${width}-${scheme}.png`, async (capture) => {
+    await box.fill("/mode");
+    const picker = menu.locator(".menu-item").filter({ has: page.getByText("/mode", { exact: true }) });
+    await picker.waitFor();
+    assert.deepEqual(await picker.locator(".composer-menu-badge").allTextContents(), ["Terminal"]);
+    await menuFits("mode handoff");
+    await capture();
+    await box.fill("/mode:plan");
+    await menu.waitFor({ state: "detached" });
+    assert.equal(await page.locator(".chat-inline-state", { hasText: "No command matches" }).count(), 0);
+    await page.getByRole("button", { name: "Send message", exact: true }).click();
+    await page.waitForFunction(() => "sentSubmits" in window && Array.isArray(window.sentSubmits) && window.sentSubmits.length > 0);
+    assert.deepEqual(await submits(), ["/mode:plan"]);
   });
 };

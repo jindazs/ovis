@@ -6,6 +6,7 @@ import { paneCommands } from "../commands.ts";
 import { source } from "./pi.ts";
 import type { SlashCommand } from "../../shared/protocol.ts";
 import { typedTerminalCommand } from "../../src/lib/compose.ts";
+import { withTempDir } from "../../shared/fs-test-helpers.ts";
 
 const roots: string[] = [];
 const previousHome = process.env.HOME;
@@ -31,7 +32,6 @@ const scan = (home: string, cwd: string | null) => source.discover({ home, cwd, 
 const extra = (home: string, cwd: string | null) => scan(home, cwd);
 const names = (home: string, cwd: string | null) => extra(home, cwd).map((command) => command.name);
 
-/** a home, and a project that is a repository with a pane working in a subfolder of it */
 function setup(): { home: string; repo: string; cwd: string; agentDir: string } {
   const home = temp();
   process.env.HOME = home;
@@ -70,15 +70,25 @@ describe("pi's builtins", () => {
       ["reload", "Reload keybindings, extensions, skills, prompts, themes, and context files"],
       ["quit", "Quit pi"],
     ] as const;
-    expect(source.builtins).toEqual(upstream.map(([name]) => name));
-    expect(Object.fromEntries(source.builtins.map((name) => [name, source.descriptions?.[name]]))).toEqual(Object.fromEntries(upstream));
+    const shown = source.builtins.filter((name) => !source.agentHidden?.includes(name));
+    expect(shown).toEqual(upstream.map(([name]) => name));
+    expect(Object.fromEntries(shown.map((name) => [name, source.descriptions?.[name]]))).toEqual(Object.fromEntries(upstream));
   });
 
-  it("defines the canonical 24 builtins with forms, including terminal tree", () => {
+  it("lists the builtins Pi runs itself but hides from its menu", () => {
+    // Pi 1.4's submit handler runs these when typed exactly; they never reach the transcript
+    expect(source.agentHidden).toEqual(["debug", "arminsayshi", "dementedelves"]);
+    for (const name of source.agentHidden ?? []) {
+      expect(source.builtins).toContain(name);
+      expect(source.forms?.[name]).toEqual([{ match: "bare", interaction: "terminal" }]);
+    }
+  });
+
+  it("defines the canonical 24 builtins and the 3 hidden ones with forms, including terminal tree", () => {
     expect(source.builtins).toEqual([
       "settings", "model", "tree", "thinking", "scoped-models", "export", "import", "share", "bug", "copy",
       "name", "session", "changelog", "hotkeys", "fork", "clone", "trust", "login", "logout", "new",
-      "compact", "resume", "reload", "quit",
+      "compact", "resume", "reload", "quit", "debug", "arminsayshi", "dementedelves",
     ]);
     expect(source.terminalBound).toEqual(["tree"]);
     expect(source.forms?.["tree"]).toEqual([{ match: "bare", interaction: "terminal" }]);
@@ -86,7 +96,10 @@ describe("pi's builtins", () => {
       { match: "bare", interaction: "dialog", dialog: "pi-model" },
       { match: "other", interaction: "none" },
     ]);
-    expect(source.forms?.["thinking"]).toEqual(source.forms?.["model"]);
+    expect(source.forms?.["thinking"]).toEqual([
+      { match: "bare", interaction: "dialog", dialog: "pi-thinking" },
+      { match: "other", interaction: "none" },
+    ]);
   });
 
   it("keeps bare logout terminal-bound when OAuth credentials can open its selector", () => {
@@ -122,7 +135,7 @@ describe("pi's builtins", () => {
     expect(noneForms).toEqual({
       model: [{ match: "other", interaction: "none" }],
       thinking: [{ match: "other", interaction: "none" }],
-      compact: [{ match: "bare", interaction: "none" }],
+      compact: [{ match: "bare", interaction: "none" }, { match: "other", interaction: "none" }],
       name: [{ match: "other", interaction: "none" }],
     });
   });
@@ -247,10 +260,7 @@ describe("pi skill identity", () => {
 
 describe("pi's forms as the chat reads them", () => {
   it("tells pi's bare commands from the ones given an argument", () => {
-    const home = mkdtempSync(join(tmpdir(), "pi-forms-"));
-    let rows: SlashCommand[];
-    try { rows = JSON.parse(JSON.stringify(paneCommands("pi", null, home))) as SlashCommand[]; }
-    finally { rmSync(home, { recursive: true, force: true }); }
+    const rows = withTempDir("pi-forms-", (home) => JSON.parse(JSON.stringify(paneCommands("pi", null, home))) as SlashCommand[]);
     // bare /name shows the name in the terminal; with an argument it only sets it, like /model <id>
     expect(typedTerminalCommand(rows, "/name")?.name).toBe("name");
     expect(typedTerminalCommand(rows, "/name Release 1")).toBeNull();

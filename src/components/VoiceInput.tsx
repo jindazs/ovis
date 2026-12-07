@@ -1,7 +1,4 @@
-/**
- * The mic button and the recording pill for the composer and the terminal input line, on top
- * of useVoiceInput. Dictated text is only inserted at the caret; nothing here ever sends.
- */
+/** Dictated text is only inserted at the caret; nothing here ever sends. */
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { Check, Mic, Square, X } from "lucide-react";
 
@@ -13,12 +10,12 @@ import { isMacPlatform, isVoiceShortcut } from "../lib/shortcuts.ts";
 import { applyDictation, useVoiceInput, type InsertedSpan, type VoiceError, type VoiceInput, type VoiceText, type VoiceUnavailable } from "../lib/voice.ts";
 import { VOICE_MAX_SECONDS, type VoiceMode } from "../../shared/voice.ts";
 
-// literal t() calls, so the i18n test finds every key
 function errorNote(t: Translate, error: VoiceError | VoiceUnavailable): string | null {
   switch (error) {
     case "insecure": return t("Voice input needs HTTPS");
-    case "permission": return t("Microphone permission was denied");
+    case "permission": return t("Microphone access was denied; allow it in the browser's site settings (the icon beside the address bar), or type your message instead.");
     case "no_mic": return t("No microphone found");
+    case "speech_unavailable": return t("Speech recognition is off or unavailable on this device");
     case "not_configured": return t("Add an OpenAI API key in Settings > Voice input");
     case "provider_auth": return t("The OpenAI key was refused");
     case "provider":
@@ -32,13 +29,12 @@ function errorNote(t: Translate, error: VoiceError | VoiceUnavailable): string |
 
 const BAR_COUNT = 7;
 
-// Mod+Shift+Space dictates into one mounted field: the focused one, else the composer, else any visible one
-interface VoiceTarget { mode: VoiceMode; box: RefObject<HTMLTextAreaElement | null>; voice: () => VoiceInput; press: () => void }
+interface VoiceTarget { mode: VoiceMode; box: RefObject<HTMLTextAreaElement | null>; voice: () => VoiceInput; press: () => void; shortcutEnabled: () => boolean }
 const targets = new Set<VoiceTarget>();
 let held: VoiceTarget | null = null;
 
 function shortcutTarget(): VoiceTarget | null {
-  const usable = [...targets].filter((target) => target.voice().available && target.box.current !== null && target.box.current.getClientRects().length > 0);
+  const usable = [...targets].filter((target) => target.shortcutEnabled() && target.voice().available && target.box.current !== null && target.box.current.getClientRects().length > 0);
   return usable.find((target) => target.box.current === document.activeElement)
     ?? usable.find((target) => target.mode === "chat")
     ?? usable[0] ?? null;
@@ -89,37 +85,24 @@ export interface DictationOptions {
   mode: VoiceMode;
   connected: boolean;
   polish: boolean;
-  /** a phone's input, short of room: the mic is there only when Settings asks for it */
   phone?: boolean;
   keywords?: () => string[];
   box: RefObject<HTMLTextAreaElement | null>;
-  /** the input's current text */
   read: () => string;
-  /** sets the text and puts the caret at `caret`, without taking focus */
   write: (value: string, caret: number) => void;
-  /** the input's character limit: a dictation that would pass it is refused whole, not cut */
   maxLength?: number;
-  /** the input's one-line note: a failed dictation's reason, null to clear it */
   onNote: (note: string | null) => void;
 }
 
 export interface Dictation {
-  /** the button and pill are shown at all: settings.voiceInput, and on auto only where dictation can work */
   shown: boolean;
   connected: boolean;
   voice: VoiceInput;
-  /** drops the polish still owed to text already in the box: the caller is sending that text as it is */
   forget: () => void;
-  /** the transcript so far, while it is being made */
   partial: string;
   press: () => void;
 }
 
-/**
- * Inserts what is said at the caret (raw first, then its polished form over it unless the user
- * edited that span meanwhile), registers the field for the desktop shortcut, cancels on Esc,
- * on unmount and when the connection drops.
- */
 export function useDictation(options: DictationOptions): Dictation {
   const t = useT();
   const { settings } = useSettings();
@@ -127,7 +110,6 @@ export function useDictation(options: DictationOptions): Dictation {
   const [partial, setPartial] = useState("");
   const latest = useRef(options);
   latest.current = options;
-  // per take: a slow polish of an earlier dictation must not land on a later one's words
   const spans = useRef(new Map<number, InsertedSpan>());
 
   const apply = useCallback((result: VoiceText): void => {
@@ -143,19 +125,25 @@ export function useDictation(options: DictationOptions): Dictation {
   }, [t]);
 
   // An answer that lands while an IME is composing (a Hangul syllable half typed) would rewrite the
-  // box under the composition and break it: it waits for compositionend, in arrival order.
+  // box under the composition and break it: it waits for compositionend, in arrival order. Only
+  // a composition something was typed into holds it: Android keyboards (HeliBoard, Gboard) also
+  // open one on the word at the caret with nothing typed, until the next key (#2488), and Chrome
+  // raises compositionstart and compositionupdate for that but no input.
+  const open = useRef(false);
   const composing = useRef(false);
   const held = useRef<VoiceText[]>([]);
   const onText = useCallback((result: VoiceText): void => {
-    if (composing.current) held.current.push(result);
+    if (composing.current || held.current.length > 0) held.current.push(result);
     else apply(result);
   }, [apply]);
 
   useEffect(() => {
     const element = options.box.current;
     if (!element) return;
-    const start = (): void => { composing.current = true; };
+    const start = (): void => { open.current = true; };
+    const typed = (): void => { if (open.current) composing.current = true; };
     const end = (): void => {
+      open.current = false;
       composing.current = false;
       // after the input event that commits the syllable, so read() already holds it
       setTimeout(() => {
@@ -165,13 +153,14 @@ export function useDictation(options: DictationOptions): Dictation {
       }, 0);
     };
     element.addEventListener("compositionstart", start);
+    element.addEventListener("input", typed);
     element.addEventListener("compositionend", end);
     return () => {
       element.removeEventListener("compositionstart", start);
+      element.removeEventListener("input", typed);
       element.removeEventListener("compositionend", end);
     };
   }, [options.box, apply]);
-  // a flush already scheduled finds nothing to insert once the field is gone
   useEffect(() => () => { held.current = []; }, []);
 
   const voice = useVoiceInput({
@@ -184,10 +173,8 @@ export function useDictation(options: DictationOptions): Dictation {
   });
   const voiceRef = useRef(voice);
   voiceRef.current = voice;
-  // nobody asked for the button on auto, so one that cannot work here is left out, not shown disabled
   const shown = wanted && (settings.voiceInput === "on" || voice.available);
 
-  // a transcript waiting for an IME composition to end is part of what the user cancels
   const engineCancel = voice.cancel;
   const cancel = useCallback((): void => { held.current = []; engineCancel(); }, [engineCancel]);
   const forget = useCallback((): void => { spans.current.clear(); held.current = held.current.filter((result) => result.phase === "raw"); }, []);
@@ -222,24 +209,34 @@ export function useDictation(options: DictationOptions): Dictation {
     return () => window.removeEventListener("keydown", onKey, true);
   }, [active, cancel]);
 
+  const shortcutEnabled = useRef(true);
+  shortcutEnabled.current = settings.shortcutOverrides.voice !== null;
   useEffect(() => {
     if (!shown || options.active === false) return;
-    return registerTarget({ mode: latest.current.mode, box: latest.current.box, voice: () => voiceRef.current, press });
+    return registerTarget({ mode: latest.current.mode, box: latest.current.box, voice: () => voiceRef.current, press, shortcutEnabled: () => shortcutEnabled.current });
   }, [shown, press, options.active]);
 
   return { shown, connected: options.connected, voice: { ...voice, cancel }, forget, partial, press };
 }
 
-/** The mic: press to talk, held (release finishes) or tapped (tap again to finish). */
-export function MicButton({ dictation, className = "" }: { dictation: Dictation; className?: string }) {
+export function MicButton({ dictation, className = "", disabled = false }: { dictation: Dictation; className?: string; disabled?: boolean }) {
   const t = useT();
   const { voice, connected, press } = dictation;
   const recording = voice.state === "starting" || voice.state === "recording";
   const reason = voice.unavailableReason ? errorNote(t, voice.unavailableReason) : null;
-  const label = recording ? t("Insert dictation") : t("Dictate (hold)");
+  // a touch cannot hold the browser's recognition (below), so its label promises no hold
+  const label = recording ? t("Insert dictation") : voice.engine === "browser" ? t("Dictate") : t("Dictate (hold)");
   // a pointer already acted on pointerdown, so the click that follows its release is skipped;
   // a touch tap's click has detail 0 like a keyboard's, so detail cannot tell them apart
   const pointerUpAt = useRef(-Infinity);
+  // only the pointer that pressed may release a hold: another one's pointerup (a right-click) is not it
+  const holding = useRef<number | null>(null);
+  // iOS lets browser speech start only from a user activation, which a touch's pointerdown is not
+  // (#2343): there the tap's click starts or finishes the take, as the take stood at its pointerdown,
+  // so a take that ended on its own meanwhile is not started again; a touch hold is not push-to-talk
+  const tap = useRef<"start" | "finish" | null>(null);
+  // a touch hold ends with no click: its gesture is stale by the next click (Enter or Space)
+  const tapUpAt = useRef(-Infinity);
   return (
     <span className={`voice-mic-wrap ${className}`} data-state={voice.state}>
       <span className="voice-mic-ring" ref={voice.bindRing} aria-hidden="true" />
@@ -249,17 +246,40 @@ export function MicButton({ dictation, className = "" }: { dictation: Dictation;
         aria-label={label}
         aria-pressed={recording}
         title={reason ?? label}
-        disabled={!voice.available || !connected}
+        disabled={disabled || !voice.available || !connected}
         onPointerDown={(event) => {
           if (event.button !== 0) return;
           // focus and the soft keyboard stay where they are
           event.preventDefault();
+          if (event.pointerType !== "mouse" && voice.engine === "browser") {
+            tap.current = recording ? "finish" : "start";
+            return;
+          }
+          tap.current = null;
+          holding.current = event.pointerId;
           event.currentTarget.setPointerCapture(event.pointerId);
           press();
         }}
-        onPointerUp={() => { pointerUpAt.current = performance.now(); voice.release(); }}
-        onPointerCancel={() => voice.release()}
-        onClick={() => { if (performance.now() - pointerUpAt.current > 500) press(); }}
+        onPointerUp={(event) => {
+          if (tap.current !== null) tapUpAt.current = performance.now();
+          if (event.pointerId !== holding.current) return;
+          holding.current = null;
+          pointerUpAt.current = performance.now();
+          voice.release();
+        }}
+        onPointerCancel={(event) => {
+          tap.current = null;
+          if (event.pointerId !== holding.current) return;
+          holding.current = null;
+          voice.release();
+        }}
+        onClick={() => {
+          const gesture = performance.now() - tapUpAt.current < 500 ? tap.current : null;
+          tap.current = null;
+          if (gesture === "finish") voice.finish();
+          else if (gesture === "start") press();
+          else if (performance.now() - pointerUpAt.current > 500) press();
+        }}
       >
         {recording ? <Square aria-hidden="true" /> : <Mic aria-hidden="true" />}
       </button>
@@ -273,7 +293,7 @@ function clock(totalSeconds: number): string {
 
 /**
  * Always mounted, so CSS transitions carry both ways (a cancel mid-entrance reverses) and the
- * live region exists before it speaks. `align` is the mic's side: the pill grows from there.
+ * live region exists before it speaks.
  */
 export function VoiceRecordingPill({ dictation, align }: { dictation: Dictation; align: "start" | "end" }) {
   const t = useT();

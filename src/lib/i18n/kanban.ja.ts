@@ -3,7 +3,6 @@
  * Register and fixed terms follow ../i18n.ja.ts; a key another feature also uses goes there.
  */
 export const KANBAN_JA: Record<string, string> = {
-  "Usage": "使用量",
   "expires unknown": "期限 不明",
   "expires {date}": "期限 {date}",
   "Reset credits: {n} available · {expiry}": "リセット権: あり({n}回) · {expiry}",
@@ -13,7 +12,6 @@ export const KANBAN_JA: Record<string, string> = {
   "Parking lot": "パーキングロット",
   "In progress": "作業中",
   "Closed": "クローズ済み",
-  "Working": "作業中",
   "Background work running": "サブエージェント等が実行中",
   "Finished · check it": "完了 · 要確認",
   "Checked · waiting": "確認済み · 待機中",
@@ -71,12 +69,9 @@ export const KANBAN_JA: Record<string, string> = {
   "No dispatcher requests: showing all": "ディスパッチャーからの依頼がないため、すべて表示しています",
   "Reading the dashboard…": "ダッシュボードを読み込み中…",
   "Needs attention": "要対応",
-  "Ready for review": "レビュー待ち",
   "Usage limit": "使用量の上限",
   "Waiting for usage limit": "利用上限で待機",
   "Done or closed (last 7 days)": "最近の完了・クローズ（直近7日）",
-  "Stopped": "停止中",
-  "Idle": "待機中",
   "Lead: {agent} · {status}": "主担当: {agent} · {status}",
   "Implementer: {agent} · {status}": "実装担当: {agent} · {status}",
   "Commits: {n}": "コミット: {n}",

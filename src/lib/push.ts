@@ -1,23 +1,19 @@
 import type { AlertPrefs } from "../../shared/notify-policy.ts";
 import { ApiError, fetchPushKey, registerPushSubscription, sendTestPush, unregisterPushSubscription } from "./api.ts";
-import { callNative, hasNativePlugin, PUSH_PLUGIN } from "./nativeApp.ts";
+import { callNative, hasNativePlugin, inDesktopApp, PUSH_PLUGIN } from "./nativeApp.ts";
 import { notificationState } from "./notifications.ts";
+import { recordConfirmation, recordTestFailure } from "./pushConfirm.ts";
 
 /**
- * This device's web push subscription: pane alerts that arrive with the app closed.
- *
  * A browser needs a service worker and PushManager, which exist only in secure contexts (https or
  * localhost) - and on iPhone only in the app added to the home screen. The phone app's web view
  * has neither: there the app's push plugin (lib/nativeApp.ts) makes the subscription. Its endpoint
  * is on the push relay (push-relay/) and only the app holds its keys; it has the shape a browser
- * hands over, so the server takes it as one more browser's. Everywhere else pushSupported() is
- * false and the bell keeps tab-only alerts (lib/notifications.ts).
+ * hands over, so the server takes it as one more browser's.
  */
 
-/** How long to wait for the service worker before giving up on push for this page load. */
 const WORKER_READY_TIMEOUT_MS = 10_000;
 
-/** A subscription the app made for this PC: a browser's PushSubscriptionJSON, its endpoint on the push relay. */
 interface AppSubscription {
   endpoint: string;
   expirationTime: null;
@@ -26,22 +22,31 @@ interface AppSubscription {
 
 const appPush = (): boolean => hasNativePlugin(PUSH_PLUGIN);
 
-/** This PC's subscription in the app, without making one. */
 async function appSubscription(): Promise<AppSubscription | null> {
   return (await callNative<{ subscription: AppSubscription | null }>(PUSH_PLUGIN, "getSubscription")).subscription;
 }
 
+/**
+ * The desktop app (Electron, app/electron) offers a PushManager with no push service behind it: its
+ * subscribe always fails.
+ */
 export function pushSupported(): boolean {
-  return appPush() || (typeof navigator !== "undefined" && "serviceWorker" in navigator && typeof globalThis.PushManager !== "undefined");
+  return appPush() || (typeof navigator !== "undefined" && "serviceWorker" in navigator && typeof globalThis.PushManager !== "undefined" && !inDesktopApp());
 }
 
-/** Test the existing subscription without repairing it first, so stale registrations stay visible. */
-export async function testDevicePush(): Promise<"sent" | "unsupported" | "permission" | "missing"> {
+export async function testDevicePush(tested?: (endpoint: string) => void): Promise<"sent" | "unsupported" | "permission" | "missing"> {
   if (!pushSupported()) return "unsupported";
   if (notificationState() !== "granted") return "permission";
   const subscription = appPush() ? await appSubscription() : await (await navigator.serviceWorker.getRegistration())?.pushManager.getSubscription();
   if (!subscription) return "missing";
-  await sendTestPush(subscription.endpoint);
+  tested?.(subscription.endpoint);
+  try {
+    await sendTestPush(subscription.endpoint);
+  } catch (error) {
+    recordTestFailure(subscription.endpoint, error);
+    throw error;
+  }
+  recordConfirmation(subscription.endpoint, true);
   return "sent";
 }
 
@@ -59,6 +64,21 @@ function sameKey(current: ArrayBuffer | null, expected: Uint8Array): boolean {
   return bytes.every((byte, index) => byte === expected[index]);
 }
 
+export function sameServerKey(key: ArrayBuffer | null, serverKey: string): boolean | null {
+  return key ? sameKey(key, keyBytes(serverKey)) : null;
+}
+
+export async function heldPushSubscription(): Promise<{ json: PushSubscriptionJSON; key: ArrayBuffer | null } | null | undefined> {
+  if (appPush()) {
+    const subscription = await appSubscription();
+    return subscription && { json: subscription, key: null };
+  }
+  const registration = await navigator.serviceWorker.getRegistration();
+  if (!registration) return undefined;
+  const subscription = await registration.pushManager.getSubscription();
+  return subscription && { json: subscription.toJSON(), key: subscription.options.applicationServerKey };
+}
+
 /** navigator.serviceWorker.ready never settles when registration failed; bound it. */
 async function workerRegistration(): Promise<ServiceWorkerRegistration | null> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -72,24 +92,43 @@ async function workerRegistration(): Promise<ServiceWorkerRegistration | null> {
   }
 }
 
-/** The subscription being made right now, shared by every caller that arrives meanwhile. */
 let pending: Promise<string | null> | null = null;
-// Preserve click order across registration/removal, even when a prior operation fails.
 let operations: Promise<unknown> = Promise.resolve();
 
+let epoch = 0;
+
+export function pushSubscriptionEpoch(): number {
+  return epoch;
+}
+
+let registered: string | null = null;
+
+export function registeredPushEndpoint(): string | null {
+  return registered;
+}
+
+export function currentPushOperation(): Promise<void> {
+  return operations.then(() => undefined, () => undefined);
+}
+
 /**
- * Subscribes this device (reusing a live subscription) and registers it with the server.
- * Idempotent, so it also runs on every load: a server that lost its state gets the device
- * back without a click. Resolves the endpoint, or null when push is not available here.
- *
- * Single-flight: the bell's first tap grants permission, which also starts App's
- * load-time registration. Two overlapping `subscribe()` calls make Chrome issue TWO
- * subscriptions and keep only the later one, so the confirmation push could go to a
- * dead endpoint. Concurrent callers therefore share one attempt.
+ * Two overlapping `subscribe()` calls make Chrome issue TWO subscriptions and keep only the later one, so the
+ * confirmation push could go to a dead endpoint.
  */
 export function ensurePushSubscription(alerts?: AlertPrefs): Promise<string | null> {
   if (pending) return pending;
-  const request = operations.catch(() => undefined).then(() => subscribeDevice(alerts)).finally(() => {
+  epoch += 1;
+  const request = operations.catch(() => undefined).then(() => {
+    const handedOver = recovered;
+    recovered = null;
+    return subscribeDevice(alerts, handedOver);
+  }).then((endpoint) => {
+    registered = endpoint;
+    return endpoint;
+  }, (error: unknown) => {
+    registered = null;
+    throw error;
+  }).finally(() => {
     if (pending === request) pending = null;
   });
   pending = request;
@@ -97,7 +136,7 @@ export function ensurePushSubscription(alerts?: AlertPrefs): Promise<string | nu
   return request;
 }
 
-async function subscribeDevice(alerts?: AlertPrefs): Promise<string | null> {
+async function subscribeDevice(alerts?: AlertPrefs, handedOver: Recovered | null = null): Promise<string | null> {
   if (!pushSupported() || notificationState() !== "granted") return null;
   if (appPush()) return subscribeApp(alerts);
   const registration = await workerRegistration();
@@ -110,10 +149,10 @@ async function subscribeDevice(alerts?: AlertPrefs): Promise<string | null> {
     subscription = null;
   }
   subscription ??= await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+  if (handedOver !== null && handedOver.endpoint === subscription.endpoint && handedOver.alerts === alertsKey(alerts)) return subscription.endpoint;
   try {
     await registerPushSubscription(subscription.toJSON(), alerts);
   } catch (error) {
-    // its push service retired this endpoint (#1038); an older server never says so and keeps today's path
     if (!(error instanceof ApiError && error.code === "subscription_gone")) throw error;
     const retired = subscription.endpoint;
     await subscription.unsubscribe();
@@ -125,10 +164,6 @@ async function subscribeDevice(alerts?: AlertPrefs): Promise<string | null> {
   return subscription.endpoint;
 }
 
-/**
- * The app's subscription for this PC. The app keeps the relay endpoint it made for this PC's key
- * and hands it over again, so registering on every load costs the relay nothing.
- */
 async function subscribeApp(alerts?: AlertPrefs): Promise<string> {
   const applicationServerKey = await fetchPushKey();
   const subscribe = async () => (await callNative<{ subscription: AppSubscription }>(PUSH_PLUGIN, "subscribe", { applicationServerKey })).subscription;
@@ -146,10 +181,52 @@ async function subscribeApp(alerts?: AlertPrefs): Promise<string> {
   return subscription.endpoint;
 }
 
-/** Stops pushes to this device: the server forgets it first, then the browser (or the app) drops it. */
+export interface PendingPush {
+  readonly server_id: string;
+  readonly subscription: PushSubscriptionJSON;
+  readonly old_endpoint: string | null;
+}
+
+export interface PendingPushStore {
+  get(serverId: string): Promise<PendingPush | undefined>;
+  clear(serverId: string, endpoint: string): Promise<void>;
+}
+
+interface Recovered {
+  endpoint: string;
+  alerts: string;
+}
+
+let recovered: Recovered | null = null;
+
+const alertsKey = (alerts: AlertPrefs | undefined): string => JSON.stringify(alerts ?? null);
+
+export function registerPendingPush(serverId: string, store: PendingPushStore, alerts?: AlertPrefs): Promise<boolean> {
+  epoch += 1;
+  const request = operations.catch(() => undefined).then(async () => {
+    const held = await store.get(serverId);
+    const endpoint = held?.subscription.endpoint;
+    if (held === undefined || endpoint === undefined) return false;
+    try {
+      await registerPushSubscription(held.subscription, alerts);
+      if (held.old_endpoint !== null && held.old_endpoint !== endpoint) await unregisterPushSubscription(held.old_endpoint);
+    } catch (error) {
+      if (error instanceof ApiError && error.status < 500) await store.clear(serverId, endpoint);
+      throw error;
+    }
+    await store.clear(serverId, endpoint);
+    recovered = { endpoint, alerts: alertsKey(alerts) };
+    return true;
+  });
+  operations = request;
+  return request;
+}
+
 export function removePushSubscription(): Promise<void> {
-  // A later enable must enqueue a new registration after this removal, not join the old one.
   pending = null;
+  epoch += 1;
+  registered = null;
+  recovered = null;
   const request = operations.catch(() => undefined).then(unsubscribeDevice);
   operations = request;
   return request;

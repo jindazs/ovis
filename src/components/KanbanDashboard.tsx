@@ -1,3 +1,4 @@
+import { ExternalLink } from "../lib/externalLink.ts";
 /** Status sections follow Conductor's grouped workspaces, with Ovis's pane and usage-limit states. */
 import { useState } from "react";
 import { Circle, CircleAlert, CircleCheck, CircleDot, Eye, Hourglass, OctagonX } from "lucide-react";
@@ -121,7 +122,7 @@ function DashboardUsage() {
     <div className="kanban-project-grid">{shown.map((usage) => {
       const summary = resetCreditsSummary(usage);
       const expiry = (value: string | null) => value === null ? t("expires unknown") : t("expires {date}", { date: new Date(value).toLocaleString() });
-      const title = (usage.id === "codex" || usage.id === "claude") ? usage.resets?.credits.map((credit) => `${[credit.title, credit.type].filter(Boolean).join(" · ")} · ${expiry(credit.expires_at)}`).join("\n") : undefined;
+      const title = (usage.id === "codex" || usage.id === "claude") ? usage.resets?.credits?.map((credit) => `${[credit.title, credit.type].filter(Boolean).join(" · ")} · ${expiry(credit.expires_at)}`).join("\n") : undefined;
       return <div key={usage.key} className="kanban-usage-account">
         <strong>{usageName(usage)}</strong>
         {statusWindows(usage).map((window) => {
@@ -205,7 +206,7 @@ function IdleProjectRow({ project }: { project: KanbanProjectStatus }) {
     {merged != null && <time dateTime={new Date(merged).toISOString()}>{t("Merged {date}", { date: new Date(merged).toLocaleDateString(undefined, { month: "short", day: "numeric" }) })}</time>}
     <ProjectFacts project={project} />
     {project.missing && <span>{t("Path missing")}</span>}
-    {open && ("href" in open ? <a className="btn" href={open.href} target="_blank" rel="noopener noreferrer">{t("Open")}</a> : <button type="button" className="btn" disabled title={t("Opens on this PC only")}>{t("Open")}</button>)}
+    {open && ("href" in open ? <ExternalLink kind="link" className="btn" href={open.href}>{t("Open")}</ExternalLink> : <button type="button" className="btn" disabled title={t("Opens on this PC only")}>{t("Open")}</button>)}
   </li>;
 }
 
@@ -217,7 +218,7 @@ function ServiceRow({ service }: { service: KanbanServiceStatus }) {
     <li className="kanban-project-service">
       <div className="kanban-service-head">
         <div className="kanban-card-meta kanban-service-label"><span className={`kanban-service-dot is-${service.state}`} aria-hidden="true" />{t(service.state === "running" ? "Running" : service.state === "stopped" ? "Stopped" : "Unknown")} · {service.name}{service.port !== null && ` :${service.port}`}{service.source === "detected" && <span className="pill">{t("Detected")}</span>}</div>
-        {service.open.href !== null ? <a className="btn" href={service.open.href} target="_blank" rel="noopener noreferrer">{t("Open")}</a> : localOnly && <button type="button" className="btn" disabled>{t("Open")}</button>}
+        {service.open.href !== null ? <ExternalLink kind="link" className="btn" href={service.open.href}>{t("Open")}</ExternalLink> : localOnly && <button type="button" className="btn" disabled>{t("Open")}</button>}
       </div>
       <p className="field-hint">{metadata}</p>
       {localOnly && <p className="field-hint">{t("Opens on this PC only")}</p>}

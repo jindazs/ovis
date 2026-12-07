@@ -1,13 +1,13 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
-import { Database, constants as sqliteConstants } from "bun:sqlite";
+import { Database } from "bun:sqlite";
 import { copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, opendirSync, readdirSync, type BigIntStats, type Dir, type Dirent, type Stats, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { dirname, isAbsolute, join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { SessionHistoryAgent, SessionSnapshot } from "../shared/protocol.ts";
-import { HEAD_BYTES, listSessions, MAX_ENTRIES, MAX_ROWS, MAX_STATS, MAX_WALK, SESSION_HISTORY_AGENTS } from "./session-history.ts";
+import { HEAD_BYTES, HERMES_CANDIDATES, listSessions, MAX_ENTRIES, MAX_ROWS, MAX_STATS, MAX_WALK, SESSION_HISTORY_AGENTS, TAIL_BYTES } from "./session-history.ts";
 import { handleSessionHistoryRequest, handleSessionResumeRequest, type PaneProcesses, RESUME_BUDGET_S, workspaceFolder } from "./session-history-routes.ts";
-import { claudeProjectDir, darwinProcess, forgetClaudeSessions } from "./claude-store.ts";
+import { claudeProjectDir, claudeStoreOf, darwinProcess, forgetClaudeSessions } from "./claude-store.ts";
 import { slowMachinePath } from "./machine-api.ts";
 import type { ProcessRow } from "./windows-processes.ts";
 import { codexRolloutPath } from "./codex.ts";
@@ -19,7 +19,6 @@ const FIXTURES = join(import.meta.dir, "fixtures", "session-history");
 const WINDOWS = process.platform === "win32";
 const CWD = WINDOWS ? "C:\\work\\project" : "/work/project";
 const ID = (n: number) => `00000000-0000-4000-8000-00000000000${n}`;
-/** The folder each agent names after CWD, as the agent itself spells it. */
 const FOLDERS: Partial<Record<SessionHistoryAgent, string>> = WINDOWS
   ? { claude: "C--work-project", pi: "--C--work-project--", omo: "--C--work-project--", omp: "--C--work-project--", gjc: "--C--work-project--", grok: "C%3A%5Cwork%5Cproject" }
   : { claude: "-work-project", pi: "--work-project--", omo: "--work-project--", omp: "--work-project--", gjc: "--work-project--", cmd: "work-project", grok: "%2Fwork%2Fproject" };
@@ -76,10 +75,10 @@ const piStore = (home: string) => join(home, ".pi", "agent", "sessions", FOLDERS
 describe("listSessions", () => {
   for (const agent of SESSION_HISTORY_AGENTS) {
     // Command Code's slug keeps a Windows drive's colon, which no Windows folder name may hold
-    it.skipIf(agent === "cmd" && WINDOWS)(`lists ${agent}'s own sessions of the folder, newest first, with its resume command`, () => {
+    it.skipIf(agent === "cmd" && WINDOWS)(`lists ${agent}'s own sessions of the folder, newest first, with its resume command`, async () => {
       const home = newHome();
       install(agent, home);
-      const rows = listSessions(agent, CWD, { home, env: {} });
+      const rows = await listSessions(agent, CWD, { home, env: {} });
       expect(rows.map((row) => row.id)).toEqual(EXPECTED[agent]);
       expect(rows.map((row) => row.firstMessage)).toEqual([`Fixture ${agent} prompt 2`, `Fixture ${agent} prompt 1`]);
       for (const row of rows) {
@@ -92,12 +91,12 @@ describe("listSessions", () => {
     });
   }
 
-  it("lists nothing from a store that is not there", () => {
+  it("lists nothing from a store that is not there", async () => {
     const home = newHome();
-    for (const agent of SESSION_HISTORY_AGENTS) expect(listSessions(agent, CWD, { home, env: {} })).toEqual([]);
+    for (const agent of SESSION_HISTORY_AGENTS) expect(await listSessions(agent, CWD, { home, env: {} })).toEqual([]);
   });
 
-  it.skipIf(!SYMLINKS)("refuses a session file or folder that a link puts outside the store", () => {
+  it.skipIf(!SYMLINKS)("refuses a session file or folder that a link puts outside the store", async () => {
     const home = newHome();
     install("pi", home);
     const outside = join(root, `outside-${homes}`);
@@ -109,11 +108,11 @@ describe("listSessions", () => {
     writeFileSync(join(outside, "day", `rollout-2026-10-09T09-00-00-${ID(9)}.jsonl`),
       `${JSON.stringify({ type: "session_meta", payload: { id: ID(9), cwd: CWD, source: "cli" } })}\n`);
     symlinkSync(join(outside, "day"), join(home, ".codex", "sessions", "2026", "10", "09"), "dir");
-    expect(listSessions("pi", CWD, { home, env: {} }).map((row) => row.id)).toEqual(EXPECTED.pi);
+    expect((await listSessions("pi", CWD, { home, env: {} })).map((row) => row.id)).toEqual(EXPECTED.pi);
     expect(listSessions("codex", CWD, { home, env: {} }).map((row) => row.id)).toEqual(EXPECTED.codex);
   });
 
-  it(`returns at most ${MAX_ROWS} sessions, the newest`, () => {
+  it(`returns at most ${MAX_ROWS} sessions, the newest`, async () => {
     const home = newHome();
     mkdirSync(piStore(home), { recursive: true });
     for (let n = 0; n < MAX_ROWS + 10; n++) {
@@ -121,20 +120,21 @@ describe("listSessions", () => {
       writeFileSync(path, piHeader(`session-${n}`) + piPrompt(`prompt ${n}`));
       utimesSync(path, 1_790_000_000 + n, 1_790_000_000 + n);
     }
-    const rows = listSessions("pi", CWD, { home, env: {} });
+    const rows = await listSessions("pi", CWD, { home, env: {} });
     expect(rows).toHaveLength(MAX_ROWS);
     expect(rows[0]!.id).toBe(`session-${MAX_ROWS + 9}`);
     expect(rows.at(-1)!.id).toBe("session-10");
   });
 
-  it("reads only the head of a 10 MB session file", () => {
+  it("still reads only the head of a 10 MB non-Pi family session file", () => {
     const home = newHome();
-    mkdirSync(piStore(home), { recursive: true });
-    const path = join(piStore(home), "large.jsonl");
+    const store = join(home, ".omp", "agent", "sessions", FOLDERS.omp!);
+    mkdirSync(store, { recursive: true });
+    const path = join(store, "large.jsonl");
     writeFileSync(path, piHeader(ID(5)) + piPrompt("large prompt") + `${JSON.stringify({ type: "message", message: { role: "assistant", content: "x".repeat(10 * 1024 * 1024) } })}\n`);
     expect(statSync(path).size).toBeGreaterThan(10 * 1024 * 1024);
     let bytes = 0;
-    const rows = listSessions("pi", CWD, {
+    const rows = listSessions("omp", CWD, {
       home, env: {},
       readHead: (fd, max) => {
         const buffer = Buffer.alloc(max);
@@ -147,7 +147,6 @@ describe("listSessions", () => {
     expect(bytes).toBe(HEAD_BYTES);
   });
 
-  /** A Codex store holding the shared fixture table's rollouts; returns the day folder and how many bytes each listing reads. */
   const codexTable = (home: string) => {
     const day = join(home, ".codex", "sessions", "2026", "10", "20");
     mkdirSync(day, { recursive: true });
@@ -176,14 +175,11 @@ describe("listSessions", () => {
     const { reads, readHead } = countingReads();
     const rows = listSessions("codex", CWD, { home, env: {}, readHead });
     const eligible = rolloutHeaders.cases.filter((fixture) => fixture.interactive);
-    // newest first, each with the prompt and the resume command of its own verified id
     expect(rows.map((row) => [row.id, row.firstMessage, row.resume?.argv])).toEqual([...eligible].reverse()
       .map((fixture) => [String(fixture.payload.id), fixture.name, ["codex", "resume", String(fixture.payload.id)]]));
-    // the same files, and only they, are the live reader's
     for (const fixture of rolloutHeaders.cases) {
       expect([fixture.name, codexRolloutPath(join(day, fixture.file), join(home, ".codex")) !== null]).toEqual([fixture.name, fixture.interactive]);
     }
-    // refusing a child or a contradiction reads nothing past each file's one head read
     expect(reads.files).toBe(rolloutHeaders.cases.length);
   });
 
@@ -197,8 +193,6 @@ describe("listSessions", () => {
     writeFileSync(path, `${JSON.stringify({ type: "session_meta", payload: legacy })}\n`);
     expect(listSessions("codex", CWD, { home, env: {} }).map((row) => [row.id, row.resume?.argv])).toEqual([[thread, ["codex", "resume", thread]]]);
     expect(codexRolloutPath(path, join(home, ".codex"))).toBe(path);
-    // no id at all: nothing contradicts the file, and the live reader still takes it; the
-    // history has no id to resume it by
     writeFileSync(path, `${JSON.stringify({ type: "session_meta", payload: { ...legacy, id: undefined } })}\n`);
     expect(codexRolloutPath(path, join(home, ".codex"))).toBe(path);
     expect(listSessions("codex", CWD, { home, env: {} })).toEqual([]);
@@ -216,7 +210,6 @@ describe("listSessions", () => {
       return [codexRolloutPath(path, join(home, ".codex")) !== null, listSessions("codex", CWD, { home, env: {} }).map((row) => row.resume?.argv)];
     };
     expect(eligible(base)).toEqual([true, [["codex", "resume", thread]]]);
-    // a null id or session_id is present and not a thread: neither path takes it
     expect(eligible({ ...base, session_id: null })).toEqual([false, []]);
     expect(eligible({ ...base, id: null })).toEqual([false, []]);
   });
@@ -238,7 +231,6 @@ describe("listSessions", () => {
     mkdirSync(day, { recursive: true });
     const path = join(day, `rollout-2026-10-01T09-00-00-${ID(1)}.jsonl`);
     const prompt = `${JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "cut prompt" } })}\n`;
-    /** A header line of exactly `length` bytes, the marker (when asked) at its end. */
     const header = (length: number, marker: boolean) => {
       const line = (padding: string) => JSON.stringify({ type: "session_meta", payload: {
         id: ID(1), timestamp: "2026-10-01T09:00:00.000Z", cwd: CWD, source: "cli", base_instructions: { text: padding }, ...(marker ? { thread_source: "subagent" } : {}) } });
@@ -250,21 +242,15 @@ describe("listSessions", () => {
       writeFileSync(path, body);
       const { reads, readHead } = countingReads();
       const ids = listSessions("codex", CWD, { home, env: {}, readHead }).map((row) => row.id);
-      // never more than the one head read
       expect(reads).toEqual({ files: 1, bytes: Math.min(HEAD_BYTES, Buffer.byteLength(body)) });
       return ids;
     };
-    // the marker past the read: the header is not listed, and neither is one without it
     expect(listed(`${header(2 * HEAD_BYTES, true)}\n${prompt}`)).toEqual([]);
     expect(listed(`${header(2 * HEAD_BYTES, false)}\n${prompt}`)).toEqual([]);
-    // byte boundaries: a header whose newline is the read's last byte is whole and checked
     expect(listed(`${header(HEAD_BYTES - 1, false)}\n${prompt}`)).toEqual([ID(1)]);
     expect(listed(`${header(HEAD_BYTES - 1, true)}\n${prompt}`)).toEqual([]);
-    // one byte longer fills the read without its newline: not listed
     expect(listed(`${header(HEAD_BYTES, false)}\n${prompt}`)).toEqual([]);
-    // a file that is only its header, without a newline, ends within the read
     expect(listed(header(HEAD_BYTES - 1, false))).toEqual([ID(1)]);
-    // a malformed first line, or a first record that is not session_meta, is no rollout
     expect(listed(`{"type":"session_meta","payload":\n${prompt}`)).toEqual([]);
     expect(listed(`${JSON.stringify({ type: "event_msg", payload: { id: ID(1), cwd: CWD, source: "cli" } })}\n${prompt}`)).toEqual([]);
   });
@@ -296,7 +282,7 @@ describe("listSessions", () => {
     expect(rows).toHaveLength(MAX_ROWS);
   });
 
-  it.skipIf(!SYMLINKS)(`counts every path resolution against the ${MAX_STATS} checks, whether it resolves, fails or lands outside`, () => {
+  it.skipIf(!SYMLINKS)(`counts every path resolution against the ${MAX_STATS} checks, whether it resolves, fails or lands outside`, async () => {
     const home = newHome();
     mkdirSync(piStore(home), { recursive: true });
     const outside = join(root, `outside-links-${homes}`);
@@ -306,7 +292,7 @@ describe("listSessions", () => {
     for (let n = 0; n < 100; n++) symlinkSync(join(outside, "elsewhere.jsonl"), join(piStore(home), `outside-${n}.jsonl`));
     let resolutions = 0;
     let stats = 0;
-    const rows = listSessions("pi", CWD, {
+    const rows = await listSessions("pi", CWD, {
       home, env: {},
       resolve: (path) => { resolutions++; return realpathSync(path); },
       stat: (path, bigint) => { stats++; return statAs(path, bigint); },
@@ -316,7 +302,7 @@ describe("listSessions", () => {
     expect(resolutions + stats).toBeLessThanOrEqual(MAX_STATS);
   });
 
-  it.skipIf(!SYMLINKS)("reads nothing from a session file swapped for a link out of the store after it was checked", () => {
+  it.skipIf(!SYMLINKS)("reads nothing from a session file swapped for a link out of the store after it was checked", async () => {
     const home = newHome();
     mkdirSync(piStore(home), { recursive: true });
     const outside = join(root, `outside-swap-${homes}`);
@@ -325,7 +311,7 @@ describe("listSessions", () => {
     const session = join(piStore(home), "session.jsonl");
     writeFileSync(session, piHeader(ID(1)) + piPrompt("inside the store"));
     const checked = realpathSync(session);
-    const rows = listSessions("pi", CWD, {
+    const rows = await listSessions("pi", CWD, {
       home, env: {},
       // the file is checked, then swapped for a link out of the store before it is opened
       stat: (path, bigint) => {
@@ -382,29 +368,38 @@ describe("listSessions", () => {
     expect(rows).toEqual([]);
   });
 
-  it.skipIf(!SYMLINKS)("gives a reader only the checked file, so no reader can read a file swapped in after the check", () => {
+  it.skipIf(!SYMLINKS)("gives a head reader only the checked descriptor, never an unchecked path", () => {
     const home = newHome();
-    mkdirSync(piStore(home), { recursive: true });
+    const store = join(home, ".omp", "agent", "sessions", FOLDERS.omp!);
+    mkdirSync(store, { recursive: true });
     const outside = join(root, `outside-reader-${homes}`);
     mkdirSync(outside);
     writeFileSync(join(outside, "secret.jsonl"), piHeader(ID(9)) + piPrompt("outside the store"));
-    const session = join(piStore(home), "session.jsonl");
+    const session = join(store, "session.jsonl");
     writeFileSync(session, piHeader(ID(1)) + piPrompt("inside the store"));
     const checked = realpathSync(session);
-    const rows = listSessions("pi", CWD, {
+    let swap = false;
+    const targets: Array<number | string> = [];
+    const listed = () => listSessions("omp", CWD, {
       home, env: {},
       stat: (path, bigint) => {
         const stat = statAs(path, bigint);
-        if (path === checked) { rmSync(path); symlinkSync(join(outside, "secret.jsonl"), path); }
+        if (path === checked && swap) { rmSync(path); symlinkSync(join(outside, "secret.jsonl"), path); }
         return stat;
       },
-      // a reader that does no check of its own: given a path it would follow the link
-      readHead: ((target: number | string, max: number) => typeof target === "number"
-        ? (() => { const buffer = Buffer.alloc(max); return buffer.subarray(0, readSync(target, buffer, 0, max, 0)); })()
-        : readFileSync(target).subarray(0, max)) as never,
+      // A deliberately unchecked reader: handed a path, it would follow the swapped-in link.
+      readHead: ((target: number | string, max: number) => {
+        targets.push(target);
+        if (typeof target !== "number") return readFileSync(target).subarray(0, max);
+        const buffer = Buffer.alloc(max);
+        return buffer.subarray(0, readSync(target, buffer, 0, max, 0));
+      }) as never,
     });
-    expect(rows.map((row) => row.firstMessage)).not.toContain("outside the store");
-    expect(rows).toEqual([]);
+    expect(listed().map((row) => row.firstMessage)).toEqual(["inside the store"]);
+    expect(targets.map((target) => typeof target)).toEqual(["number"]);
+    swap = true;
+    expect(listed()).toEqual([]);
+    expect(targets).toHaveLength(1);
   });
 
   // NTFS file IDs often pass 2^53: two that differ only in their low bits round to one number
@@ -412,19 +407,19 @@ describe("listSessions", () => {
   const withIno = <T extends Stats | BigIntStats>(stat: T, ino: bigint): T =>
     Object.assign(Object.create(Object.getPrototypeOf(stat) as object) as T, stat, { ino: typeof stat.ino === "bigint" ? ino : Number(ino) });
 
-  it("refuses a session file whose opened identity differs from the checked one only past 2^53", () => {
+  it("refuses a session file whose opened identity differs from the checked one only past 2^53", async () => {
     const home = newHome();
     mkdirSync(piStore(home), { recursive: true });
     const session = join(piStore(home), "session.jsonl");
     writeFileSync(session, piHeader(ID(1)) + piPrompt("inside the store"));
     const checked = realpathSync(session);
-    const listed = (opened: bigint) => listSessions("pi", CWD, {
+    const listed = async (opened: bigint) => (await listSessions("pi", CWD, {
       home, env: {},
       stat: (path, bigint) => path === checked ? withIno(statAs(path, bigint), NEAR + 1n) : statAs(path, bigint),
       fstat: (fd, bigint) => withIno(bigint ? fstatSync(fd, { bigint: true }) : fstatSync(fd), opened),
-    }).map((row) => row.id);
-    expect(listed(NEAR + 1n)).toEqual([ID(1)]);
-    expect(listed(NEAR + 2n)).toEqual([]);
+    })).map((row) => row.id);
+    expect(await listed(NEAR + 1n)).toEqual([ID(1)]);
+    expect(await listed(NEAR + 2n)).toEqual([]);
   });
 
   it("refuses a SQLite store whose opened descriptor differs from the checked one only past 2^53", () => {
@@ -470,16 +465,44 @@ describe("listSessions", () => {
     expect(rows).toEqual([]);
   });
 
+  it("finds Windows Hermes under LOCALAPPDATA, where 0.21.5 keeps it, and an earlier build's root only while it is the only store", () => {
+    const home = newHome();
+    const local = join(home, "Local");
+    install("hermes", home);
+    mkdirSync(local);
+    renameSync(join(home, ".hermes"), join(local, "hermes"));
+    expect(listSessions("hermes", CWD, { home, env: { LOCALAPPDATA: local }, platform: "win32" }).map((row) => row.id)).toEqual(EXPECTED.hermes);
+    const legacy = newHome();
+    install("hermes", legacy);
+    expect(listSessions("hermes", CWD, { home: legacy, env: { LOCALAPPDATA: join(legacy, "Local") }, platform: "win32" }).map((row) => row.id)).toEqual(EXPECTED.hermes);
+  });
+
+  it("looks for stores under the OS's home, never a relative path, when the environment names none", () => {
+    const looked: string[] = [];
+    listSessions("claude", CWD, { env: {}, platform: "linux", stat: (path, bigint) => { looked.push(path); return statAs(path, bigint); } });
+    expect(looked.length).toBeGreaterThan(0);
+    expect(looked.filter((path) => !isAbsolute(path))).toEqual([]);
+  });
+
+  it("counts Windows Hermes's home probes against the listing's checks", () => {
+    const home = newHome();
+    const looked: string[] = [];
+    const stat = (path: string, bigint?: boolean) => { looked.push(path); return statAs(path, bigint); };
+    expect(listSessions("hermes", CWD, { home, env: { LOCALAPPDATA: join(home, "Local") }, platform: "win32", spent: MAX_STATS, stat })).toEqual([]);
+    expect(looked).toEqual([]);
+    listSessions("hermes", CWD, { home, env: { LOCALAPPDATA: join(home, "Local") }, platform: "win32", stat });
+    expect(looked).toContain(join(home, "Local", "hermes", "state.db"));
+  });
+
+  it("looks in USERPROFILE on Windows when no home is given, even with HOME set", () => {
+    const profile = newHome();
+    install("hermes", profile);
+    mkdirSync(join(profile, "AppData", "Local"), { recursive: true });
+    renameSync(join(profile, ".hermes"), join(profile, "AppData", "Local", "hermes"));
+    expect(listSessions("hermes", CWD, { env: { HOME: newHome(), USERPROFILE: profile }, platform: "win32" }).map((row) => row.id)).toEqual(EXPECTED.hermes);
+  });
+
   const sideFiles = (dir: string) => readdirSync(dir).filter((name) => /-(wal|shm)$/.test(name)).sort();
-  /**
-   * A writer whose last close removes its -wal and -shm, as SQLite does by default. Bun on macOS
-   * uses the system SQLite, which keeps them (persistent WAL) unless the connection asks otherwise.
-   */
-  const departingWriter = (db: string) => {
-    const writer = new Database(db);
-    writer.fileControl(sqliteConstants.SQLITE_FCNTL_PERSIST_WAL, 0);
-    return writer;
-  };
 
   it("writes no -wal or -shm into a closed WAL store when no writer arrives", () => {
     const home = newHome();
@@ -492,7 +515,6 @@ describe("listSessions", () => {
     let reads = 0;
     expect(listSessions("hermes", CWD, { home, env: {}, opened: () => { reads++; } }).map((row) => row.id)).toEqual(EXPECTED.hermes);
     expect(sideFiles(dirname(db))).toEqual(before);
-    // nobody wrote meanwhile: the immutable read stands, and the store is read once
     expect(reads).toBe(1);
   });
 
@@ -508,8 +530,6 @@ describe("listSessions", () => {
     try {
       const rows = listSessions("hermes", CWD, {
         home, env: {},
-        // between the immutable open and the query, another connection writes and checkpoints into the
-        // main file (an agent opening its store, writing, checkpointing); it stays open, as a writer does
         opened: (_path, immutable) => {
           reads++;
           if (!immutable || writer) return;
@@ -529,10 +549,28 @@ describe("listSessions", () => {
         ["20261002_090000_fx0002", "rewritten prompt"],
         ["20261001_090000_fx0001", "rewritten prompt"],
       ]);
-      // the immutable read, then the one read as SQLite reads a store being written
       expect(reads).toBe(2);
     } finally { writer?.close(); }
   });
+
+  /**
+   * Returns once the kernel's file clock has moved past `ctimeNs`. A kernel without fine-grained file timestamps (Linux
+   * before 6.13) stamps every change within one tick, a few milliseconds, with the same time: a change made in the tick of
+   * the one before looks like no change to a reader that compares times and sizes.
+   */
+  function afterFileClock(ctimeNs: bigint): void {
+    const dir = mkdtempSync(join(tmpdir(), "file-clock-"));
+    const probe = join(dir, "probe");
+    // a clock set back while it waits would keep it here: a tick is milliseconds, so seconds mean a stuck clock
+    const deadline = performance.now() + 2_000;
+    try {
+      for (let seen = -1n; seen <= ctimeNs;) {
+        if (performance.now() > deadline) throw new Error(`the file clock stayed at or before ${ctimeNs} ns: the probe's change time is ${seen} ns`);
+        writeFileSync(probe, "");
+        seen = statSync(probe, { bigint: true }).ctimeNs;
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
 
   it("reads a WAL store immutable once more, writing nothing into it, when its writer came and went during the read", () => {
     const home = newHome();
@@ -550,21 +588,20 @@ describe("listSessions", () => {
       opened: (_path, immutable) => {
         reads++;
         if (!immutable || afterWriter) return;
-        const writer = departingWriter(db);
+        afterFileClock(statSync(db, { bigint: true }).ctimeNs);
+        const writer = new Database(db);
         writer.exec("UPDATE messages SET content = 'rewritten prompt' WHERE role = 'user'");
         writer.exec("PRAGMA wal_checkpoint(TRUNCATE)");
         writer.close();
         afterWriter = sideFiles(dirname(db));
       },
     });
-    // the listing made no side file of its own
     expect(sideFiles(dirname(db))).toEqual(afterWriter!);
     expect(rows.map((row) => row.firstMessage)).toEqual(["rewritten prompt", "rewritten prompt"]);
     expect(reads).toBe(2);
   });
 
   it("lists nothing when a writer changes the WAL store during both immutable reads", () => {
-    // Given a closed WAL store and a writer that checkpoints and closes during each open.
     const home = newHome();
     install("hermes", home);
     const db = join(home, ".hermes", "state.db");
@@ -573,23 +610,20 @@ describe("listSessions", () => {
     setup.close();
     const modes: boolean[] = [];
 
-    // When both immutable reads race a change to the main file.
     const rows = listSessions("hermes", CWD, {
       home, env: {},
       opened: (_path, immutable) => {
         modes.push(immutable);
-        const writer = departingWriter(db);
+        const writer = new Database(db);
         try {
           writer.query("UPDATE messages SET content = ? WHERE role = 'user'").run(`rewritten prompt ${modes.length}`);
           writer.exec("PRAGMA wal_checkpoint(TRUNCATE)");
         } finally { writer.close(); }
-        // Distinct fixed mtimes expose each change even within one filesystem timestamp tick.
         const seconds = 1_790_000_000 + modes.length;
         utimesSync(db, seconds, seconds);
       },
     });
 
-    // Then the second immutable result is discarded, with no third attempt.
     expect(modes).toEqual([true, true]);
     expect(rows).toEqual([]);
   });
@@ -605,7 +639,6 @@ describe("listSessions", () => {
     let reads = 0;
     const rows = listSessions("hermes", CWD, {
       home, env: {},
-      // the first read fails (its connection is gone) while nobody writes: nothing changed, so it is not read again
       opened: (_path, immutable, opened) => { if (reads++ === 0 && immutable) opened.close(); },
     });
     expect(sideFiles(dirname(db))).toEqual(before);
@@ -620,7 +653,6 @@ describe("listSessions", () => {
     const writer = new Database(db);
     writer.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; PRAGMA wal_checkpoint(TRUNCATE)");
     writer.exec("UPDATE messages SET content = 'only in the log' WHERE session_id = '20261002_090000_fx0002' AND role = 'user'");
-    // a store restored from a copy: its main file and a valid -wal, no -shm
     const restored = newHome();
     mkdirSync(join(restored, ".hermes"));
     copyFileSync(db, join(restored, ".hermes", "state.db"));
@@ -646,7 +678,6 @@ describe("listSessions", () => {
       const listed = listSessions("hermes", CWD, {
         home, env: {},
         opened: () => { opened = true; },
-        // once SQLite has opened the store, its path reports another file
         stat: (path, bigint) => path === checked && opened ? withIno(statAs(path, bigint), NEAR + 9n) : statAs(path, bigint),
       });
       expect([wal, listed]).toEqual([wal, []]);
@@ -661,7 +692,6 @@ describe("listSessions", () => {
     // a writer whose uncommitted pages reach the main file (a tiny cache spills them), then a crash:
     // the main file and its hot -journal, as they are on disk
     writer.exec("PRAGMA journal_mode = DELETE; PRAGMA synchronous = OFF");
-    // Setup needs no disk syncs; eight padded rows still spill beyond the crash's one-page cache.
     writer.transaction(() => {
       writer.exec(readFileSync(join(FIXTURES, "hermes", "dot-hermes", "state.sql"), "utf8").replaceAll(":cwd", sql(CWD)));
       for (let n = 0; n < 8; n++) writer.query("INSERT INTO messages (session_id, role, content, timestamp) VALUES ('20261004_090000_fx0004', 'assistant', ?, 1791104401)").run(`pad ${"x".repeat(500)}`);
@@ -699,16 +729,93 @@ describe("listSessions", () => {
   it(`lists a database whose check is the ${MAX_STATS}th: its identity after the open is part of that check`, () => {
     const home = newHome();
     install("hermes", home);
-    // a Hermes listing spends 6 checks up to its database's identity: the cwd's canonical form, the
-    // store's stat and resolution, the database's and its folder's resolutions, then the identity
     const listed = (spent: number) => listSessions("hermes", CWD, { home, env: {}, spent }).length;
     expect(listed(MAX_STATS - 7)).toBe(2);
     expect(listed(MAX_STATS - 6)).toBe(2);
-    // one check further and the identity is past the bound: nothing is listed
     expect(listed(MAX_STATS - 5)).toBe(0);
   });
 
-  // the entries a listing walks, taken or passed over, as the opendir seam counts them
+  // the store hermes-agent's own SessionDB made, and what Hermes answered about each row
+  // (scripts/hermes-history-schema-probe.ts)
+  const HERMES_NATIVE = join(import.meta.dir, "fixtures", "hermes-history");
+  const hermesEvidence = JSON.parse(readFileSync(join(HERMES_NATIVE, "evidence.json"), "utf8")) as {
+    native_list_in_cwd: string[]; rows: Array<{ id: string; kind: string; resume_opens: string }>;
+    decision: { proven: Array<{ id: string }> };
+  };
+  const nativeHermes = (home: string, change?: string) => {
+    mkdirSync(join(home, ".hermes"));
+    const db = new Database(join(home, ".hermes", "state.db"), { create: true });
+    db.transaction(() => db.exec(readFileSync(join(HERMES_NATIVE, "state.sql"), "utf8").replaceAll(":cwd", sql(CWD))))();
+    if (change) db.exec(change);
+    db.close();
+  };
+  const kindOf = (id: string) => hermesEvidence.rows.find((row) => row.id === id)!.kind;
+
+  it("lists Hermes's branched and reset conversations of the folder with their own ids, and none of its other children", () => {
+    const home = newHome();
+    nativeHermes(home);
+    const rows = listSessions("hermes", CWD, { home, env: {} });
+    // left out, as Hermes resumes each as another row: fx0106 (an older branch branched again) as
+    // fx0119, fx0121 through its empty child as fx0123, fx0129 (no end reason) as its unmarked child,
+    // fx0132 (a legacy branch compressed later) as its continuation; fx0135, a reset compressed later,
+    // resumes as itself
+    expect(rows.map((row) => `${row.id.slice(-6)} ${kindOf(row.id)}`)).toEqual([
+      "fx0135 reset", "fx0134 root", "fx0131 root", "fx0128 root", "fx0125 branch", "fx0124 root", "fx0120 root", "fx0119 legacy-branch", "fx0110 branch",
+      "fx0109 root", "fx0108 legacy-reset", "fx0107 root", "fx0105 root", "fx0104 reset", "fx0103 root",
+      "fx0102 branch", "fx0101 root",
+    ]);
+    expect(rows.filter((row) => kindOf(row.id) !== "root").map((row) => row.id).sort())
+      .toEqual(hermesEvidence.decision.proven.map((row) => row.id).sort());
+    for (const row of rows) {
+      expect(hermesEvidence.native_list_in_cwd).toContain(row.id);
+      if (kindOf(row.id) !== "root") expect(hermesEvidence.rows.find((made) => made.id === row.id)!.resume_opens).toBe(row.id);
+      expect(row.resume?.argv).toEqual(["hermes", "--resume", row.id]);
+    }
+    const child = rows.find((row) => row.id.endsWith("fx0104"))!;
+    expect([child.title, child.firstMessage, child.startedAt]).toEqual(["Fixture native reset", "Fixture hermes native reset prompt", "2026-10-10T09:30:00.000Z"]);
+  });
+
+  it("hides an unmarked Hermes child that started before its parent ended branched", () => {
+    const home = newHome();
+    nativeHermes(home, `INSERT INTO sessions (id, source, parent_session_id, started_at, cwd) VALUES ('20261010_094500_fx0199', 'cli', '20261010_094000_fx0105', 1791625500, ${sql(CWD)})`);
+    const plain = newHome();
+    nativeHermes(plain);
+    expect(listSessions("hermes", CWD, { home, env: {} }).map((row) => row.id))
+      .toEqual(listSessions("hermes", CWD, { home: plain, env: {} }).map((row) => row.id));
+  });
+
+  it("hides a Hermes child that ended in a compression whose continuation holds no messages yet", () => {
+    const home = newHome();
+    // Hermes's resume still opens the continuation (get_compression_tip reads no messages)
+    nativeHermes(home, "DELETE FROM messages WHERE session_id = '20261010_134000_fx0133'");
+    const plain = newHome();
+    nativeHermes(plain);
+    expect(listSessions("hermes", CWD, { home, env: {} }).map((row) => row.id))
+      .toEqual(listSessions("hermes", CWD, { home: plain, env: {} }).map((row) => row.id));
+  });
+
+  it(`walks Hermes's resume for the folder's newest ${HERMES_CANDIDATES} roots and branch or reset children alone`, () => {
+    const home = newHome();
+    nativeHermes(home, `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${HERMES_CANDIDATES - 1})
+      INSERT INTO sessions (id, source, parent_session_id, model_config, started_at, last_activity_at, cwd)
+      SELECT 'newer_branch_' || i, 'cli', '20261010_090000_fx0101', '{"_branched_from": "20261010_090000_fx0101"}', 1800000000 + i, 1800000000 + i, ${sql(CWD)} FROM n;
+      INSERT INTO sessions (id, source, parent_session_id, started_at) SELECT 'newer_child_' || substr(id, 14), 'cli', id, started_at + 1 FROM sessions WHERE id LIKE 'newer_branch_%';
+      INSERT INTO messages (session_id, role, content, timestamp) SELECT id, 'user', 'newer', started_at FROM sessions WHERE id LIKE 'newer_child_%';`);
+    expect(listSessions("hermes", CWD, { home, env: {} }).map((row) => row.id)).toEqual(["20261010_136000_fx0135"]);
+  });
+
+  for (const [store, change] of [
+    ["lacks a column its children are told apart by", "ALTER TABLE sessions DROP COLUMN model_config"],
+    ["has a newer schema than the one proven", "UPDATE schema_version SET version = 32"],
+    ["has no schema version", "DROP TABLE schema_version"],
+  ] as const) {
+    it(`lists a Hermes store's roots alone when it ${store}`, () => {
+      const home = newHome();
+      nativeHermes(home, change);
+      expect(listSessions("hermes", CWD, { home, env: {} }).map((row) => kindOf(row.id))).toEqual(Array(10).fill("root"));
+    });
+  }
+
   const walking = () => {
     const seen = { walked: 0, lstats: 0 };
     const opendir = (dir: string): Dir => {
@@ -725,7 +832,6 @@ describe("listSessions", () => {
     const home = newHome();
     const project = join(home, ".claude", "projects", claudeProjectDir(CWD));
     mkdirSync(project, { recursive: true });
-    // a project of folders the listing passes over (Claude's per-session folders), and a few sessions
     for (let n = 0; n < MAX_ENTRIES + 4000; n++) mkdirSync(join(project, `folder-${n}`));
     for (let n = 0; n < 10; n++) writeFileSync(join(project, `${n.toString(16).padStart(8, "0")}-0000-4000-8000-000000000000.jsonl`), "");
     const { seen, opendir, lstat } = walking();
@@ -778,7 +884,6 @@ describe("listSessions", () => {
     const home = newHome();
     const project = join(home, ".claude", "projects", claudeProjectDir(CWD));
     mkdirSync(project, { recursive: true });
-    // a folder of more entries than the walk takes, all passed over, made up by the opendir seam
     let walked = 0;
     const opendir = (dir: string): Dir => {
       if (dir !== project) return opendirSync(dir);
@@ -792,13 +897,13 @@ describe("listSessions", () => {
     expect(walked).toBe(MAX_WALK);
   });
 
-  it(`reads at most ${MAX_ENTRIES} entries of a folder, however many it holds`, () => {
+  it(`reads at most ${MAX_ENTRIES} entries of a folder, however many it holds`, async () => {
     const home = newHome();
     mkdirSync(piStore(home), { recursive: true });
     for (let n = 0; n < MAX_ENTRIES + 500; n++) writeFileSync(join(piStore(home), `s-${n}.jsonl`), "");
     let looked = 0;
     try {
-      listSessions("pi", CWD, { home, env: {}, lstat: (path) => { looked++; return lstatSync(path); } });
+      await listSessions("pi", CWD, { home, env: {}, lstat: (path) => { looked++; return lstatSync(path); } });
     } finally {
       // removed here, inside this test's own time: on NTFS making and removing them takes seconds
       rmSync(home, { recursive: true, force: true });
@@ -824,7 +929,6 @@ describe("listSessions", () => {
     expect(listSessions("claude", CWD, { home, env: {} }).map((row) => row.id)).toEqual(newest);
   });
 
-  // more entries than the 4096 the listing once took: which ones it saw followed readdir order
   for (const [count, folders] of [[2500, true], [5000, false]] as const) {
     it(`keeps the newest ${MAX_ROWS} of ${count} Claude sessions${folders ? " with their per-session folders" : ""}, whatever the readdir order`, () => {
       const home = newHome();
@@ -835,7 +939,6 @@ describe("listSessions", () => {
         const id = `${n.toString(16).padStart(8, "0")}-0000-4000-8000-000000000000`;
         const path = join(project, `${id}.jsonl`);
         writeFileSync(path, `${JSON.stringify({ type: "user", cwd: CWD, message: { role: "user", content: `prompt ${n}` } })}\n`);
-        // the times follow neither the names nor the order the files were made in
         const at = (n * 7919) % count;
         utimesSync(path, 1_790_000_000 + at, 1_790_000_000 + at);
         // Claude keeps a folder of subagent transcripts beside a session
@@ -877,8 +980,6 @@ describe("listSessions", () => {
     let looked = 0;
     const rows = listSessions("grok", CWD, { home, env: {}, lstat: (path) => { looked++; return lstatSync(path); } });
     expect(rows).toHaveLength(MAX_ROWS);
-    // each of the 100 folders timed once: at least one lstat (its files, else itself), at most its two
-    // files' times, never those times twice
     expect(looked).toBeGreaterThanOrEqual(100);
     expect(looked).toBeLessThanOrEqual(2 * 100);
   });
@@ -930,7 +1031,6 @@ describe("listSessions", () => {
       stat: (path, bigint) => { stats++; return bigint ? statSync(path, { bigint: true }) : statSync(path); },
     });
     expect(rows).toHaveLength(5);
-    // the store, five summaries, and both folders of each of the five sessions
     expect(stats).toBe(1 + 5 + 5 * 2);
   });
 
@@ -971,7 +1071,6 @@ describe("listSessions", () => {
     });
     expect(rows.map((row) => row.id)).toEqual([ID(3)]);
     expect(resolved).toEqual(["C:\\PROGRA~1\\PROJEC~1"]);
-    // stat calls: the store and the session's summary (the one resolution is budgeted, through realpath)
     expect(stats).toBe(2);
   });
 
@@ -990,14 +1089,31 @@ describe("listSessions", () => {
     expect(resolved).toEqual([SHORT]);
   });
 
-  it("finds a pi session folder of a Windows short-name cwd's long name", () => {
+  it("finds a pi session folder of a Windows short-name cwd's long name", async () => {
     const home = newHome();
     const folder = join(home, ".pi", "agent", "sessions", "--C--Program Files-Project Folder--");
     mkdirSync(folder, { recursive: true });
     writeFileSync(join(folder, "long.jsonl"), piHeader(ID(3), LONG) + piPrompt("long-name prompt"));
     const resolved: string[] = [];
-    expect(listSessions("pi", SHORT, { home, env: {}, platform: "win32", realpath: shortAlias(resolved) }).map((row) => row.id)).toEqual([ID(3)]);
+    expect((await listSessions("pi", SHORT, { home, env: {}, platform: "win32", realpath: shortAlias(resolved) })).map((row) => row.id)).toEqual([ID(3)]);
     expect(resolved).toEqual([SHORT]);
+  });
+
+  it("lists omp's sessions from the store its environment moves them to (#3746)", () => {
+    const home = newHome();
+    const write = (store: string, id: string) => {
+      mkdirSync(join(store, FOLDERS.omp!), { recursive: true });
+      writeFileSync(join(store, FOLDERS.omp!, `${id}.jsonl`), piHeader(id) + piPrompt(id));
+    };
+    write(join(home, ".omp", "agent", "sessions"), ID(1));
+    write(join(home, "xdg-data", "omp", "sessions"), ID(2));
+    write(join(home, ".omp-work", "agent", "sessions"), ID(3));
+    const ids = (env: Record<string, string>, platform: NodeJS.Platform = "darwin") => listSessions("omp", CWD, { home, env, platform }).map((row) => row.id);
+    expect(ids({})).toEqual([ID(1)]);
+    expect(ids({ XDG_DATA_HOME: join(home, "xdg-data") })).toEqual([ID(2)]);
+    expect(ids({ XDG_DATA_HOME: join(home, "xdg-data") }, "linux")).toEqual([ID(2)]);
+    expect(ids({ PI_CONFIG_DIR: ".omp-work" })).toEqual([ID(3)]);
+    expect(ids({ XDG_DATA_HOME: join(home, "nothing-here") })).toEqual([ID(1)]);
   });
 
   it("finds omp's temp-scoped folder when TEMP is a Windows short-name alias of the cwd's base", () => {
@@ -1035,17 +1151,17 @@ describe("listSessions", () => {
     });
   }
 
-  it("lists a pi session only in a layout version pi documents", () => {
+  it("lists a pi session only in a layout version pi documents", async () => {
     const home = newHome();
     mkdirSync(piStore(home), { recursive: true });
     const header = (id: string, version?: number) => `${JSON.stringify({ type: "session", ...(version === undefined ? {} : { version }), id, timestamp: "2026-10-01T09:00:00.000Z", cwd: CWD })}\n`;
     writeFileSync(join(piStore(home), "future.jsonl"), header("future", 999) + piPrompt("future"));
     writeFileSync(join(piStore(home), "v1.jsonl"), header("v1") + piPrompt("v1"));
     writeFileSync(join(piStore(home), "v2.jsonl"), header("v2", 2) + piPrompt("v2"));
-    expect(listSessions("pi", CWD, { home, env: {} }).map((row) => row.id).sort()).toEqual(["v1", "v2"]);
+    expect((await listSessions("pi", CWD, { home, env: {} })).map((row) => row.id).sort()).toEqual(["v1", "v2"]);
   });
 
-  it("puts the most recently written session first, whatever its file name", () => {
+  it("puts the most recently written session first, whatever its file name", async () => {
     const home = newHome();
     mkdirSync(piStore(home), { recursive: true });
     for (const [name, seconds] of [["2026-10-01T09-00-00_a.jsonl", 1_790_000_300], ["2026-10-02T09-00-00_b.jsonl", 1_790_000_100], ["2026-10-03T09-00-00_c.jsonl", 1_790_000_200]] as const) {
@@ -1053,14 +1169,122 @@ describe("listSessions", () => {
       writeFileSync(path, piHeader(name) + piPrompt(name));
       utimesSync(path, seconds, seconds);
     }
-    expect(listSessions("pi", CWD, { home, env: {} }).map((row) => row.id)).toEqual(["2026-10-01T09-00-00_a.jsonl", "2026-10-03T09-00-00_c.jsonl", "2026-10-02T09-00-00_b.jsonl"]);
+    expect((await listSessions("pi", CWD, { home, env: {} })).map((row) => row.id)).toEqual(["2026-10-01T09-00-00_a.jsonl", "2026-10-03T09-00-00_c.jsonl", "2026-10-02T09-00-00_b.jsonl"]);
   });
 
-  it("gives no resume command for an id that could be read as an option", () => {
+  it("gives no resume command for an id that could be read as an option", async () => {
     const home = newHome();
     mkdirSync(piStore(home), { recursive: true });
     writeFileSync(join(piStore(home), "flag.jsonl"), piHeader("--yolo") + piPrompt("flag"));
-    expect(listSessions("pi", CWD, { home, env: {} }).map((row) => [row.id, row.resume])).toEqual([["--yolo", null]]);
+    expect((await listSessions("pi", CWD, { home, env: {} })).map((row) => [row.id, row.resume])).toEqual([["--yolo", null]]);
+  });
+
+  it("reads Claude tail titles past HEAD_BYTES with bounded reads and customTitle precedence", () => {
+    const home = newHome();
+    const project = join(home, ".claude", "projects", claudeProjectDir(CWD));
+    mkdirSync(project, { recursive: true });
+    const big = JSON.stringify({ type: "assistant", message: { role: "assistant", content: "x".repeat(2 * 1024 * 1024) } });
+
+    const s1 = join(project, `${ID(1)}.jsonl`);
+    writeFileSync(s1, [
+      JSON.stringify({ type: "user", cwd: CWD, timestamp: "2026-10-01T09:00:00.000Z", message: { role: "user", content: "prompt 1" } }),
+      JSON.stringify({ type: "custom-title", customTitle: "Early Rename", sessionId: ID(1) }),
+      big,
+      JSON.stringify({ type: "custom-title", customTitle: "Final Rename", sessionId: ID(1) }),
+      JSON.stringify({ type: "ai-title", aiTitle: "Later AI Title", sessionId: ID(1) }),
+      JSON.stringify({ type: "summary", summary: "Later Compaction Summary" }),
+    ].join("\n") + "\n");
+    utimesSync(s1, 1_790_000_300, 1_790_000_300);
+
+    const s2 = join(project, `${ID(2)}.jsonl`);
+    writeFileSync(s2, [
+      JSON.stringify({ type: "user", cwd: CWD, timestamp: "2026-10-02T09:00:00.000Z", message: { role: "user", content: "prompt 2" } }),
+      big,
+      JSON.stringify({ type: "ai-title", aiTitle: "Tail AI Title", sessionId: ID(2) }),
+      JSON.stringify({ type: "summary", summary: "Compaction Summary" }),
+    ].join("\n") + "\n");
+    utimesSync(s2, 1_790_000_200, 1_790_000_200);
+
+    const s3 = join(project, `${ID(3)}.jsonl`);
+    writeFileSync(s3, [
+      JSON.stringify({ type: "user", cwd: CWD, timestamp: "2026-10-03T09:00:00.000Z", message: { role: "user", content: "prompt 3" } }),
+      big,
+      JSON.stringify({ type: "summary", summary: "Tail Summary Only" }),
+      // another session's title, as lines a forked session copied: it names that session, not this one
+      JSON.stringify({ type: "custom-title", customTitle: "Forked Session Title", sessionId: ID(9) }),
+    ].join("\n") + "\n");
+    utimesSync(s3, 1_790_000_100, 1_790_000_100);
+
+    // A lossy-folder collision whose recorded cwd differs must not spend a tail read.
+    const other = join(project, `${ID(4)}.jsonl`);
+    writeFileSync(other, [
+      JSON.stringify({ type: "user", cwd: "/other/project", timestamp: "2026-10-04T09:00:00.000Z", message: { role: "user", content: "other" } }),
+      big,
+      JSON.stringify({ type: "custom-title", customTitle: "Other Cwd Title", sessionId: ID(4) }),
+    ].join("\n") + "\n");
+    utimesSync(other, 1_790_000_400, 1_790_000_400);
+    // one whose head is cut inside its first record holds no cwd there: the tail's cwd decides
+    const cut = join(project, `${ID(5)}.jsonl`);
+    writeFileSync(cut, [
+      JSON.stringify({ type: "user", cwd: "/other/project", timestamp: "2026-10-05T09:00:00.000Z", message: { role: "user", content: "y".repeat(HEAD_BYTES) } }),
+      JSON.stringify({ type: "user", cwd: "/other/project", message: { role: "user", content: "other" } }),
+      JSON.stringify({ type: "custom-title", customTitle: "Other Cwd Cut Title", sessionId: ID(5) }),
+    ].join("\n") + "\n");
+    utimesSync(cut, 1_790_000_500, 1_790_000_500);
+
+    let headBytes = 0;
+    let tailBytes = 0;
+    let tailCalls = 0;
+    const rows = listSessions("claude", CWD, {
+      home,
+      env: {},
+      readHead: (fd, max) => {
+        const buffer = Buffer.alloc(max);
+        const got = readSync(fd, buffer, 0, max, 0);
+        headBytes += got;
+        return buffer.subarray(0, got);
+      },
+      readTail: (fd, offset, max) => {
+        const buffer = Buffer.alloc(max);
+        const got = readSync(fd, buffer, 0, max, offset);
+        tailCalls++;
+        tailBytes += got;
+        return buffer.subarray(0, got);
+      },
+    });
+    expect(rows.map((row) => [row.id, row.title, row.firstMessage])).toEqual([
+      [ID(1), "Final Rename", "prompt 1"],
+      [ID(2), "Tail AI Title", "prompt 2"],
+      [ID(3), "Tail Summary Only", "prompt 3"],
+    ]);
+    expect(headBytes).toBe(5 * HEAD_BYTES);
+    expect(tailCalls).toBe(4);
+    // each tail read takes the byte before its window, which tells a whole first line from a cut one
+    expect(tailBytes).toBe(4 * (TAIL_BYTES + 1));
+  });
+
+  it.skipIf(!SYMLINKS)("refuses a Claude transcript swapped for an outside link before its tail read", () => {
+    const home = newHome();
+    const project = join(home, ".claude", "projects", claudeProjectDir(CWD));
+    const outside = join(root, `claude-tail-outside-${homes}`);
+    mkdirSync(project, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    const secret = join(outside, "secret.jsonl");
+    writeFileSync(secret, `${" ".repeat(HEAD_BYTES + 4096)}\n${JSON.stringify({ type: "custom-title", customTitle: "outside secret title", sessionId: ID(1) })}\n`);
+    const transcript = join(project, `${ID(1)}.jsonl`);
+    writeFileSync(transcript, `${JSON.stringify({ type: "user", cwd: CWD, timestamp: "2026-10-01T09:00:00.000Z", message: { role: "user", content: "inside prompt" } })}\n${JSON.stringify({ type: "assistant", message: { role: "assistant", content: "x".repeat(HEAD_BYTES + 4096) } })}\n`);
+    const rows = listSessions("claude", CWD, {
+      home,
+      env: {},
+      readHead: (fd, max) => {
+        const buffer = Buffer.alloc(max);
+        const got = readSync(fd, buffer, 0, max, 0);
+        rmSync(transcript);
+        symlinkSync(secret, transcript);
+        return buffer.subarray(0, got);
+      },
+    });
+    expect(rows.map((row) => [row.id, row.title, row.firstMessage])).toEqual([[ID(1), null, "inside prompt"]]);
   });
 });
 
@@ -1101,20 +1325,18 @@ describe("GET /api/sessions/history", () => {
     expect(asked).toBe(false);
   });
 
-  /** One store's transcript of `id` in CWD's project, its first prompt `prompt`. */
   const claudeStore = (store: string, id: string, prompt: string): void => {
     const folder = join(store, "projects", claudeProjectDir(CWD));
     mkdirSync(folder, { recursive: true });
     writeFileSync(join(folder, `${id}.jsonl`), `${JSON.stringify({ type: "user", cwd: CWD, sessionId: id, timestamp: "2026-10-01T09:00:00.000Z", message: { role: "user", content: prompt } })}\n`);
   };
   /** A started user process standing for a pane's Claude, with the environment given (macOS hides system binaries' environments). */
-  const claudeStandIn = async (env: Record<string, string | undefined>) => {
-    // alive until the test ends it: it waits on a stdin nothing writes to, and says it is ready first
-    const child = Bun.spawn([process.execPath, "-e", "process.stdin.resume(); console.log('ready')"], { env, stdin: "pipe", stdout: "pipe" });
+  const readyScript = "process.stdin.resume(); console.log('ready')";
+  const claudeStandIn = async (env: Record<string, string | undefined>, argv = [process.execPath, "-e", readyScript]) => {
+    const child = Bun.spawn(argv, { env, stdin: "pipe", stdout: "pipe" });
     await child.stdout.getReader().read();
     return child;
   };
-  /** Ends the stand-ins and waits until each has exited. */
   const stop = async (...children: ReturnType<typeof Bun.spawn>[]) => { for (const child of children) { child.kill(); await child.exited; } };
   /** herdr's own environment, which a new tab inherits: none exported, unless a test says otherwise */
   const launchAbsent = async () => ({ state: "absent" as const });
@@ -1124,7 +1346,6 @@ describe("GET /api/sessions/history", () => {
   it.skipIf(process.platform !== "linux")("Claude history uses the source pane store", async () => {
     const home = newHome();
     const alternate = join(home, "alternate-store");
-    // the same session id in two stores, each with its own first prompt
     claudeStore(join(home, ".claude"), ID(1), "default store prompt");
     claudeStore(alternate, ID(1), "alternate store prompt");
     const child = await claudeStandIn({ PATH: process.env["PATH"] ?? "", CLAUDE_CONFIG_DIR: alternate });
@@ -1139,7 +1360,6 @@ describe("GET /api/sessions/history", () => {
   });
 
   describe("POST /api/sessions/resume", () => {
-    // unit tests have no herdr: a request that got as far as making a tab would fail on the missing socket, not answer these
     const resume = (body: Record<string, unknown>, options: Omit<Parameters<typeof handleSessionResumeRequest>[1], "readOnly"> & { readOnly?: boolean }) =>
       handleSessionResumeRequest(new Request("http://localhost/api/sessions/resume", { method: "POST", body: JSON.stringify(body) }), { readOnly: false, ...options });
     const answer = async (response: Response) => [response.status, ((await response.json()) as { error?: { code: string }; action?: string; workspace_id?: string; pane_id?: string })] as const;
@@ -1177,15 +1397,11 @@ describe("GET /api/sessions/history", () => {
         expect(await codes({ ...valid, pane_id: "p9" })).toEqual([400, "pane_not_in_workspace"]);
         expect(await codes({ ...valid, pane_id: "p-gone" })).toEqual([409, "stale_source"]);
         expect(await codes({ ...valid, session_id: ID(7) })).toEqual([404, "session_not_found"]);
-        // the pane's Claude moved to the default store since the list: the key no longer matches
         expect(await codes(valid, { paneProcesses: claudePane(implicit.pid) })).toEqual([409, "stale_source"]);
-        // two Claudes in the pane, or none readable: no store is guessed
         expect(await codes(valid, { paneProcesses: async () => ({ shell_pid: null, foreground_processes: [{ pid: child.pid, name: "claude" }, { pid: implicit.pid, name: "claude" }] }) })).toEqual([409, "claude_store_unknown"]);
         expect(await codes(valid, { paneProcesses: async () => { throw new Error("herdr busy"); } })).toEqual([409, "claude_store_unknown"]);
         // herdr's answer without the pane's processes says nothing of its Claude: never the default store
         for (const partial of [undefined, {}, { shell_pid: 7 }, { foreground_processes: [] }]) expect(await codes(valid, { paneProcesses: async () => partial })).toEqual([409, "claude_store_unknown"]);
-        // none exported by the pane's Claude, but herdr exports one (the pane's shell dropped it): a new
-        // tab would start in herdr's store, so the list withholds Resume and the endpoint refuses it
         const implicitPane = claudePane(implicit.pid);
         const implicitKey = ((await (await handleSessionHistoryRequest(...request("workspace_id=w1&agent=claude&pane_id=p1"), { readOnly: false, ...base, paneProcesses: implicitPane })).json()) as ClaudeListing).sessions[0]!.resume!.source!.store_key;
         for (const launchSource of [async () => ({ state: "override" as const, dir: alternate }), async () => ({ state: "unreadable" as const })]) {
@@ -1211,11 +1427,127 @@ describe("GET /api/sessions/history", () => {
       } finally { await stop(child); }
     });
 
-    /** A resume's tab, Claude start and close as herdr would answer them, with each close kept. */
     const fakeTabs = (closed: string[], started = true) => ({
       create: async () => ({ tab: { tab_id: "t-new", workspace_id: "w1" }, root_pane: { pane_id: "p-new" } }) as unknown as Awaited<ReturnType<typeof import("./herdr/client.ts").tabCreate>>,
       start: async () => started ? { agent_started: true as const } : { agent_started: false as const, error: { code: "agent_start_failed", message: "not in this test" } },
       close: async (tabId: string) => { closed.push(tabId); },
+    });
+    const reportedClaude = async () => {
+      const base = twoWorkspaces();
+      return { ...base, panes: base.panes.map((pane) => pane.pane_id === "p1" ? { ...pane, agent: "claude" } : pane) };
+    };
+
+    it.skipIf(process.platform !== "linux")("keeps Resume for a hinted npm Claude running under Node", async () => {
+      const home = newHome();
+      const store = join(home, "npm-store");
+      claudeStore(store, ID(1), "npm Claude prompt");
+      const cli = join(home, "node_modules", "@anthropic-ai", "claude-code", "cli.js");
+      mkdirSync(dirname(cli), { recursive: true });
+      writeFileSync(cli, readyScript);
+      const node = Bun.which("node");
+      if (node === null) throw new Error("this test requires Node");
+      const argv = [node, cli];
+      const child = await claudeStandIn({ HOME: home, HERDR_AGENT: "claude", CLAUDE_CONFIG_DIR: store }, argv);
+      try {
+        const base = {
+          stores: { home, env: {} }, snapshot: reportedClaude, launchSource: launchAbsent, launchCheckMs: 0,
+          paneProcesses: async () => ({ foreground_processes: [{ pid: child.pid, name: "node", argv }] }),
+        };
+        const listed = await (await handleSessionHistoryRequest(...request("workspace_id=w1&agent=claude&pane_id=p1"),
+          { readOnly: false, ...base })).json() as ClaudeListing;
+        const row = listed.sessions[0];
+        const knownStore = await claudeStoreOf({ state: "override", dir: store }, home);
+        const closed: string[] = [];
+        const [status, json] = await answer(await resume({
+          workspace_id: "w1", pane_id: "p1", agent: "claude", session_id: ID(1), store_key: knownStore?.key,
+        }, { ...base, tabs: fakeTabs(closed) }));
+        expect([row?.firstMessage, row?.resume?.source?.pane_id, status, json.action, json.error?.code, closed])
+          .toEqual(["npm Claude prompt", "p1", 200, "created", undefined, []]);
+      } finally { await stop(child); }
+    });
+
+    it.skipIf(process.platform !== "linux").each(["node", "claude"])("lists a sandbox wrapper with argv[0]=%s without offering bare Resume (#3931)", async (argv0) => {
+      const home = newHome();
+      const alternate = join(home, "sandbox-store");
+      claudeStore(join(home, ".claude"), ID(1), "default store prompt");
+      claudeStore(alternate, ID(1), "sandbox store prompt");
+      const wrapper = await claudeStandIn({ HOME: home, HERDR_AGENT: "claude", CLAUDE_CONFIG_DIR: alternate });
+      try {
+        const base = { stores: { home, env: {} }, snapshot: reportedClaude, launchSource: launchAbsent };
+        const url = "workspace_id=w1&agent=claude&pane_id=p1";
+        const read = async (paneProcesses: (paneId: string) => Promise<PaneProcesses>) =>
+          await (await handleSessionHistoryRequest(...request(url), { readOnly: false, ...base, paneProcesses })).json() as ClaudeListing;
+        const paneProcesses = async () => ({ foreground_processes: [{ pid: wrapper.pid, name: argv0, argv: [argv0, "srt-cli.js"] }] });
+        expect((await read(paneProcesses)).sessions.map(({ firstMessage, resume }) => [firstMessage, resume]))
+          .toEqual([["sandbox store prompt", null]]);
+      } finally { await stop(wrapper); }
+    });
+
+    it.skipIf(process.platform !== "linux")("lists the wrapper's HOME store when CLAUDE_CONFIG_DIR is empty (#3931)", async () => {
+      const home = newHome();
+      const wrapperHome = newHome();
+      claudeStore(join(home, ".claude"), ID(1), "default store prompt");
+      claudeStore(join(wrapperHome, ".claude"), ID(1), "sandbox home prompt");
+      const wrapper = await claudeStandIn({ HOME: wrapperHome, HERDR_AGENT: "claude", CLAUDE_CONFIG_DIR: "" });
+      try {
+        const paneProcesses = async () => ({ foreground_processes: [{ pid: wrapper.pid, argv: ["node", "srt-cli.js"] }] });
+        const response = await handleSessionHistoryRequest(...request("workspace_id=w1&agent=claude&pane_id=p1"),
+          { readOnly: false, stores: { home, env: {} }, snapshot: reportedClaude, paneProcesses, launchSource: launchAbsent });
+        expect(response.status).toBe(200);
+        const listed = await response.json() as ClaudeListing;
+        expect(listed.sessions.map(({ firstMessage, resume }) => [firstMessage, resume])).toEqual([["sandbox home prompt", null]]);
+      } finally { await stop(wrapper); }
+    });
+
+    it.skipIf(process.platform !== "linux").each([
+      { argv0: "node", staleLabel: false }, { argv0: "claude", staleLabel: false }, { argv0: "node", staleLabel: true },
+    ])("refuses an old Resume for a sandbox wrapper ($argv0, stale label=$staleLabel) (#3931)", async ({ argv0, staleLabel }) => {
+      const home = newHome();
+      claudeStore(join(home, ".claude"), ID(1), "default store prompt");
+      const bare = await claudeStandIn({ HOME: home });
+      const wrapper = await claudeStandIn({ HOME: home, HERDR_AGENT: "claude" });
+      try {
+        const base = { stores: { home, env: {} }, snapshot: reportedClaude, launchSource: launchAbsent };
+        const listed = await (await handleSessionHistoryRequest(...request("workspace_id=w1&agent=claude&pane_id=p1"),
+          { readOnly: false, ...base, paneProcesses: claudePane(bare.pid) })).json() as ClaudeListing;
+        const key = listed.sessions[0]?.resume?.source?.store_key;
+        expect(key).toMatch(/^[0-9a-f]{24}$/);
+        const created: string[] = [];
+        const fake = fakeTabs([], false);
+        const tabs = { ...fake, create: async () => { created.push("tab"); return fake.create(); } };
+        const body = { workspace_id: "w1", pane_id: "p1", agent: "claude", session_id: ID(1), store_key: key };
+        const paneProcesses = async () => ({ foreground_processes: [{ pid: wrapper.pid, name: argv0, argv: [argv0, "srt-cli.js"] }] });
+        const [status, json] = await answer(await resume(body, { ...base, snapshot: staleLabel ? async () => twoWorkspaces() : reportedClaude, paneProcesses, tabs }));
+        expect([status, json.error?.code, created]).toEqual([409, "launch_wrapped", []]);
+      } finally { await stop(bare, wrapper); }
+    });
+
+    it.skipIf(process.platform !== "linux").each([true, false])("checks the Claude child of a newly started wrapper (listed store: %s)", async (same) => {
+      const home = newHome();
+      const listedStore = join(home, "listed-store");
+      const otherStore = join(home, "other-store");
+      claudeStore(listedStore, ID(1), "listed store prompt");
+      mkdirSync(otherStore);
+      const node = Bun.which("node");
+      if (node === null) throw new Error("this test requires Node");
+      const source = await claudeStandIn({ HOME: home, CLAUDE_CONFIG_DIR: listedStore });
+      const wrapper = await claudeStandIn({ HOME: home, HERDR_AGENT: "claude", CLAUDE_CONFIG_DIR: listedStore }, [node, "-e", readyScript]);
+      const child = await claudeStandIn({ HOME: home, CLAUDE_CONFIG_DIR: same ? listedStore : otherStore });
+      try {
+        const paneProcesses = async (paneId: string): Promise<PaneProcesses> => paneId === "p-new"
+          ? { foreground_processes: [{ pid: wrapper.pid, argv: ["claude", "srt-cli.js"] }, { pid: child.pid, argv: ["claude"] }] }
+          : claudePane(source.pid)();
+        const base = { stores: { home, env: {} }, snapshot: reportedClaude, paneProcesses, launchSource: launchAbsent, launchCheckMs: 0 };
+        const listed = await (await handleSessionHistoryRequest(...request("workspace_id=w1&agent=claude&pane_id=p1"),
+          { readOnly: false, ...base })).json() as ClaudeListing;
+        const closed: string[] = [];
+        const [status, json] = await answer(await resume({
+          workspace_id: "w1", pane_id: "p1", agent: "claude", session_id: ID(1), store_key: listed.sessions[0]?.resume?.source?.store_key,
+        }, { ...base, tabs: fakeTabs(closed) }));
+        expect([status, json.action, json.error?.code, closed]).toEqual(same
+          ? [200, "created", undefined, []]
+          : [409, undefined, "launch_store_changed", ["t-new"]]);
+      } finally { await stop(source, wrapper, child); }
     });
 
     it.skipIf(process.platform !== "linux")("closes a resumed Claude's tab when its shell chose another store, and keeps one on the listed store", async () => {
@@ -1229,7 +1561,6 @@ describe("GET /api/sessions/history", () => {
       const rcClaude = await claudeStandIn({ PATH: process.env["PATH"] ?? "", CLAUDE_CONFIG_DIR: rcStore });
       const sameClaude = await claudeStandIn({ PATH: process.env["PATH"] ?? "", CLAUDE_CONFIG_DIR: alternate });
       try {
-        // the new pane shows its shell first, then the Claude the resume started
         const panes = (resumed: number) => {
           let asked = 0;
           return async (paneId: string): Promise<PaneProcesses> => paneId === "p-new" && asked++ === 0
@@ -1251,7 +1582,6 @@ describe("GET /api/sessions/history", () => {
     it.skipIf(process.platform !== "linux")("opens a pane showing the session from the same store folder, however that folder was chosen", async () => {
       const home = newHome();
       claudeStore(join(home, ".claude"), ID(1), "default store prompt");
-      // the list's pane runs Claude with none exported; another pane runs it on ~/.claude by name
       const implicit = await claudeStandIn({ PATH: process.env["PATH"] ?? "" });
       const explicit = await claudeStandIn({ PATH: process.env["PATH"] ?? "", CLAUDE_CONFIG_DIR: join(home, ".claude") });
       try {
@@ -1270,7 +1600,6 @@ describe("GET /api/sessions/history", () => {
     it("closes a resumed Claude's tab that does not say its store in time", async () => {
       const home = newHome();
       claudeStore(join(home, ".claude"), ID(1), "default store prompt");
-      // the new pane never shows a Claude whose store can be read: no proof of the store, so nothing is kept.
       // Both panes are a shell with nothing under it, on every platform: Windows looks under shell_pid
       const shell = async (): Promise<PaneProcesses> => ({ shell_pid: 1, foreground_processes: [{ pid: 1, name: "bash", argv: ["bash"] }] });
       const table = async (): Promise<ProcessRow[]> => [{ pid: 1, parent: 0, path: "bash", commandLine: "bash" }];
@@ -1303,7 +1632,6 @@ describe("GET /api/sessions/history", () => {
       const server = Bun.serve({
         port: 0, hostname: "127.0.0.1",
         fetch: async (incoming) => {
-          // the body in, then the first window, as index.ts's own 75 s was before this budget
           const body = await incoming.text();
           server.timeout(incoming, 4);
           return handleSessionResumeRequest(new Request(incoming.url, { method: "POST", body }), { readOnly: false, ...base, tabs, holdOpen: (seconds: number) => { asked.push(seconds); server.timeout(incoming, seconds); } });
@@ -1312,7 +1640,6 @@ describe("GET /api/sessions/history", () => {
       try {
         const body = JSON.stringify({ workspace_id: "w1", pane_id: "p1", agent: "claude", session_id: ID(1), store_key: listed.sessions[0]!.resume!.source!.store_key });
         const response = await fetch(`http://127.0.0.1:${server.port}/api/sessions/resume`, { method: "POST", body });
-        // the new pane never shows a Claude, so the store check refuses it: an answer, not a dropped socket
         expect([response.status, ((await response.json()) as { error?: { code: string } }).error?.code, closed]).toEqual([409, "launch_store_unknown", ["t-new"]]);
       } finally { server.stop(true); }
       // one budget, asked once, covering busy-shell retries (10 s), one agentStart (60 s) and the store
@@ -1320,14 +1647,10 @@ describe("GET /api/sessions/history", () => {
       expect(asked).toEqual([RESUME_BUDGET_S]);
       expect(RESUME_BUDGET_S).toBeGreaterThanOrEqual(10 + 60 + 15);
       expect(RESUME_BUDGET_S).toBeLessThanOrEqual(255);
-      // a PC's resume goes through the proxy, which waits on it as long as on a worktree's creation
       expect(["sessions/resume", "worktree/create", "sessions/history", "tab/create"].map(slowMachinePath)).toEqual([true, true, false, false]);
     }, 20_000);
 
     it("answers by its own deadline while the start still runs, and closes the tab that start made after", async () => {
-      // the per-call limits of herdr's RPCs add up past any one budget: the route answers by its deadline,
-      // within the window it asked for, and work that ends after that answer leaves no tab behind. The
-      // deadline here falls once the start is under way (in the server, a timer)
       const home = newHome();
       claudeStore(join(home, ".claude"), ID(1), "default store prompt");
       const shell = async (): Promise<PaneProcesses> => ({ shell_pid: 1, foreground_processes: [{ pid: 1, name: "bash", argv: ["bash"] }] });
@@ -1341,7 +1664,6 @@ describe("GET /api/sessions/history", () => {
       const made: string[] = [];
       const tabs = {
         create: async () => { made.push("t-new"); return { tab: { tab_id: "t-new", workspace_id: "w1" }, root_pane: { pane_id: "p-new" } } as unknown as Awaited<ReturnType<typeof import("./herdr/client.ts").tabCreate>>; },
-        // the start is still running when the deadline falls: it ends only once released
         start: async () => { started.resolve(); await release.promise; return { agent_started: true as const }; },
         close: async (tabId: string) => { closed.resolve(tabId); },
       };
@@ -1352,18 +1674,14 @@ describe("GET /api/sessions/history", () => {
       try {
         const response = await fetch(`http://127.0.0.1:${server.port}/api/sessions/resume`, { method: "POST", body: JSON.stringify(valid) });
         expect([response.status, ((await response.json()) as { error?: { code: string } }).error?.code]).toEqual([504, "resume_timed_out"]);
-        // a retry while that start still runs is refused: the tab it may find is the one about to be closed
         const retried: string[] = [];
         const shown = snapshot();
-        // the roster already lists the late start's pane, reporting the session, on the same store folder
         const showing = { ...shown, tabs: [...shown.tabs, { tab_id: "t-new", workspace_id: "w1", number: 3 }], panes: [...shown.panes, { pane_id: "p-new", tab_id: "t-new", workspace_id: "w1", cwd: CWD, agent_session: { agent: "claude", kind: "id", source: "herdr:claude", value: ID(1) } }] } as unknown as typeof shown;
         const [status, json] = await answer(await resume(valid, { ...base, snapshot: async () => showing, tabs: { ...tabs, create: async () => { retried.push("t-retry"); return tabs.create(); } } }));
         expect([status, json.error?.code, retried]).toEqual([409, "resume_in_progress", []]);
         release.resolve();
-        // the client was told the resume did not happen: the tab the late start made is closed
         expect(await closed.promise).toBe("t-new");
         expect(made).toEqual(["t-new"]);
-        // once that is done, the session can be resumed again
         const again = await answer(await resume(valid, { ...base, tabs: { ...tabs, start: async () => ({ agent_started: false as const, error: { code: "agent_start_failed", message: "not in this test" } }) } }));
         expect([again[0], again[1].action]).toEqual([200, "created"]);
       } finally { release.resolve(); server.stop(true); }
@@ -1380,7 +1698,6 @@ describe("GET /api/sessions/history", () => {
       const exported = `PATH=/usr/bin\0CLAUDE_CONFIG_DIR=${alternate}\0HOME=${home}`;
       const environments: Record<number, string> = { [SOURCE]: exported, [STARTED]: `PATH=/usr/bin\0NOTE=example CLAUDE_CONFIG_DIR=${alternate}\0HOME=${home}` };
       const environment = spyOn(darwinProcess, "environment").mockImplementation((pid: number) => environments[pid] ?? null);
-      // the live chat's reading stays ps's: it answers nothing here
       const spawned = spyOn(Bun, "spawn").mockImplementation((() => ({ stdout: new Response("").body, exited: Promise.resolve(0), kill: () => {} })) as unknown as typeof Bun.spawn);
       const paneProcesses = async (paneId: string): Promise<PaneProcesses> => ({ shell_pid: null, foreground_processes: [{ pid: paneId === "p-new" ? STARTED : SOURCE, name: "claude", argv: ["claude"] }] });
       try {
@@ -1390,7 +1707,6 @@ describe("GET /api/sessions/history", () => {
         const closed: string[] = [];
         const [status, json] = await answer(await resume(valid, { ...base, tabs: fakeTabs(closed) }));
         expect([status, json.error?.code, closed]).toEqual([409, "launch_store_changed", ["t-new"]]);
-        // the control: a Claude the store really is exported to is kept
         environments[STARTED] = exported;
         forgetClaudeSessions();
         const kept: string[] = [];
@@ -1412,10 +1728,20 @@ describe("GET /api/sessions/history", () => {
       { pid: SHELL, parent: 1, path: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", commandLine: "powershell.exe" },
       { pid: PID, parent: SHELL, path: CLAUDE_EXE, commandLine: `"${CLAUDE_EXE}"`, started: STARTED },
     ];
+    // the native claude.exe the shell started runs the session in a child claude.exe, and only that child writes the record
+    const LAUNCHER = 4000;
+    const launched = (shell: number): ProcessRow[] => [
+      { pid: LAUNCHER, parent: shell, path: CLAUDE_EXE, commandLine: `"${CLAUDE_EXE}"`, started: STARTED - 1_000 },
+      { pid: PID, parent: LAUNCHER, path: CLAUDE_EXE, commandLine: `"${CLAUDE_EXE}" --permission-mode auto`, started: STARTED },
+    ];
+    const launchedTable = async (): Promise<ProcessRow[]> => [
+      { pid: SHELL, parent: 1, path: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", commandLine: "powershell.exe" },
+      ...launched(SHELL),
+    ];
     const shellOnly = async (): Promise<PaneProcesses> => ({ shell_pid: SHELL, foreground_processes: [{ pid: SHELL, name: "powershell.exe", argv: ["powershell.exe"] }] });
-    const record = (store: string) => {
+    const record = (store: string, pid = PID) => {
       mkdirSync(join(store, "sessions"), { recursive: true });
-      writeFileSync(join(store, "sessions", `${PID}.json`), JSON.stringify({ pid: PID, sessionId: ID(5), procStart: PROC_START, kind: "interactive" }));
+      writeFileSync(join(store, "sessions", `${pid}.json`), JSON.stringify({ pid, sessionId: ID(5), procStart: PROC_START, kind: "interactive" }));
     };
     let serverConfigDir: string | undefined;
     beforeEach(() => { serverConfigDir = process.env["CLAUDE_CONFIG_DIR"]; delete process.env["CLAUDE_CONFIG_DIR"]; forgetClaudeSessions(); });
@@ -1431,6 +1757,45 @@ describe("GET /api/sessions/history", () => {
       record(join(home, ".claude-second"));
       const listed = await list(home);
       expect(listed.sessions.map((row) => [row.firstMessage, row.resume?.source?.pane_id])).toEqual([["second store prompt", "p1"]]);
+    });
+
+    it("lists the store of the child Claude holding the PID record, not the launcher's", async () => {
+      const home = newHome();
+      claudeStore(join(home, ".claude"), ID(1), "default store prompt");
+      claudeStore(join(home, ".claude-second"), ID(1), "second store prompt");
+      record(join(home, ".claude-second"));
+      const listed = await list(home, launchedTable);
+      expect(listed.sessions.map((row) => [row.firstMessage, row.resume?.source?.pane_id])).toEqual([["second store prompt", "p1"]]);
+    });
+
+    it("tells no store while the Claude under the shell has written no record yet, rather than take the default one", async () => {
+      const home = newHome();
+      claudeStore(join(home, ".claude"), ID(1), "default store prompt");
+      expect((await list(home)).error?.code).toBe("claude_store_unknown");
+      expect((await list(home, launchedTable)).error?.code).toBe("claude_store_unknown");
+    });
+
+    it("tells no store when two Claudes under the shell hold records", async () => {
+      const BESIDE = 4300;
+      const home = newHome();
+      claudeStore(join(home, ".claude"), ID(1), "default store prompt");
+      record(join(home, ".claude"));
+      record(join(home, ".claude"), BESIDE);
+      const rows = async (): Promise<ProcessRow[]> => [...await launchedTable(), { pid: BESIDE, parent: SHELL, path: CLAUDE_EXE, commandLine: `"${CLAUDE_EXE}"`, started: STARTED }];
+      expect((await list(home, rows)).error?.code).toBe("claude_store_unknown");
+    });
+
+    it("reads no process table on macOS or Linux, where herdr names the program in front", async () => {
+      const home = newHome();
+      claudeStore(join(home, ".claude"), ID(1), "default store prompt");
+      let read = 0;
+      for (const platform of ["darwin", "linux"]) {
+        const listed = await (await handleSessionHistoryRequest(...request("workspace_id=w1&agent=claude&pane_id=p1"), {
+          readOnly: false, stores: { home, env: {} }, snapshot: async () => snapshot(), paneProcesses: shellOnly, launchSource: launchAbsent, platform, table: async () => { read += 1; return launchedTable(); },
+        })).json() as ClaudeListing;
+        expect(listed.sessions.map((row) => row.firstMessage)).toEqual(["default store prompt"]);
+      }
+      expect(read).toBe(0);
     });
 
     it("offers Resume for the default ~/.claude, as before the store was bound", async () => {
@@ -1450,6 +1815,11 @@ describe("GET /api/sessions/history", () => {
         { pid: NEW_SHELL, parent: 1, path: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", commandLine: "powershell.exe" },
         { pid: PID, parent: NEW_SHELL, path: CLAUDE_EXE, commandLine: `"${CLAUDE_EXE}" --resume ${ID(1)}`, started: STARTED },
       ];
+      const launchedRows = async (): Promise<ProcessRow[]> => [
+        { pid: SHELL, parent: 1, path: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", commandLine: "powershell.exe" },
+        { pid: NEW_SHELL, parent: 1, path: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", commandLine: "powershell.exe" },
+        ...launched(NEW_SHELL),
+      ];
       const paneProcesses = async (paneId: string): Promise<PaneProcesses> => {
         const shell = paneId === "p-new" ? NEW_SHELL : SHELL;
         return { shell_pid: shell, foreground_processes: [{ pid: shell, name: "powershell.exe", argv: ["powershell.exe"] }] };
@@ -1459,11 +1829,11 @@ describe("GET /api/sessions/history", () => {
         start: async () => ({ agent_started: true as const }),
         close: async (tabId: string) => { closed.push(tabId); },
       });
-      const outcome = async (recordedIn: string | readonly string[]) => {
+      const outcome = async (recordedIn: string | readonly string[], tableRows = rows) => {
         const home = newHome();
         claudeStore(join(home, ".claude"), ID(1), "default store prompt");
         claudeStore(join(home, ".claude-second"), ID(1), "second store prompt");
-        const base = { stores: { home, env: {} }, snapshot: async () => snapshot(), paneProcesses, launchSource: launchAbsent, platform: "win32", table: rows, launchCheckMs: 0 };
+        const base = { stores: { home, env: {} }, snapshot: async () => snapshot(), paneProcesses, launchSource: launchAbsent, platform: "win32", table: tableRows, launchCheckMs: 0 };
         const listed = await (await handleSessionHistoryRequest(...request("workspace_id=w1&agent=claude&pane_id=p1"), { readOnly: false, ...base })).json() as ClaudeListing;
         expect(listed.sessions.map((row) => row.firstMessage)).toEqual(["default store prompt"]);
         for (const store of typeof recordedIn === "string" ? [recordedIn] : recordedIn) record(join(home, store));
@@ -1475,8 +1845,8 @@ describe("GET /api/sessions/history", () => {
       };
       expect(await outcome(".claude")).toEqual([200, "created", []]);
       expect(await outcome(".claude-second")).toEqual([409, "launch_store_changed", ["t-new"]]);
-      // the new Claude's live record in two stores (one copied while it ran): which one it writes cannot be told
       expect(await outcome([".claude", ".claude-second"])).toEqual([409, "launch_store_unknown", ["t-new"]]);
+      expect(await outcome(".claude", launchedRows)).toEqual([200, "created", []]);
     });
 
     it("tells no store when the process table says nothing", async () => {
@@ -1504,7 +1874,6 @@ describe("GET /api/sessions/history", () => {
       return [response.status, ((await response.json()) as { error: { code: string } }).error.code];
     };
     expect(await codes("p-elsewhere")).toEqual([400, "pane_not_in_workspace"]);
-    // a pane that is gone is a stale source, as Resume answers it
     expect(await codes("p-gone")).toEqual([409, "stale_source"]);
     expect(asked).toBe(0);
   });

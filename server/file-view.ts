@@ -1,66 +1,78 @@
 import { randomBytes } from "node:crypto";
-import { type BigIntStats, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, read, readdirSync, readlinkSync, readSync, realpathSync, statSync } from "node:fs";
+import { type BigIntStats, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, read, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, delimiter, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, parse, type PlatformPath, relative as relativePath, resolve, sep } from "node:path";
 
 import type { FileInfo, FileKind } from "../shared/protocol.ts";
+import { pagePolicy } from "../shared/web-policy.ts";
+import { fileTask } from "./file-pool.ts";
+import type { OpenedFile, RenderedPage } from "./file-tasks.ts";
 import { filesNamed } from "./files.ts";
 import { jsonResponse } from "./http.ts";
+import { otherHostsShare } from "./windows-share.ts";
+
+export { pagePolicy };
 
 /**
- * Opening a file from the browser: the files agents write (a screenshot, a demo video, a
- * PDF, a log) seen on a phone that has no terminal to open them with.
- *
- * Nothing is read into memory to serve a file: the response is `Bun.file`, which Bun
- * streams from disk (sendfile where it can) and answers Range requests for, so a video
- * plays and seeks without the server holding more than its socket buffers. Only the
- * first bytes of a file are read, to tell text from binary. A rendered page's own files and
- * the videos it plays are the exception: they are read only from a descriptor whose opened
- * file was shown to lie where the page may reach (`openAuthorized`).
+ * A file is served with Range answered (`byteRange`) and its content-length: a body of at most
+ * one read (`STREAM_CHUNK_BYTES`) is read whole before its headers are sent; a larger one is sent
+ * as a file, which Bun reads from disk as the client takes it, so a video plays and seeks without
+ * the server holding more than its socket buffers. A rendered page's own files and the videos it
+ * plays are read only from a descriptor `openAuthorized` let through: its opened file lies where the
+ * page may reach as far as the platform can show it (on Windows, only by samples of its path).
  *
  * It opens what this server's user can read, which is no more than the terminal the same
  * browser can already type into.
  */
 
-/** A path as agents and people write it: absolute, `~/…`, or relative to the pane's folder. */
-export function resolveFilePath(input: string, cwd: string | null): string | null {
+/**
+ * A path as agents and people write it: absolute, `~/…`, or relative to the pane's folder. Every path the page
+ * asks for comes through here, whoever wrote it (a Markdown link, a tool call's row, the address's `?file=`, the
+ * reader's `?read=`), so this is where a network share is refused on a Windows PC (windows-share.ts): never one
+ * of another host, however it is written. `rules` and `home`: this system's; a test passes Windows' own.
+ */
+export function resolveFilePath(input: string, cwd: string | null, rules: Pick<PlatformPath, "resolve" | "isAbsolute" | "sep"> = { resolve, isAbsolute, sep }, home = homedir()): string | null {
   const path = input.trim();
   if (path === "") return null;
-  if (path === "~") return homedir();
-  if (path.startsWith("~/")) return resolve(homedir(), path.slice(2));
-  if (isAbsolute(path)) return resolve(path);
-  return cwd === null ? null : resolve(cwd, path);
+  const resolved = path === "~" ? home : path.startsWith("~/") ? rules.resolve(home, path.slice(2)) : rules.isAbsolute(path) ? rules.resolve(path) : cwd === null ? null : rules.resolve(cwd, path);
+  if (resolved === null) return null;
+  // read after it is resolved, as Windows will read it: `~///host/share` and `/\\host/share` are shares only then
+  return rules.sep === "\\" && otherHostsShare(resolved, [cwd === null ? null : rules.resolve(cwd), rules.resolve(home), rules.resolve(".")]) ? null : resolved;
 }
 
 const TEXT_TYPES = /^(?:text\/|application\/(?:json|javascript|typescript|xml|x-sh|toml|yaml|x-yaml|sql)|image\/svg\+xml)/;
 const SNIFF_BYTES = 8192;
 
-function kindOf(mime: string, path: string): FileKind {
-  if (mime === "image/svg+xml") return "image";
+/** The kind its type names; an untyped file is text unless its first `SNIFF_BYTES` (`head`, null when unread) hold a NUL. */
+export function kindFrom(mime: string, head: () => Uint8Array | null): FileKind {
   if (mime.startsWith("image/")) return "image";
   if (mime.startsWith("video/")) return "video";
   if (mime.startsWith("audio/")) return "audio";
   if (mime === "application/pdf") return "pdf";
   if (TEXT_TYPES.test(mime)) return "text";
-  // no known type (a .log, a dotfile, source without a registered extension): text when
-  // its first bytes hold no NUL
-  let fd: number | null = null;
-  try {
-    fd = openSync(path, "r");
-    const buffer = Buffer.alloc(SNIFF_BYTES);
-    const read = readSync(fd, buffer, 0, SNIFF_BYTES, 0);
-    return buffer.subarray(0, read).includes(0) ? "binary" : "text";
-  } catch {
-    return "binary";
-  } finally {
-    if (fd !== null) closeSync(fd);
-  }
+  const bytes = head();
+  return bytes === null || bytes.includes(0) ? "binary" : "text";
+}
+
+function kindOf(mime: string, path: string, opened: number | null = null): FileKind {
+  return kindFrom(mime, () => {
+    let fd: number | null = null;
+    try {
+      if (opened === null) fd = openSync(path, "r");
+      const buffer = Buffer.alloc(SNIFF_BYTES);
+      return buffer.subarray(0, readSync(opened ?? fd!, buffer, 0, SNIFF_BYTES, 0));
+    } catch {
+      return null;
+    } finally {
+      if (fd !== null) closeSync(fd);
+    }
+  });
 }
 
 const MAX_NAME_MATCHES = 10;
 
 /** The same visible name may be stored composed or decomposed, one folder at a time. */
-function pathsByName(path: string): string[] {
+export function pathsByName(path: string): string[] {
   if (!/[^\x00-\x7f]/.test(path)) return [];
   const root = parse(path).root;
   let paths = [root];
@@ -77,7 +89,7 @@ function pathsByName(path: string): string[] {
         for (const name of readdirSync(dir)) {
           if (name.normalize("NFC") === part.normalize("NFC")) next.push(join(dir, name));
         }
-      } catch { /* an unreadable folder has no matches */ }
+      } catch { }
     }
     paths = next.sort().slice(0, MAX_NAME_MATCHES);
     if (paths.length === 0) return [];
@@ -85,62 +97,103 @@ function pathsByName(path: string): string[] {
   return paths;
 }
 
-/**
- * The file a path means: as written, or — for a relative path that is not there — the one
- * file under the pane's folder whose path ends in it (agents often name `demo.mp4` without
- * `docs/screenshots/`). Several such files come back as candidates to choose from.
- */
-export function locateFile(input: string, cwd: string | null, anyForm = false): { info: FileInfo } | { candidates: string[] } | null {
+export async function locateFile(input: string, cwd: string | null, anyForm = false): Promise<{ info: FileInfo } | { candidates: string[] } | null> {
   const path = resolveFilePath(input, cwd);
-  const info = anyForm || path === null ? null : fileInfo(path);
+  const info = anyForm || path === null ? null : await fileTask<FileInfo | null>({ op: "info", path });
   if (info !== null) return { info };
   if (anyForm && path !== null) {
-    const matches = pathsByName(path).map(fileInfo).filter((match) => match !== null);
+    const matches = await fileTask<FileInfo[]>({ op: "named", path });
     if (matches.length === 1) return { info: matches[0]! };
     if (matches.length > 1) return { candidates: matches.map((match) => match.path) };
   }
   const relative = input.trim();
   if (cwd === null || relative === "" || isAbsolute(relative) || relative.startsWith("~") || relative.startsWith("../")) return null;
   if (anyForm && !/[^\x00-\x7f]/.test(relative)) return null;
-  const found = filesNamed(cwd, relative, 10, anyForm).map((match) => resolve(cwd, match));
+  const found = (await filesNamed(cwd, relative, 10, anyForm)).map((match) => resolve(cwd, match));
   if (found.length === 1) {
-    const only = fileInfo(found[0]!);
+    const only = await fileTask<FileInfo | null>({ op: "info", path: found[0]! });
     return only === null ? null : { info: only };
   }
   return found.length > 1 ? { candidates: found } : null;
 }
 
-/** A relative fallback stays in its own folder, including after following symlinks. */
-export function locateFileInFolder(input: string, folder: string, anyForm = false): ReturnType<typeof locateFile> {
+/** A file found, with the folder it must be served from when it was found as one that stays in it (`locateFileInFolder`); or the candidates; or nothing. */
+export type LocatedFile = { info: FileInfo; within?: string } | { candidates: string[] } | null;
+
+/**
+ * A relative fallback stays in its own folder, including after following symlinks. Checking a
+ * path and then following it again could meet a link put there in between, so the file is
+ * described from a descriptor shown to lie in the folder (`describeWithin`, on a file thread), and
+ * comes back with that folder (`within`), in which `fileResponse` opens it again the same way.
+ * Candidates are only names to choose from. Without `walk`, only the place `input` names is
+ * looked at (in another form of the name too, with `anyForm`), never a file deeper in the folder
+ * whose path ends in it: a path given in full that is not there is not found, as anywhere else.
+ */
+export async function locateFileInFolder(input: string, folder: string, anyForm = false, walk = true): Promise<LocatedFile> {
   const relative = input.trim();
   if (isAbsolute(relative) || relative.startsWith("~") || !resolve(folder, relative).startsWith(resolve(folder) + sep)) return null;
-  const found = locateFile(relative, folder, anyForm);
+  const found = walk ? await locateFile(relative, folder, anyForm) : await locateFile(resolve(folder, relative), null, anyForm);
   if (found === null) return null;
-  try {
-    const root = realpathSync(folder) + sep;
-    const paths = "info" in found ? [found.info.path] : found.candidates;
-    return paths.every((path) => realpathSync(path).startsWith(root)) ? found : null;
-  } catch { return null; /* a missing or unreadable target is not a fallback */ }
+  if ("candidates" in found) return await fileTask<boolean>({ op: "within", paths: found.candidates, folder }) ? found : null;
+  return await fileTask<{ info: FileInfo; within: string } | null>({ op: "describe", path: found.info.path, folder });
 }
 
-/** Try every exact place before opening a name stored in another form. */
-export async function findFile(input: string, cwd: string | null, scratchFolder: () => Promise<string | null>): Promise<ReturnType<typeof locateFile>> {
-  const exact = locateFile(input, cwd);
+/**
+ * The file at `path` described from a descriptor shown to lie in `folder` (`openAuthorized`), with
+ * the folder as it resolves; null for anything else.
+ */
+export function describeWithin(path: string, folder: string, cell?: Int32Array<SharedArrayBuffer>): { info: FileInfo; within: string } | null {
+  let within: string;
+  try { within = realpathSync(folder); } catch { return null; }
+  const file = openAuthorized(path, [within], true, cell);
+  if (file === null) return null;
+  // nothing here opens the path again: the type comes from its name, the rest from the descriptor
+  try {
+    const mime = mimeOf(path);
+    const modified = fstatSync(file.fd).mtime.toISOString();
+    return { info: { path, name: basename(path), size: file.size, modified, mime, kind: kindOf(mime, path, file.fd) }, within };
+  } catch { return null; } finally {
+    if (cell === undefined || Atomics.compareExchange(cell, 0, file.fd, -1) === file.fd) release(file.fd);
+  }
+}
+
+/**
+ * Try every exact place before opening a name stored in another form. A file named by a path in
+ * the scratch folder (the viewer opens what it found there by the path it was given, and a choice
+ * among candidates by its own) is still that folder's: found only there, in any form, as
+ * `locateFileInFolder` finds it, and never by a lookup that is not held to the folder.
+ * `mayBeScratch` tells, without asking for the folder, whether a path can lie in one.
+ */
+export async function findFile(input: string, cwd: string | null, scratchFolder: () => Promise<string | null>, mayBeScratch: (path: string) => boolean = () => false): Promise<LocatedFile> {
+  let asked: Promise<string | null> | undefined;
+  const scratchOnce = () => asked ??= scratchFolder();
+  const inScratch = async (path: string | null): Promise<{ folder: string; relative: string } | null> => {
+    if (path === null || !mayBeScratch(path)) return null;
+    const folder = await scratchOnce();
+    return folder !== null && path.startsWith(resolve(folder) + sep) ? { folder, relative: relativePath(resolve(folder), path) } : null;
+  };
+  const named = await inScratch(resolveFilePath(input, cwd));
+  if (named !== null) {
+    const walk = !isAbsolute(input.trim()) && !input.trim().startsWith("~");
+    return await locateFileInFolder(named.relative, named.folder, false, walk) ?? locateFileInFolder(named.relative, named.folder, true, walk);
+  }
+  const exact = await locateFile(input, cwd);
+  const walked = exact !== null && "info" in exact ? await inScratch(exact.info.path) : null;
+  if (walked !== null) return locateFileInFolder(walked.relative, walked.folder);
   if (exact !== null) return exact;
   let folder: string | null = null;
   if (cwd !== null && !isAbsolute(input.trim()) && !input.trim().startsWith("~")) {
-    folder = await scratchFolder();
+    folder = await scratchOnce();
     if (folder !== null) {
-      const scratch = locateFileInFolder(input, folder);
+      const scratch = await locateFileInFolder(input, folder);
       if (scratch !== null) return scratch;
     }
   }
-  const found = locateFile(input, cwd, true);
+  const found = await locateFile(input, cwd, true);
   if (found !== null) return found;
   return folder === null ? null : locateFileInFolder(input, folder, true);
 }
 
-/** What the viewer needs to know about a file, or null when it is not a readable file. */
 export function fileInfo(path: string): FileInfo | null {
   let stat;
   try {
@@ -153,38 +206,8 @@ export function fileInfo(path: string): FileInfo | null {
   return { path, name: basename(path), size: stat.size, modified: stat.mtime.toISOString(), mime, kind: kindOf(mime, path) };
 }
 
-/**
- * An HTML page drawn as a page (the report or chart an agent wrote): its own script runs, but in
- * a sandbox without `allow-same-origin`, so it has no origin, no cookie and no storage of this
- * app's, and with no `connect-src` it cannot fetch, open a socket or beacon anything, here or
- * anywhere. It may load pictures, styles, fonts and scripts from https (a page made with a chart
- * library from a CDN draws as it does in any browser), but nothing from this server: an image
- * that loads or fails would tell it which of this PC's files exist. Only this app may frame it.
- * What it takes from its own folder (a screenshot beside the report, its stylesheet and script)
- * is put into the page before it is sent (`pageWithLocalFiles`), so it still asks for nothing.
- * The one exception is a video or sound too large to put into it, which plays from
- * `mediaSource` (`PAGE_MEDIA_PATH`): that path answers only the addresses this render gave out,
- * and only to the client that rendered it.
- */
-const pagePolicy = (mediaSource: string | null): string => [
-  "sandbox allow-scripts",
-  "default-src 'none'",
-  // nothing from the web either: the page holds its own folder's files (below), and a script that
-  // could reach any https URL could send them there
-  "script-src 'unsafe-inline' 'unsafe-eval' data:",
-  "style-src 'unsafe-inline' data:",
-  "img-src data: blob:",
-  mediaSource === null ? "media-src data: blob:" : `media-src data: blob: ${mediaSource}`,
-  "font-src data:",
-  "base-uri 'none'",
-  "form-action 'none'",
-  "frame-ancestors 'self'",
-].join("; ");
-
-/** A page's own files are put into it up to these sizes; a larger one is left as the page names it. */
 const EMBED_FILE_BYTES = 8 * 1024 * 1024;
 const EMBED_TOTAL_BYTES = 32 * 1024 * 1024;
-/** A page larger than this is sent as it is, without its files put into it. */
 const EMBED_PAGE_BYTES = 8 * 1024 * 1024;
 /** Distinct URLs a page may name; past this many the rest are left as they are (each is a filesystem lookup). */
 const EMBED_REFS = 1_000;
@@ -211,7 +234,6 @@ export const PAGE_MEDIA_ROUTE = /^\/api\/fs\/page-media\/[A-Za-z0-9_-]{32}$/;
  * reload gives a new address. It is also how long an address a page passed on keeps working.
  */
 export const PAGE_MEDIA_LIFETIME_MS = 30 * 60 * 1000;
-/** Addresses held at once; past this many the oldest goes. */
 const PAGE_MEDIA_ADDRESSES = 4_096;
 /** Files one render may play from here; past this many a page's media is left as it is, so one page cannot push out every other page's addresses. */
 export const PAGE_MEDIA_PER_RENDER = 50;
@@ -220,25 +242,77 @@ export interface PageMediaOwner { client: string | null; device: string | null }
 /** What a page may play from here: the policy's media source and who rendered it. */
 export interface PageMedia extends PageMediaOwner { source: string }
 /** What an address serves: the path its render asked for, under the folders it was allowed then, which file that led to and in what state, and for whom. */
-interface PageMediaEntry extends PageMediaOwner { requested: string; roots: readonly string[]; mime: string; expires: number; dev: bigint; ino: bigint; size: number; mtimeNs: bigint }
-/** In mint order, which with a fixed lifetime is also expiry order. */
+export interface PageMediaEntry extends PageMediaOwner { requested: string; roots: readonly string[]; mime: string; expires: number; dev: bigint; ino: bigint; size: number; mtimeNs: bigint }
 const pageMediaFiles = new Map<string, PageMediaEntry>();
 
-/** A new address (its token) for a file opened and authorized for this render (`openAuthorized`), for this render only. */
-function pageMediaUrl(file: Authorized, owner: PageMediaOwner, now = Date.now()): string {
-  for (const [old, entry] of pageMediaFiles) {
-    if (entry.expires > now && pageMediaFiles.size < PAGE_MEDIA_ADDRESSES) break;
-    pageMediaFiles.delete(old);
+export type PageMediaGrant = [token: string, entry: PageMediaEntry];
+
+/** A new address for a file opened and authorized for this render (`openAuthorized`), for this render only. */
+function grantPageMedia(file: Authorized, owner: PageMediaOwner, now = Date.now()): PageMediaGrant {
+  return [randomBytes(24).toString("base64url"), { requested: file.requested, roots: file.roots, mime: file.mime, expires: now + PAGE_MEDIA_LIFETIME_MS, dev: file.dev, ino: file.ino, size: file.size, mtimeNs: file.mtimeNs, client: owner.client, device: owner.device }];
+}
+
+type MediaOwnerKey = { device: string } | { client: string | null };
+const ownedBy = (entry: PageMediaOwner, owner: MediaOwnerKey): boolean => "device" in owner ? entry.device === owner.device : entry.client === owner.client;
+
+/**
+ * Every `forgetPageMedia` so far, numbered, kept for as long as a request that began before it may
+ * still keep page media (`watchPageMedia`): one no such request is left for can concern none.
+ */
+let forgets = 0;
+const forgotten: { at: number; owner: MediaOwnerKey }[] = [];
+const watching = new Map<number, number>();
+
+function pruneForgotten(): void {
+  const oldest = watching.size === 0 ? forgets : Math.min(...watching.keys());
+  while (forgotten.length > 0 && forgotten[0]!.at <= oldest) forgotten.shift();
+}
+
+/**
+ * Where the forgetting stands, noted by a request that may render a page before anything else it
+ * awaits (finding the file, rendering it on a file thread), for `keepPageMedia`; `done` ends it.
+ */
+export function watchPageMedia(): { since: number; done: () => void } {
+  const since = forgets;
+  watching.set(since, (watching.get(since) ?? 0) + 1);
+  let ended = false;
+  return {
+    since,
+    done: () => {
+      if (ended) return;
+      ended = true;
+      const left = watching.get(since)! - 1;
+      if (left === 0) watching.delete(since);
+      else watching.set(since, left);
+      pruneForgotten();
+    },
+  };
+}
+
+/**
+ * The addresses a render gave out, kept where `pageMediaResponse` answers them: on the server's
+ * thread, whichever thread rendered the page. One for a device or client address forgotten since
+ * its request began (`since`, from `watchPageMedia`: it was revoked or signed out while the file
+ * was found or the page drawn on a file thread) is not kept.
+ */
+export function keepPageMedia(grants: readonly PageMediaGrant[], now = Date.now(), since = forgets): void {
+  for (const [token, entry] of grants) {
+    if (forgotten.some((forget) => forget.at > since && ownedBy(entry, forget.owner))) continue;
+    for (const [old, kept] of pageMediaFiles) {
+      if (kept.expires > now && pageMediaFiles.size < PAGE_MEDIA_ADDRESSES) break;
+      pageMediaFiles.delete(old);
+    }
+    pageMediaFiles.set(token, entry);
   }
-  const token = randomBytes(24).toString("base64url");
-  pageMediaFiles.set(token, { requested: file.requested, roots: file.roots, mime: file.mime, expires: now + PAGE_MEDIA_LIFETIME_MS, dev: file.dev, ino: file.ino, size: file.size, mtimeNs: file.mtimeNs, client: owner.client, device: owner.device });
-  return token;
 }
 
 /** Drop the addresses a device was given (it was revoked or signed out), or those a client address was given. */
-export function forgetPageMedia(owner: { device: string } | { client: string | null }): void {
+export function forgetPageMedia(owner: MediaOwnerKey): void {
+  forgets += 1;
+  forgotten.push({ at: forgets, owner });
+  pruneForgotten();
   for (const [token, entry] of pageMediaFiles) {
-    if ("device" in owner ? entry.device === owner.device : entry.client === owner.client) pageMediaFiles.delete(token);
+    if (ownedBy(entry, owner)) pageMediaFiles.delete(token);
   }
 }
 
@@ -302,7 +376,7 @@ export function pageMediaResponse(token: string, client: string | null, request:
     release(file.fd);
     return new Response(null, { status, headers });
   }
-  return new Response(descriptorBody(file, start, end - start + 1), { status, headers });
+  return new Response(descriptorBody(file.fd, start, end - start + 1, file), { status, headers });
 }
 
 /**
@@ -312,7 +386,7 @@ export function pageMediaResponse(token: string, client: string | null, request:
  * unit, several ranges, one it cannot read); "unsatisfiable" for a range that starts past the end.
  * An end past the last byte means the last byte.
  */
-function byteRange(header: string | null, ifRange: boolean, size: number): [number, number] | "unsatisfiable" | null {
+export function byteRange(header: string | null, ifRange: boolean, size: number): [number, number] | "unsatisfiable" | null {
   // an empty file has no byte to send a range of: the whole of it is the answer
   if (header === null || ifRange || size === 0) return null;
   const match = /^bytes=(\d*)-(\d*)$/i.exec(header.trim());
@@ -329,17 +403,19 @@ function byteRange(header: string | null, ifRange: boolean, size: number): [numb
   return [start, last === "" ? size - 1 : Math.min(Number(last), size - 1)];
 }
 
-const STREAM_CHUNK_BYTES = 256 * 1024;
+export const STREAM_CHUNK_BYTES = 256 * 1024;
 
 /**
- * `length` bytes of an authorized file from `start`, read from its descriptor a chunk at a time
- * as the client takes them, never the whole file in memory. Each chunk is followed by a look at
- * the descriptor: a file written over in place since it was authorized (another size or
- * modification time) ends the stream with an error. That cannot see a write that keeps both, nor
- * take back bytes already sent. The descriptor is closed once: at the end, on an error, or when
- * the client goes away (after a read under way returns, so the number is never reused under it).
+ * `length` bytes of an open file from `start`, read from its descriptor a chunk at a time as the
+ * client takes them, never the whole file in memory, and never on the server's thread: each read
+ * is asynchronous. With `unchanged` (an authorized file, `openAuthorized`), each chunk is followed
+ * by a look at the descriptor: a file written over in place since it was authorized (another size
+ * or modification time) ends the stream with an error. That cannot see a write that keeps both, nor
+ * take back bytes already sent. Any file that ends before `length` ends the stream with an error.
+ * The descriptor is closed once: at the end, on an error, or when the client goes away (after a
+ * read under way returns, so the number is never reused under it).
  */
-function descriptorBody(file: Authorized, start: number, length: number): ReadableStream<Uint8Array> {
+function descriptorBody(fd: number, start: number, length: number, unchanged: { size: number; mtimeNs: bigint } | null): ReadableStream<Uint8Array> {
   let position = start;
   let left = length;
   let reading = false;
@@ -348,7 +424,7 @@ function descriptorBody(file: Authorized, start: number, length: number): Readab
   const finish = () => {
     if (closed) return;
     closed = true;
-    release(file.fd);
+    release(fd);
   };
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
@@ -361,9 +437,12 @@ function descriptorBody(file: Authorized, start: number, length: number): Readab
       reading = true;
       let read: number;
       try {
-        read = await (pageFileHooks.read ?? readAt)(file.fd, buffer, position);
-        const now = (pageFileHooks.fstat ?? fstatBig)(file.fd);
-        if (read === 0 || now.size !== BigInt(file.size) || now.mtimeNs !== file.mtimeNs) throw new Error("the file changed while it was read");
+        read = await (pageFileHooks.read ?? readAt)(fd, buffer, position);
+        if (read === 0) throw new Error("the file ended before it was read");
+        if (unchanged !== null) {
+          const now = (pageFileHooks.fstat ?? fstatBig)(fd);
+          if (now.size !== BigInt(unchanged.size) || now.mtimeNs !== unchanged.mtimeNs) throw new Error("the file changed while it was read");
+        }
       } catch (error) {
         reading = false;
         finish();
@@ -423,17 +502,15 @@ const hiddenBelow = (folder: string, path: string): boolean => path.slice(folder
  * The first of `roots` (resolved folders) that `file` (a resolved path) lies in, when it has no
  * hidden name below that folder (`.ssh/`, `.env`).
  */
-function rootOf(file: string, roots: readonly string[]): string | undefined {
+function rootOf(file: string, roots: readonly string[], hidden = false): string | undefined {
   const root = roots.find((candidate) => file.startsWith(candidate.endsWith(sep) ? candidate : candidate + sep));
-  if (root === undefined || hiddenBelow(root.endsWith(sep) ? root.slice(0, -1) : root, file)) return undefined;
+  if (root === undefined || (!hidden && hiddenBelow(root.endsWith(sep) ? root.slice(0, -1) : root, file))) return undefined;
   return root;
 }
 
 /**
  * Test seams for the steps of `openAuthorized` and the descriptors it hands out, and for the page's
- * own folder (`pageWithLocalFiles`); never set outside tests. `platform` and `uid` stand in for the
- * process's own, `fstat`, `readlink` and `read` for the filesystem calls they name, and the other
- * hooks run at the moment they name.
+ * own folder (`pageWithLocalFiles`); never set outside tests.
  */
 export const pageFileHooks: {
   platform?: NodeJS.Platform;
@@ -447,6 +524,9 @@ export const pageFileHooks: {
   fstat?: (fd: number) => BigIntStats;
   readlink?: (path: string) => string;
   read?: (fd: number, buffer: Buffer, position: number) => Promise<number>;
+  readSync?: (fd: number, buffer: Uint8Array, offset: number, length: number, position: number) => number;
+  fastDiskMs?: number;
+  openFiles?: number | null;
   opened?: (fd: number) => void;
   closed?: (fd: number) => void;
 } = {};
@@ -455,13 +535,13 @@ const fstatBig = (fd: number): BigIntStats => fstatSync(fd, { bigint: true });
 /** O_NONBLOCK, so a FIFO put where a file was is not waited on; O_NOFOLLOW, so a link put there since the check is not followed. */
 const OPEN_FLAGS = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0);
 
-function release(fd: number): void {
+export function release(fd: number): void {
   closeSync(fd);
   pageFileHooks.closed?.(fd);
 }
 
 /** A file a page may read, open: its descriptor, what it was asked as and allowed under, and the file's type, identity, size and modification time. */
-interface Authorized { fd: number; requested: string; file: string; roots: readonly string[]; mime: string; dev: bigint; ino: bigint; size: number; mtimeNs: bigint }
+export interface Authorized { fd: number; requested: string; file: string; roots: readonly string[]; mime: string; dev: bigint; ino: bigint; size: number; mtimeNs: bigint }
 
 /**
  * `requested` opened for a page to read, when what was opened is a file in one of `roots` with no
@@ -480,18 +560,22 @@ interface Authorized { fd: number; requested: string; file: string; roots: reado
  *   lists: anyone allowed to write to a folder on the way can race them. That is outside the one
  *   user this server serves.
  * - Anywhere else, nothing is authorized.
- * The caller reads only from the descriptor and closes it (`release`).
+ * `hidden` lets a file with a hidden name below its root through too. `cell`: where a file thread
+ * names the descriptor the moment it is open (`file-pool.ts`), so a thread ended mid-check leaves
+ * none open; a refused one is taken back from it before it is closed. The caller reads only from
+ * the descriptor and closes it (`release`).
  */
-function openAuthorized(requested: string, roots: readonly string[]): Authorized | null {
+export function openAuthorized(requested: string, roots: readonly string[], hidden = false, cell?: Int32Array<SharedArrayBuffer>): Authorized | null {
   const hooks = pageFileHooks;
   let file: string;
   try {
     file = realpathSync(requested);
-    if (rootOf(file, roots) === undefined || !statSync(file).isFile()) return null;
+    if (rootOf(file, roots, hidden) === undefined || !statSync(file).isFile()) return null;
   } catch { return null; }
   hooks.afterResolve?.(file);
   let fd: number;
   try { fd = openSync(file, OPEN_FLAGS); } catch { return null; }
+  if (cell !== undefined) Atomics.store(cell, 0, fd);
   hooks.opened?.(fd);
   let kept = false;
   try {
@@ -499,12 +583,12 @@ function openAuthorized(requested: string, roots: readonly string[]): Authorized
     if (!opened.isFile() || opened.ino === 0n) return null;
     hooks.afterOpen?.(file);
     const again = realpathSync(requested);
-    const root = rootOf(again, roots);
+    const root = rootOf(again, roots, hidden);
     if (root === undefined) return null;
     hooks.beforeIdentity?.(again);
     const named = statSync(again, { bigint: true });
     if (named.dev !== opened.dev || named.ino !== opened.ino) return null;
-    if (!openedWithin(fd, again, root, roots)) return null;
+    if (!openedWithin(fd, again, root, roots, hidden)) return null;
     hooks.afterAuthorize?.(requested);
     // what is handed out (an address's size, a HEAD's length) is the file as it is once authorized:
     // one written over in place since it was first looked at is refused, not described by that look
@@ -515,17 +599,21 @@ function openAuthorized(requested: string, roots: readonly string[]): Authorized
   } catch {
     return null;
   } finally {
-    if (!kept) release(fd);
+    if (!kept && (cell === undefined || Atomics.compareExchange(cell, 0, fd, -1) === fd)) release(fd);
   }
 }
 
-/** This platform's proof that the file open at `fd` (found at `file`, under `root`) lies in `roots` (`openAuthorized`). */
-function openedWithin(fd: number, file: string, root: string, roots: readonly string[]): boolean {
+/**
+ * The last check `openAuthorized` makes of the file open at `fd` (found at `file`, under `root`):
+ * the descriptor's own path on Linux, the folders on the way on macOS (`ownedFolders`). Windows
+ * checks nothing here and passes on `openAuthorized`'s path samples alone; any other platform fails.
+ */
+function openedWithin(fd: number, file: string, root: string, roots: readonly string[], hidden = false): boolean {
   const platform = pageFileHooks.platform ?? process.platform;
   if (platform === "linux") {
     let opened: string;
     try { opened = (pageFileHooks.readlink ?? readlinkSync)(`/proc/self/fd/${fd}`); } catch { return false; }
-    return !opened.endsWith(" (deleted)") && rootOf(opened, roots) !== undefined;
+    return !opened.endsWith(" (deleted)") && rootOf(opened, roots, hidden) !== undefined;
   }
   if (platform === "darwin") return ownedFolders(root, file, pageFileHooks.uid ? pageFileHooks.uid() : process.getuid?.());
   return platform === "win32";
@@ -549,7 +637,7 @@ function pageOpenedAs(fd: number, file: string, opened: BigIntStats): boolean {
 }
 
 /** Every folder from `root` to `file`'s own is a folder (not a link), owned by `uid`, and writable by no group or other user. */
-function ownedFolders(root: string, file: string, uid: number | undefined): boolean {
+export function ownedFolders(root: string, file: string, uid: number | undefined): boolean {
   if (uid === undefined) return false;
   const base = root.endsWith(sep) ? root.slice(0, -1) : root;
   const below = dirname(file).slice(base.length).split(sep).filter(Boolean);
@@ -577,7 +665,7 @@ function mediaRoots(): string[] {
   for (const entry of (process.env["OVIS_MEDIA_ROOTS"] ?? "").split(delimiter)) {
     const path = entry.trim();
     if (!path || !isAbsolute(path)) continue;
-    try { roots.push(realpathSync(path)); } catch { /* a share that is not mounted holds nothing to play */ }
+    try { roots.push(realpathSync(path)); } catch { }
   }
   return roots;
 }
@@ -597,7 +685,8 @@ function pageStreamTarget(ref: string, folder: string, roots: readonly string[])
 
 /** The page's script can read what is put into it, so each element takes only its own kind of
  * file: never a key or a .env named as a picture's source. */
-const mimeOf = (file: string): string => Bun.file(file).type.split(";")[0] || "application/octet-stream";
+/** A file's type by its name alone, so another machine's path is typed as this PC's are. */
+export const mimeOf = (file: string): string => Bun.file(file).type.split(";")[0] || "application/octet-stream";
 const MEDIA = (mime: string) => /^(?:image|video|audio)\//.test(mime);
 const PLAYS = (mime: string) => /^(?:video|audio)\//.test(mime);
 const SCRIPT = (mime: string) => mime === "text/javascript" || mime === "application/javascript";
@@ -617,7 +706,6 @@ function readWhole(fd: number, size: number, mtimeNs: bigint): Buffer | null {
   return after.size === BigInt(size) && after.mtimeNs === mtimeNs ? buffer : null;
 }
 
-/** A page's own file as the page found it: its type and size, and its bytes once one of its elements took it. */
 interface PageAsset { target: string; mime: string; size: number; data: string | null }
 
 /**
@@ -630,15 +718,19 @@ interface PageAsset { target: string; mime: string; size: number; data: string |
  * `openAuthorized` let through; a URL is resolved once however often it is named. With `media`,
  * a video or sound that does not fit is given an address to play from instead
  * (`PAGE_MEDIA_PATH`, up to `PAGE_MEDIA_PER_RENDER` files), the one thing this server answers the
- * page. Null when the page is not a file of at most `EMBED_PAGE_BYTES`, or changed while it was read.
+ * page; each address is handed to `grant` (by default kept at once, `keepPageMedia`). Null when
+ * the page is not a file of at most `EMBED_PAGE_BYTES`, or changed while it was read, or, with
+ * `within` (a page found as one that stays in that folder, `locateFileInFolder`), when the page
+ * opened is not shown to lie in it as `openAuthorized` shows it.
  */
-export function pageWithLocalFiles(path: string, media: PageMedia | null = null): string | null {
+export function pageWithLocalFiles(path: string, media: PageMedia | null = null, grant: (given: PageMediaGrant) => void = (given) => keepPageMedia([given]), within: string | null = null): string | null {
   // the page's path is resolved once, before the page is opened (a page that is a link, to the file it
   // leads to), and the page read must be that file, proven from its descriptor (`pageOpenedAs`), never by
   // looking a path up again; its files come from that file's folder: a folder swapped for a link between
   // two lookups would otherwise serve another folder's page, or make it the folder the page's files come from
   let file: string;
   try { file = realpathSync(path); } catch { return null; }
+  if (within !== null && rootOf(file, [within], true) === undefined) return null;
   const folder = dirname(file);
   pageFileHooks.pageFolder?.(folder);
   let html: string;
@@ -648,6 +740,7 @@ export function pageWithLocalFiles(path: string, media: PageMedia | null = null)
   try {
     const page = fstatBig(fd);
     if (!page.isFile() || page.size > BigInt(EMBED_PAGE_BYTES) || !pageOpenedAs(fd, file, page)) return null;
+    if (within !== null && !openedWithin(fd, file, within, [within], true)) return null;
     // and the asked path still leads there: a folder that was a link only while it was looked up, put
     // back since, made that lookup another folder's page
     if (realpathSync(path) !== file) return null;
@@ -661,11 +754,9 @@ export function pageWithLocalFiles(path: string, media: PageMedia | null = null)
   const resolved = new Map<string, PageAsset | null>();
   const streamed = new Map<string, string | null>();
   const roots = media !== null ? mediaRoots() : [];
-  // one address per file in this render, however the page names it
   const addresses = new Map<string, string | null>();
   let granted = 0;
   const lookups = () => resolved.size + streamed.size;
-  /** the file at `target`, and its bytes when `accepts` takes its type and it fits what is left */
   const asset = (target: string, accepts: (mime: string) => boolean): PageAsset | null => {
     const file = openAuthorized(target, [folder]);
     if (file === null) return null;
@@ -687,7 +778,6 @@ export function pageWithLocalFiles(path: string, media: PageMedia | null = null)
     }
     let found = resolved.get(ref) ?? null;
     if (found === null || !accepts(found.mime) || found.size > EMBED_FILE_BYTES || found.size > left) return null;
-    // first named by an element that takes another kind of file: read now
     if (found.data === null) {
       found = asset(found.target, accepts);
       resolved.set(ref, found);
@@ -706,9 +796,13 @@ export function pageWithLocalFiles(path: string, media: PageMedia | null = null)
           if (PLAYS(file.mime)) {
             const key = `${file.dev}:${file.ino}`;
             if (!addresses.has(key)) {
-              const token = granted < PAGE_MEDIA_PER_RENDER ? pageMediaUrl(file, owner) : null;
-              if (token !== null) granted += 1;
-              // absolute, from the same host as the policy's media source, so the two never disagree
+              let token: string | null = null;
+              if (granted < PAGE_MEDIA_PER_RENDER) {
+                const given = grantPageMedia(file, owner);
+                grant(given);
+                token = given[0];
+                granted += 1;
+              }
               addresses.set(key, token === null ? null : owner.source + token);
             }
             address = addresses.get(key) ?? null;
@@ -726,7 +820,6 @@ export function pageWithLocalFiles(path: string, media: PageMedia | null = null)
       const file = take(ref, accepts);
       if (file !== null) element.setAttribute(attribute, `data:${file.mime};base64,${file.data}`);
       else if (media !== null && streams && ref !== null) {
-        // gone or refused since it was looked up: the src stays as the page wrote it
         const address = play(ref, media);
         if (address !== null) element.setAttribute(attribute, address);
       }
@@ -756,7 +849,6 @@ export function crossSiteFileRead(request: Request): boolean {
   return request.headers.get("sec-fetch-mode") !== "navigate";
 }
 
-/** Whether `fileResponse` can draw this file as a page, given `render`. */
 export function isHtmlPage(info: FileInfo): boolean {
   return info.kind === "text" && info.mime === "text/html";
 }
@@ -767,28 +859,158 @@ export function isHtmlPage(info: FileInfo): boolean {
  * text is served as plain text whatever its extension says it runs as. `render` asks for an
  * HTML page as a page (`pagePolicy`); any other file ignores it. `media`
  * (`pageMediaSource` and who asked) lets that page play its videos too large to put into it.
+ * `request` gives the method and Range: a HEAD sends no body, a GET a Range asks for gets that
+ * range (`byteRange`). The page is rendered, and the file opened, on a file thread (`file-pool.ts`).
+ * `watched`: a `watchPageMedia` the caller began before it looked for the file, so a revocation
+ * meanwhile counts too (without it, one begun here). `within`: the folder a file found as one that
+ * stays in it came with (`locateFileInFolder`); such a file is sent only from a descriptor shown to
+ * lie in that folder (`openAuthorized`), and such a page only when the page opened lies there.
  */
-export function fileResponse(info: FileInfo, download: boolean, render = false, media: PageMedia | null = null): Response {
+/**
+ * Descriptors a file body names by `/proc/self/fd` (`fileResponse`), each closed once both that body
+ * and its answer are collected: Bun opens the body's path only when it sends it, so the descriptor
+ * must outlive that open, or its number could name another file by then; an answer or body still
+ * held may still be sent.
+ */
+const bodyDescriptors = new FinalizationRegistry<{ fd: number; left: number }>((held) => {
+  held.left -= 1;
+  if (held.left > 0) return;
+  bodiesHeld -= 1;
+  try { release(held.fd); } catch { }
+});
+/**
+ * Such bodies waiting to be collected; past `bodyLimits().most` (a player seeking through a long
+ * video asks for many ranges before a collection) a body is streamed from its descriptor instead,
+ * so descriptors held for collection stay bounded. A streamed body has no content-length (Bun
+ * drops it): the cap is set above what is held at once in use, sent bodies waiting for a
+ * collection included. Sent bodies that lived through a collection while they were sent wait for
+ * one of Bun's own full collections, and until one runs their count grows with the downloads: with
+ * no cap and a heap of a million objects, 1,942 at the most over 60,000 downloads 16 at a time,
+ * 6,657 over 30,000 downloads 64 at a time, and about 270 more a second over a longer run 64 at a
+ * time with no full collection. The cap stays well above that (`most`), but never past a quarter
+ * of this process's open files, which the server's own sockets, terminals and file threads need
+ * too. Bun raises that limit to the hard one at start: hundreds of thousands on most Linux
+ * systems, the only one that sends such a body, and 1,024 on some, where the cap stays 256.
+ */
+let bodiesHeld = 0;
+let bodyCap: { most: number; collectPast: number } | null = null;
+const bodyLimits = (): { most: number; collectPast: number } => {
+  if (bodyCap !== null && pageFileHooks.openFiles === undefined) return bodyCap;
+  const open = pageFileHooks.openFiles ?? openFileLimit();
+  const most = open === null ? 256 : Math.min(32_768, Math.floor(open / 4));
+  const cap = { most, collectPast: Math.min(256, Math.floor(most / 4)) };
+  if (pageFileHooks.openFiles === undefined) bodyCap = cap;
+  return cap;
+};
+/** This process's open-file limit (`/proc/self/limits`, Linux), or null when it cannot be read. */
+const openFileLimit = (): number | null => {
+  try {
+    const line = readFileSync("/proc/self/limits", "utf8").split("\n").find((entry) => entry.startsWith("Max open files"));
+    const soft = line?.trim().split(/\s+/)[3];
+    if (soft === "unlimited") return Infinity;
+    const limit = Number(soft);
+    return Number.isFinite(limit) && limit > 0 ? limit : null;
+  } catch { return null; }
+};
+const COLLECTION_MS = 250;
+let collectionAsked = -Infinity;
+/**
+ * Past `collectPast` bodies held, most were sent long ago and only wait for a collection: one is
+ * asked for on the collector's own threads (`Bun.gc(false)`). The collector may then collect only
+ * what was made since the last collection, letting go of bodies sent since then (about half the
+ * peak in a burst of downloads) and leaving ones that lived through a collection while they were
+ * sent until a full one. Never a
+ * forced one (`Bun.gc(true)`), which would let all of them go but stops every terminal and request
+ * on this thread for as long as it takes on the whole heap; and at most once per `COLLECTION_MS`,
+ * so a player that really holds many does not ask on every answer.
+ */
+const askCollection = () => {
+  const now = performance.now();
+  if (now - collectionAsked < COLLECTION_MS) return;
+  collectionAsked = now;
+  Bun.gc(false);
+};
+
+/** A file that is not a page or a PDF: a document with no origin, no script and nothing from elsewhere. */
+export const FILE_POLICY = "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'";
+
+/**
+ * What every answer with a file carries, and its content type: `pageCsp` is the policy of an HTML page
+ * served as a page (`pagePolicy`); any other file is sandboxed, and text is sent as plain text.
+ */
+export function fileHeaders(info: FileInfo, download: boolean, pageCsp: string | null = null): { headers: Headers; type: string } {
   const name = encodeURIComponent(info.name);
   const headers = new Headers({
     "content-disposition": `${download ? "attachment" : "inline"}; filename*=UTF-8''${name}`,
     "x-content-type-options": "nosniff",
     "cache-control": "private, no-store",
   });
-  const page = render && !download && isHtmlPage(info);
   // a PDF is drawn by the browser's own viewer, which refuses a sandboxed document; its
   // scripts stay inside that viewer, never on this origin
-  if (page) headers.set("content-security-policy", pagePolicy(media?.source ?? null));
-  else if (info.kind !== "pdf") headers.set("content-security-policy", "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'");
+  if (pageCsp !== null) headers.set("content-security-policy", pageCsp);
+  else if (info.kind !== "pdf") headers.set("content-security-policy", FILE_POLICY);
   // text shows as text, whatever its extension says it runs as
-  const type = page ? "text/html; charset=utf-8" : info.kind === "text" && info.mime !== "image/svg+xml" ? "text/plain; charset=utf-8" : info.mime;
+  const type = pageCsp !== null ? "text/html; charset=utf-8" : info.kind === "text" && info.mime !== "image/svg+xml" ? "text/plain; charset=utf-8" : info.mime;
+  return { headers, type };
+}
+
+export async function fileResponse(info: FileInfo, download: boolean, render = false, media: PageMedia | null = null, request: Request | null = null, watched?: ReturnType<typeof watchPageMedia>, within: string | null = null, stream = false): Promise<Response> {
+  const page = render && !download && isHtmlPage(info);
+  const { headers, type } = fileHeaders(info, download, page ? pagePolicy(media?.source ?? null) : null);
+  const gone = () => jsonResponse({ error: { code: "not_found", message: "no readable file at that path" } }, 404);
   if (page && info.size <= EMBED_PAGE_BYTES) {
-    const html = pageWithLocalFiles(info.path, media);
-    // gone, grown past the page limit or written over since it was found
-    if (html === null) return jsonResponse({ error: { code: "not_found", message: "no readable file at that path" } }, 404);
+    const watch = media === null ? null : (watched ?? watchPageMedia());
+    let rendered: RenderedPage;
+    try {
+      rendered = await fileTask<RenderedPage>({ op: "render", path: info.path, media, within }, request?.signal);
+      if (rendered.html === null) return gone();
+      if (watch !== null) keepPageMedia(rendered.grants, Date.now(), watch.since);
+    } finally {
+      if (watched === undefined) watch?.done();
+    }
     headers.set("content-type", type);
-    return new Response(html, { headers });
+    return new Response(rendered.html, { headers });
   }
-  const file = Bun.file(info.path, { type });
-  return new Response(file, { headers });
+  const head = request?.method === "HEAD";
+  // RFC 9110 defines a range for GET alone: a HEAD describes the whole file
+  const get = head ? null : { range: request?.method === "GET" ? request.headers.get("range") : null, ifRange: request?.headers.has("if-range") ?? false };
+  // A Bun file body is sized/chunked by Bun.serve, which relay dispatch never enters. Its JS
+  // reader may return the entire file at once, overflowing the mux's per-session buffer.
+  // Keep the descriptor and use bounded reads for relay files, including their Content-Length.
+  const opened = await fileTask<OpenedFile | null>({ op: "open", path: info.path, get, within, fastDiskMs: stream ? 0 : pageFileHooks.fastDiskMs }, request?.signal);
+  if (opened === null) return gone();
+  headers.set("content-type", type);
+  headers.set("accept-ranges", "bytes");
+  if (opened.range === "unsatisfiable") {
+    headers.set("content-range", `bytes */${opened.size}`);
+    return new Response(null, { status: 416, headers });
+  }
+  const [start, end] = opened.range ?? [0, opened.size - 1];
+  const length = end - start + 1;
+  headers.set("content-length", String(length));
+  if (opened.range !== null) headers.set("content-range", `bytes ${start}-${end}/${opened.size}`);
+  const status = opened.range === null ? 200 : 206;
+  if (head) return new Response(null, { status, headers });
+  if (opened.bytes !== null) return new Response(opened.bytes, { status, headers });
+  if (opened.fast) {
+    // a file body, which Bun sizes itself (and reads on this thread: its disk just answered at once);
+    // a scratch file (`within`) by its descriptor's own path, the file that descriptor holds
+    headers.delete("content-length");
+    const limits = bodyLimits();
+    if (opened.fd !== null && bodiesHeld >= limits.collectPast) askCollection();
+    if (opened.fd !== null && bodiesHeld >= limits.most) {
+      headers.set("content-length", String(length));
+      return new Response(descriptorBody(opened.fd, start, length, null), { status, headers });
+    }
+    const body = Bun.file(opened.fd === null ? info.path : `/proc/self/fd/${opened.fd}`, { type }).slice(start, end + 1, type);
+    const response = new Response(body, { status, headers });
+    if (opened.fd !== null) {
+      const held = { fd: opened.fd, left: 2 };
+      bodiesHeld += 1;
+      bodyDescriptors.register(body, held);
+      bodyDescriptors.register(response, held);
+    }
+    return response;
+  }
+  return new Response(descriptorBody(opened.fd!, start, length, null), { status, headers });
 }

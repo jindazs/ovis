@@ -1,10 +1,10 @@
-/** Run against SSH_TEST_KEEP=1's fixture. Delays real requests, never mocks APIs. */
 import assert from "node:assert/strict";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
 import { herdrRpc } from "../server/herdr/client.ts";
 import { paneStorageId } from "../shared/machines.ts";
+import { openPcMenu, pcHeaderOf } from "./pc-menu.ts";
 import { openSettingsPage } from "./settings-page.ts";
 import { chromePath } from "./chrome-path.ts";
 const fixture = JSON.parse(readFileSync(process.argv[2]!, "utf8")) as { root: string; remoteHome: string; port: number; machineId: string; secondMachineId: string; paneId: string };
@@ -37,6 +37,12 @@ async function select(name: string) {
   await page.getByRole("button", { name: "Chat", exact: true }).click();
   await page.getByRole("textbox", { name: "Message", exact: true }).waitFor();
 }
+async function addPcOverSsh() {
+  const sheet = page.getByRole("dialog", { name: "Add a connection", exact: true });
+  await sheet.locator('.connect-tabs [data-tab="ssh"]').click();
+  await sheet.getByLabel("Add another PC from this one", { exact: true }).fill("qa@pc.invalid");
+  await sheet.locator(".connect-ssh-form").getByRole("button", { name: "Connect", exact: true }).click();
+}
 const composer = page.getByRole("textbox", { name: "Message", exact: true });
 let releaseUpload = () => {};
 const socket = join(fixture.remoteHome, ".config/herdr/sessions/ssh-qa/herdr.sock");
@@ -58,7 +64,6 @@ try {
   await page.route(`**/api/machines/${a}/pane/image`, async (route) => { uploads.push(route.request().url()); await gate; await route.continue(); });
   const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aS1kAAAAASUVORK5CYII=", "base64");
   await page.locator('input[type="file"]').setInputFiles([{ name: "first.png", mimeType: "image/png", buffer: png }, { name: "second.png", mimeType: "image/png", buffer: png }]);
-  // attached files upload in parallel (#864), so both picked files are in flight at once
   for (let i = 0; i < 100 && uploads.length < 2; i++) await new Promise((r) => setTimeout(r, 20));
   assert.equal(uploads.length, 2);
   await select("QA second PC");
@@ -72,8 +77,7 @@ try {
   await page.getByRole("button", { name: "Send message", exact: true }).click();
   assert.deepEqual(inputs.at(-1), { machine: b, pane: paneId });
   await select("QA remote");
-  // SSH_TEST_KEEP creates a loopback fixture with a private remoteHome. Give its
-  // owned pane a foreground agent/byte recorder so queue acceptance is server-side.
+  // SSH_TEST_KEEP creates a loopback fixture with a private remoteHome.
   assert.match(fixture.root, /\/herdr-ssh-qa-[^/]+$/);
   assert.equal(fixture.remoteHome, join(fixture.root, "remote"));
   const program = join(fixture.remoteHome, "claude"); copyFileSync(process.execPath, program); chmodSync(program, 0o755);
@@ -127,20 +131,19 @@ try {
   assert.equal(await page.locator(".composer-queue-text").count(), 0);
   await select("QA remote");
   assert.equal(await page.locator(".composer-queue-text").inputValue(), "HELD_A_MUST_NOT_SEND");
-  // with the prompt dock open the held rows are folded behind their caption (#466): open it first
   const heldToggle = page.locator(".composer-queue-toggle");
   if (await heldToggle.count() && await heldToggle.getAttribute("aria-expanded") !== "true") await heldToggle.click();
   await page.getByRole("button", { name: "Discard", exact: true }).click();
   await herdrRpc("pane.send_text", { pane_id: paneId, text: "\u0003" }, socket); pendingProgramRunning = false;
   console.log("PASS remote Send/Send now targets its PC once; saved pending and legacy held input never replay or cross PCs");
 
-  await page.getByRole("button", { name: "New workspace on QA second PC", exact: true }).click();
+  await (await openPcMenu(pcHeaderOf(page, "QA second PC"))).locator('[data-item="new"]').click();
   const create = page.getByRole("dialog", { name: "New workspace · QA second PC", exact: true });
   await create.waitFor(); await create.getByRole("button", { name: "Close dialog", exact: true }).click();
-  // Add PC lives in Settings → Remote PCs; opening it closes Settings
   await page.locator(".sidebar-footer").getByRole("button", { name: "Settings", exact: true }).click();
-  await openSettingsPage(page, "Remote PCs");
-  await page.getByRole("dialog", { name: "Settings", exact: true }).getByRole("button", { name: "Add PC", exact: true }).click();
+  await openSettingsPage(page, "PCs & devices");
+  await page.getByRole("dialog", { name: "Settings", exact: true }).getByRole("button", { name: "Add a connection", exact: true }).click();
+  await addPcOverSsh();
   const dialog = page.getByRole("dialog", { name: "Add PC", exact: true }); await dialog.waitFor();
   await page.screenshot({ path: join(evidence, "desktop-add-pc-dark.png") });
   await dialog.getByRole("button", { name: "Close PC setup" }).click();
@@ -154,12 +157,13 @@ try {
   await page.waitForFunction(() => Math.abs(document.querySelector(".sidebar.is-open")!.getBoundingClientRect().x) < 1);
   await page.screenshot({ path: join(evidence, "mobile-light.png") });
   await page.locator(".sidebar-footer").getByRole("button", { name: "Settings", exact: true }).click();
-  await openSettingsPage(page, "Remote PCs");
-  await page.getByRole("dialog", { name: "Settings", exact: true }).getByRole("button", { name: "Add PC", exact: true }).click();
+  await openSettingsPage(page, "PCs & devices");
+  await page.getByRole("dialog", { name: "Settings", exact: true }).getByRole("button", { name: "Add a connection", exact: true }).click();
+  await addPcOverSsh();
+  await page.getByRole("dialog", { name: "Add PC", exact: true }).waitFor();
   await page.screenshot({ path: join(evidence, "mobile-add-pc-light.png") });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false);
   await page.getByRole("button", { name: "Close PC setup" }).click();
-  // Settings closed the drawer when it opened, and Add PC closed Settings: open the drawer again
   await page.getByRole("button", { name: "Open workspace list", exact: true }).click();
   await page.locator(".sidebar-footer").getByRole("button", { name: "Settings", exact: true }).click();
   const settings = page.getByRole("dialog", { name: "Settings", exact: true });

@@ -1,8 +1,38 @@
+import { createHmac, randomBytes } from "node:crypto";
+import { RECEIPT_RESUME_ID } from "../shared/receipt-resume.ts";
 import { authenticatedWebSocket } from "./remote-websocket.ts";
-import type { ServerWebSocket } from "bun";
 import { OUTPUT_HARD_BYTES, OUTPUT_HIGH_BYTES, OUTPUT_STALL_MS } from "./output-window.ts";
 import { OUTPUT_STALLED_CLOSE_CODE } from "../shared/terminal-flow.ts";
 import type { MachineManager } from "./machines.ts";
+import type { ServerMessage, SessionSnapshot } from "../shared/protocol.ts";
+import { LARGE_REPLY_BYTES } from "./herdr/client.ts";
+
+const SERVICE_RESTART_CLOSE_CODE = 1012;
+
+/** Unlinkable receipt identities for one connection server lifetime; no browser-controlled namespace crosses PCs or devices. */
+export class RelayReceiptIds {
+  private readonly key = randomBytes(32);
+
+  /**
+   * Returns an opaque UUID stable for this server, PC, authenticated device and browser UUID.
+   * Invalid browser UUIDs return undefined; restarting the server invalidates derived identities.
+   */
+  scope(machine: string, device: string | undefined, browser: string): string | undefined {
+    if (!RECEIPT_RESUME_ID.test(browser)) return undefined;
+    const digest = createHmac("sha256", this.key).update(JSON.stringify([machine, device ?? null, browser])).digest();
+    digest[6] = (digest[6]! & 0x0f) | 0x40;
+    digest[8] = (digest[8]! & 0x3f) | 0x80;
+    const hex = digest.subarray(0, 16).toString("hex");
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+}
+
+interface RelayClient {
+  send(data: string): number;
+  getBufferedAmount(): number;
+  large?(): number;
+  close(code?: number, reason?: string): void;
+}
 
 /**
  * The relay's backstop against its own sockets backing up, with this PC's rule (reconcileOutput):
@@ -24,26 +54,36 @@ export class RelayStallClock {
 
 /** The phone sees an upstream 4008 as is (the remote bridge's ACK window stalled); any other end is 1012. */
 export function upstreamCloseCode(code: number): number {
-  return code === OUTPUT_STALLED_CLOSE_CODE ? code : 1012;
+  return code === OUTPUT_STALLED_CLOSE_CODE ? code : SERVICE_RESTART_CLOSE_CODE;
 }
 
-/** Relay ACK frames unchanged: only xterm parsing releases remote output credit. */
 export class MachineRelay {
   private upstream: WebSocket;
-  private client?: ServerWebSocket<unknown>;
+  private client?: RelayClient;
   private waiting: string[] = [];
   private bytes = 0;
+  private large = 0;
   private closed = false;
   private untrack: () => void;
   private timer: ReturnType<typeof setInterval>;
   private stall = new RelayStallClock();
   readonly ready: Promise<void>;
 
-  constructor(manager: MachineManager, id: string, private readonly readOnly = false) {
+  /**
+   * `browserSnapshot`: the PC's snapshot frame as the browser is told it, without the token values this
+   * server's sidebar rows hide (#2160). Other frames pass as they came. `takesTabs` false (whoever the open LAN or
+   * Portal let in) keeps the connection from the agents' browser tabs of that PC, as server/core/browser-control.ts
+   * keeps it from this one's: it is neither told of them nor let take one.
+   */
+  constructor(manager: MachineManager, id: string, private readonly readOnly: boolean, private readonly browserSnapshot: (snapshot: SessionSnapshot) => SessionSnapshot,
+    private readonly receiptId?: (browser: string) => string | undefined, browser?: string, private readonly takesTabs = true) {
     const endpoint = manager.endpoint(id);
     if (!endpoint) throw new Error("This PC is disconnected");
-    this.upstream = authenticatedWebSocket(endpoint.url.replace("http:", "ws:") + "/ws", endpoint.token);
-    this.untrack = manager.trackTerminal(id, () => this.close(1012, "PC disconnected"));
+    const target = new URL(endpoint.url.replace("http:", "ws:") + "/ws");
+    const scoped = !readOnly && browser ? receiptId?.(browser) : undefined;
+    if (scoped) target.searchParams.set("receipt_resume_id", scoped);
+    this.upstream = authenticatedWebSocket(target.href, endpoint.token);
+    this.untrack = manager.trackTerminal(id, () => this.close(SERVICE_RESTART_CLOSE_CODE, "PC disconnected"));
     this.ready = new Promise((resolve, reject) => {
       const timeout = setTimeout(() => { this.close(); reject(new Error("Remote websocket timed out")); }, 15_000);
       this.upstream.addEventListener("open", () => {
@@ -54,11 +94,12 @@ export class MachineRelay {
       this.upstream.addEventListener("close", () => { clearTimeout(timeout); reject(new Error("Remote websocket closed")); }, { once: true });
     });
     this.upstream.onmessage = (event) => {
-      const raw = String(event.data);
-      if (this.closed) return;
+      const raw = this.told(String(event.data));
+      if (this.closed || raw === null) return;
       if (!this.client) {
-        this.bytes += Buffer.byteLength(raw);
-        if (this.bytes > OUTPUT_HARD_BYTES) this.close(OUTPUT_STALLED_CLOSE_CODE, "output overflow");
+        const bytes = Buffer.byteLength(raw);
+        if (bytes > OUTPUT_HARD_BYTES) this.large += bytes; else this.bytes += bytes;
+        if (this.bytes > OUTPUT_HARD_BYTES || this.large > LARGE_REPLY_BYTES) this.close(OUTPUT_STALLED_CLOSE_CODE, "output overflow");
         else this.waiting.push(raw);
       } else this.send(raw);
     };
@@ -66,41 +107,77 @@ export class MachineRelay {
     this.timer = setInterval(() => this.tick(), 100);
     this.timer.unref();
   }
-  /** One stall-clock sample of both sockets' queues; the 100 ms timer calls it, and tests inject `now`. */
+  /**
+   * A frame as the browser is told it: a frame that names `tokens` anywhere is read, whatever its key
+   * order, and a snapshot among them re-written where a value leaves; a watch-only browser's features frame
+   * leaves its `paste_dir`; one that takes no tabs hears nothing of them; the rest pass unread. null: not told.
+   */
+  private told(raw: string): string | null {
+    const pasteDir = this.readOnly && raw.includes('"paste_dir"');
+    const tabs = !this.takesTabs && raw.includes('"browser-');
+    if (!raw.includes('"tokens"') && !pasteDir && !tabs) return raw;
+    let message: ServerMessage;
+    try { message = JSON.parse(raw) as ServerMessage; } catch { return raw; }
+    if (tabs) {
+      if (message.type === "browser-control" || message.type === "browser-file-chooser" || message.type === "browser-copied") return null;
+      // the features frame and a snapshot both list what the PC offers
+      if ((message.type === "features" || message.type === "snapshot") && message.features?.includes("browser-control")) message = { ...message, features: message.features.filter((feature) => feature !== "browser-control") };
+      if (!pasteDir && message.type === "features") return JSON.stringify(message);
+    }
+    // a watch-only browser is not told the PC's upload folder (server/core/socket.ts), whatever its bridge says
+    if (message.type === "features" && pasteDir) { const { paste_dir: _folder, ...features } = message; return JSON.stringify(features); }
+    if (message.type !== "snapshot") return raw;
+    const snapshot = this.browserSnapshot(message.snapshot);
+    return snapshot === message.snapshot && !tabs ? raw : JSON.stringify({ ...message, snapshot });
+  }
   tick(now = Date.now()): void {
     if (this.closed) return;
-    const buffered = Math.max(this.client?.getBufferedAmount() ?? 0, this.upstream.bufferedAmount);
+    const client = this.client?.large?.() ? 0 : this.client?.getBufferedAmount() ?? 0;
+    const buffered = Math.max(client, this.upstream.bufferedAmount);
     const code = this.stall.sample(buffered, now);
     if (code) this.close(code, "terminal transport stalled");
   }
-  bind(client: ServerWebSocket<unknown>): void {
+  bind(client: RelayClient): void {
     this.client = client;
-    if (this.closed) { client.close(1012, "Remote connection ended"); return; }
+    if (this.closed) { client.close(SERVICE_RESTART_CLOSE_CODE, "Remote connection ended"); return; }
     for (const raw of this.waiting) this.send(raw);
-    this.waiting = []; this.bytes = 0;
+    this.waiting = []; this.bytes = 0; this.large = 0;
   }
   private send(raw: string): void {
     if (this.closed || !this.client) return;
-    if (this.client.getBufferedAmount() + Buffer.byteLength(raw) > OUTPUT_HARD_BYTES) { this.close(OUTPUT_STALLED_CLOSE_CODE, "output overflow"); return; }
     if (this.client.send(raw) === 0) this.close(OUTPUT_STALLED_CLOSE_CODE, "output delivery failed");
   }
+  /**
+   * Forwards browser frames with scoped resume IDs only for controlling attachments; raw browser
+   * resume IDs and observer resume IDs are stripped. Malformed frames remain upstream's responsibility.
+   */
   message(raw: string | Buffer): void {
     if (this.closed) return;
     if (this.upstream.readyState !== WebSocket.OPEN) { this.close(); return; }
     let text = String(raw);
-    if (this.readOnly) {
-      try {
-        const message = JSON.parse(text);
-        if (message?.type === "role") text = JSON.stringify({ type: "role", mode: "observe" });
-      } catch { /* malformed frames are answered by the upstream server */ }
-    }
+    try {
+      const message = JSON.parse(text);
+      if (message?.type === "attach") {
+        // The bridge authenticates this server's shared token, not the browser's device.
+        // Only controlling clients receive a server-scoped receipt identity.
+        const id = !this.readOnly && typeof message.receipt_resume_id === "string" ? this.receiptId?.(message.receipt_resume_id) : undefined;
+        if (id) message.receipt_resume_id = id;
+        else delete message.receipt_resume_id;
+        text = JSON.stringify(message);
+      } else if (this.readOnly && message?.type === "role") {
+        text = JSON.stringify({ type: "role", mode: "observe" });
+      } else if (!this.takesTabs && (message?.type === "browser-control" || message?.type === "browser-input")) {
+        this.send(JSON.stringify({ type: "error", code: "browser_refused", message: "This connection cannot take the agents' browser tabs" }));
+        return;
+      }
+    } catch {}
     if (this.upstream.bufferedAmount + Buffer.byteLength(text) > OUTPUT_HARD_BYTES) { this.close(OUTPUT_STALLED_CLOSE_CODE, "input overflow"); return; }
     this.upstream.send(text);
   }
   close(code = 1000, reason = "Closed"): void {
     if (this.closed) return;
     this.closed = true; clearInterval(this.timer); this.untrack();
-    this.waiting = []; this.bytes = 0;
+    this.waiting = []; this.bytes = 0; this.large = 0;
     const boundedReason = Buffer.from(reason).subarray(0, 100).toString("utf8");
     this.upstream.close(code, boundedReason); this.client?.close(code, boundedReason);
   }

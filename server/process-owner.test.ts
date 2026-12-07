@@ -2,11 +2,9 @@ import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { linuxStartTicks, newOwnerRecord, ownerGone, parseBirth, parseLstart, parseOwnerRecord, probeProcess, readProcessBirth } from "./process-owner.ts";
 
-/** A well-formed birth no running process has: this platform's form, at the epoch. */
 const earlierBirth = { platform: process.platform, value: process.platform === "linux" ? `${readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()}:1` : process.platform === "darwin" ? "Thu Jan 1 00:00:00 1970" : "1" };
 const BOOT = "0b1c2d3e-4f50-4617-8899-aabbccddeeff";
 
-// a process that is not the owner: alive and blocked on its stdin until the test closes it
 const children: Bun.Subprocess<"pipe", "ignore", "ignore">[] = [];
 function unrelated() {
   const child = Bun.spawn([process.execPath, "-e", "for await (const _ of console) break;"], { stdin: "pipe", stdout: "ignore", stderr: "ignore" });
@@ -97,28 +95,41 @@ describe("owner records", () => {
   });
 
   it("proves an owner gone when another process now holds its PID", () => {
-    // regression (fails on main, which trusted any live PID): a reused PID is not the owner
     const child = unrelated();
     expect(ownerGone({ pid: child.pid, birth: earlierBirth })).toBe(true);
     expect(() => process.kill(child.pid, 0)).not.toThrow();
   });
 
   it("keeps an owner whose recorded birth is malformed", () => {
-    // regression: a missing, numeric, empty or misshapen value once read as a birth that differs,
-    // which let a live owner's lock or descriptor be replaced
     const child = unrelated();
     for (const birth of [{ platform: process.platform }, { platform: process.platform, value: 7 }, { platform: process.platform, value: "" }, { platform: process.platform, value: "an earlier process" }, null, "b"]) {
       expect(ownerGone({ pid: child.pid, birth })).toBe(false);
     }
-    // control: the same PID with a well-formed birth of another process is gone
     expect(ownerGone({ pid: child.pid, birth: earlierBirth })).toBe(true);
   });
 
+  it.skipIf(process.platform !== "linux" || !Bun.which("setsid"))("proves an exited, unreaped owner gone, its birth still matching", async () => {
+    // the inner shell exits at once; its parent turns into a sleep that never reaps it
+    const parent = Bun.spawn(["sh", "-c", "setsid sh -c 'echo $$; exec sleep 0.2' & exec sleep 30"], { stdout: "pipe", stderr: "ignore" });
+    try {
+      const reader = parent.stdout.getReader();
+      const pid = Number(new TextDecoder().decode((await reader.read()).value).trim());
+      const reading = readProcessBirth(pid);
+      expect(reading.state).toBe("identified");
+      const record = { pid, birth: reading.state === "identified" ? reading.birth : undefined };
+      const state = () => readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.split(" ")[0];
+      const deadline = Date.now() + 5_000;
+      while (state() !== "Z" && Date.now() < deadline) await Bun.sleep(20);
+      expect(state()).toBe("Z");
+      expect(probeProcess(pid), "control: the zombie still answers signal 0").toBe("running");
+      expect(ownerGone(record), "regression: a zombie owner with its own birth kept its lock").toBe(true);
+      expect(ownerGone({ pid }), "a PID-only record of a zombie").toBe(true);
+    } finally { parent.kill("SIGKILL"); }
+  }, 30_000);
+
   it("keeps legacy, foreign-platform and unreadable owners live", () => {
     const child = unrelated();
-    // control: a PID-only record from an older version cannot be proved gone while its PID runs
     expect(ownerGone({ pid: child.pid })).toBe(false);
-    // a birth recorded on another platform cannot be compared: unknown
     expect(ownerGone({ pid: child.pid, birth: { platform: "plan9", value: "x" } })).toBe(false);
   });
 

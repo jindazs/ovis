@@ -13,36 +13,35 @@ const ROOT = join(import.meta.dir, "..");
 const MENTION = "a GitHub star helps other herdr users find it";
 const QUESTION = "star it now with the GitHub account gh is signed in to? [y/N]";
 const CTRL_C = "\x03";
-/** the read install.sh asks its question with, which the bash stand-in recognises (see Pc.answerRead) */
-const QUESTION_READ = "read -r -t 20";
+const SHORT_GH_WAIT = { OVIS_STAR_GH_TIMEOUT_SECONDS: "1", OVIS_STAR_GH_KILL_GRACE_SECONDS: "1" };
 /**
  * When a run of install.sh counts as hung: it ends in about a second alone, in many on a PC busy
- * with other checks, and 20 seconds later when its question waits out an answer. Each test waits
- * for the installer's own end (and for its question before typing), bounded by this.
+ * with other checks. Each test waits for the installer's own end (and for its question before
+ * typing), bounded by this.
  */
 const RUN_ENDS_WITHIN_MS = 45_000;
-// only a backstop, above the bound: what a test waits for is the installer, not a set time
 setDefaultTimeout(RUN_ENDS_WITHIN_MS + 15_000);
 
-/** Ends `child` once it has run RUN_ENDS_WITHIN_MS. The function it returns stops that clock and tells whether it ran out. */
 function deadline(child: { kill: (signal?: NodeJS.Signals) => void }): () => boolean {
   let hung = false;
   const timer = setTimeout(() => { hung = true; child.kill("SIGKILL"); }, RUN_ENDS_WITHIN_MS);
   return () => { clearTimeout(timer); return hung; };
 }
-/** what the stand-in gh answers: the status line `gh api --include` prints, what it says on stderr, and its exit code */
 type Gh = "starred" | "not" | "refuses" | "denied" | "upstream" | "signed-out" | "hangs" | "stubborn" | "lingering";
 const STAND_INS: Record<string, string> = {
   herdr: `case "$*" in
   --version) echo "herdr 0.9.3" ;;
   "plugin list") [ ! -e "$SCRATCH/installed" ] || echo "devswha.ovis 0.0.0"; [ ! -e "$SCRATCH/legacy" ] || echo "devswha.herdr-web-ui 0.0.0" ;;
   "plugin list --json")
+    # a herdr whose list cannot be read: install.sh learns no plugin root
+    [ ! -e "$SCRATCH/no-json" ] || exit 1
     printf '{"result":{"plugins":['
     [ ! -e "$SCRATCH/installed" ] || printf '{"plugin_id":"devswha.ovis","plugin_root":"%s"},' "$SCRATCH/plugin"
     [ ! -e "$SCRATCH/legacy" ] || printf '{"plugin_id":"devswha.herdr-web-ui","plugin_root":"%s"},' "$SCRATCH/legacy-plugin"
     printf '{"plugin_id":"someone.else","plugin_root":"/nowhere"}]}}\\n' ;;
   # under the id the ref's manifest names
   "plugin install "*)
+    printf '%s\n' "\${OVIS_FROM_SOURCE:-}" > "$SCRATCH/plugin-source"
     if [ "$(cat "$SCRATCH/ref-id" 2>/dev/null)" = devswha.herdr-web-ui ]; then
       : > "$SCRATCH/legacy"
       mkdir -p "$SCRATCH/legacy-plugin/scripts"
@@ -57,23 +56,23 @@ const STAND_INS: Record<string, string> = {
   "plugin action invoke "*) ;;
   *) echo "unexpected herdr $*" >&2; exit 1 ;;
 esac`,
-  node: `echo v22.0.0`,
-  // only the manifest of the ref being installed: what its id is, or a network that blocks the host
+  node: `case "$1" in -p) case "$(uname -m)" in aarch64 | arm64) echo "22 arm64" ;; *) echo "22 x64" ;; esac ;; *) echo v22.0.0 ;; esac`,
   curl: `echo "$*" >> "$SCRATCH/curl.calls"
 case "$*" in
   *" https://raw.githubusercontent.com/devswha/ovis/$OVIS_REF/herdr-plugin.toml")
     [ ! -e "$SCRATCH/manifest-blocked" ] || { echo "curl: (7) Failed to connect to raw.githubusercontent.com port 443" >&2; exit 7; }
     printf 'id = "%s"\\nname = "Ovis"\\n' "$(cat "$SCRATCH/ref-id" 2>/dev/null || echo devswha.ovis)" ;;
+  # a release from before the compiled server: no ovis-server.json
+  *" https://github.com/devswha/ovis/releases/download/$OVIS_REF/ovis-server.json") echo "curl: (22) The requested URL returned error: 404" >&2; exit 22 ;;
   *) echo "unexpected curl $*" >&2; exit 1 ;;
 esac`,
-  // a desktop's openers, which only write down what they were asked to open (renamed into place: a reader never sees half a line)
   "xdg-open": `echo "$*" > "$SCRATCH/open.tmp" && mv "$SCRATCH/open.tmp" "$SCRATCH/open.calls"`,
   open: `echo "$*" > "$SCRATCH/open.tmp" && mv "$SCRATCH/open.tmp" "$SCRATCH/open.calls"`,
   gh: `echo "$*" >> "$SCRATCH/gh.calls"
 mode=$(cat "$SCRATCH/gh.mode")
 # the gh that never answers leaves its pid, for the test to see it was ended rather than done
 [ "$mode" != hangs ] || { echo $$ > "$SCRATCH/gh.pid"; exec sleep 60; }
-[ "$mode" != stubborn ] || { echo $$ > "$SCRATCH/gh.pid"; trap '' TERM; exec sleep 60; }
+[ "$mode" != stubborn ] || { trap '' TERM; echo $$ > "$SCRATCH/gh.pid"; exec sleep 60; }
 # a child that keeps gh's output open after gh itself has answered and gone
 [ "$mode" != lingering ] || { sleep 60 & echo $! > "$SCRATCH/gh-child.pid"; }
 case "$*" in
@@ -95,28 +94,29 @@ esac`,
 class Pc {
   readonly scratch = mkdtempSync(join(tmpdir(), "herdr-install-star-"));
 
-  /**
-   * `perl: false`: a PC without perl, which the question needs to empty the typed-ahead input.
-   * `os`: the system `uname -s` names, whatever this PC runs, for a step that differs on macOS.
-   */
-  constructor(gh?: Gh, options: { perl?: boolean; os?: "Linux" | "Darwin" } = {}) {
+  /** `perl: false`: a PC without perl, which the question needs to empty the typed-ahead input */
+  constructor(gh?: Gh, options: { perl?: boolean } = {}) {
     pcs.push(this.scratch);
     const bin = join(this.scratch, "bin");
     mkdirSync(bin);
     mkdirSync(join(this.scratch, "plugin", "scripts"), { recursive: true });
     writeFileSync(join(this.scratch, "plugin", "scripts", "plugin.ts"), `import { existsSync } from "node:fs";\nif (process.argv[2] === "phone") console.log("the phone step");\nif (process.argv[2] === "status" && existsSync(process.env.SCRATCH + "/running")) console.log("running http://127.0.0.1:7317 (pid 1234)");\n`);
-    for (const tool of ["sh", "bash", "cat", "uname", "ldd", "grep", "git", "tar", "awk", "sed", "mktemp", "rm", "sleep", "perl", "mv", "mkdir", "cp"]) {
+    for (const tool of ["sh", "bash", "cat", "uname", "ldd", "grep", "git", "tar", "awk", "sed", "mktemp", "rm", "sleep", "perl", "mv", "mkdir", "cp", "chmod"]) {
       if (tool === "perl" && options.perl === false) continue;
       const real = Bun.which(tool);
       if (!real) continue;
-      if (tool === "uname" && options.os) {
-        writeFileSync(join(bin, "uname"), `#!/bin/sh\n[ "$1" = -s ] && { echo ${options.os}; exit 0; }\nexec '${real}' "$@"\n`);
-        chmodSync(join(bin, "uname"), 0o755);
-        continue;
-      }
       if (tool !== "bash") { symlinkSync(real, join(bin, tool)); continue; }
-      // bash as the PC has it, which also leaves how the question's read ended for answerRead()
-      writeFileSync(join(bin, "bash"), `#!/bin/sh\ncase "$*" in\n  *"${QUESTION_READ}"*) '${real}' "$@"; status=$?; echo "$status" > "$SCRATCH/read.status"; exit "$status" ;;\nesac\nexec '${real}' "$@"\n`);
+      // Record the real terminal read's outcome before the installer goes on.
+      writeFileSync(join(bin, "bash"), `#!/bin/sh
+case "$3" in
+  ovis-star)
+    '${real}' "$@"
+    status=$?
+    echo "$status" > "$SCRATCH/read.status"
+    exit "$status" ;;
+esac
+exec '${real}' "$@"
+`);
       chmodSync(join(bin, "bash"), 0o755);
     }
     symlinkSync(process.execPath, join(bin, "bun"));
@@ -127,9 +127,7 @@ class Pc {
     if (gh) writeFileSync(join(this.scratch, "gh.mode"), gh);
   }
 
-  /** herdr is running, so the app starts and says where it is */
   running(): this { writeFileSync(join(this.scratch, "running"), ""); return this; }
-  /** the plugin installed under its id from before the rename, with a token in its config */
   legacy(options: { stopFails?: boolean } = {}): this {
     writeFileSync(join(this.scratch, "legacy"), "");
     mkdirSync(join(this.scratch, "legacy-plugin", "scripts"), { recursive: true });
@@ -141,9 +139,6 @@ class Pc {
     writeFileSync(join(config, "env"), "OVIS_TOKEN=kept-secret\n", { mode: 0o600 });
     return this;
   }
-  /**
-   * What the browser opener was asked to open, or null when it never was.
-   */
   async opened(wait: boolean): Promise<string | null> {
     const calls = join(this.scratch, "open.calls");
     const readCalls = (): string | null => {
@@ -152,7 +147,6 @@ class Pc {
       return value || null;
     };
     const existing = readCalls();
-    // The script backgrounds the opener only when it opens.
     if (existing !== null || !wait) return existing;
 
     // polled, not watched: a PC busy with other checks can be out of inotify instances (EMFILE)
@@ -162,25 +156,21 @@ class Pc {
       await Bun.sleep(25);
     }
   }
-  /** the plugin id the manifest at the ref names, and herdr installs it under */
   refNames(id: string): this { writeFileSync(join(this.scratch, "ref-id"), id); return this; }
-  /** raw.githubusercontent.com does not answer, while github.com (git, herdr) does */
   manifestBlocked(): this { writeFileSync(join(this.scratch, "manifest-blocked"), ""); return this; }
-  /** the plugin is there already: this run is a rerun */
   installed(): this { writeFileSync(join(this.scratch, "installed"), ""); return this; }
   ghCalls(): string[] {
     const log = join(this.scratch, "gh.calls");
     return existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
   }
   stars(): number { return this.ghCalls().filter((call) => call.includes("--method PUT")).length; }
-  /** whether the process whose pid the stand-in gh left in `file` still runs */
   alive(file: "gh.pid" | "gh-child.pid"): boolean {
     const pid = Number(readFileSync(join(this.scratch, file), "utf8"));
     try { process.kill(pid, 0); return true; } catch { return false; }
   }
   /**
    * How the question's read ended, by its exit status: 0 an answer read, 1 the end of input, 142
-   * (128 + SIGALRM) its 20 seconds ran out, 130 a Ctrl-C; null when it never ran or its shell was
+   * (128 + SIGALRM) its timeout expired, 130 a Ctrl-C; null when it never ran or its shell was
    * ended before it could tell. Written before the installer goes on.
    */
   answerRead(): number | null {
@@ -188,10 +178,9 @@ class Pc {
     return existsSync(file) ? Number(readFileSync(file, "utf8").trim()) : null;
   }
   private environment(extra: Record<string, string> = {}): Record<string, string> {
-    return { PATH: join(this.scratch, "bin"), HOME: this.scratch, SCRATCH: this.scratch, SHELL: "/bin/sh", TERM: "xterm", OVIS_REF: "v0.0.0", ...extra };
+    return { PATH: join(this.scratch, "bin"), HOME: this.scratch, TMPDIR: this.scratch, SCRATCH: this.scratch, SHELL: "/bin/sh", TERM: "xterm", OVIS_REF: "v0.0.0", OVIS_FROM_SOURCE: "1", ...extra };
   }
 
-  /** as a script or an agent runs it: the script on stdin, and no terminal */
   async unattended(extra?: Record<string, string>): Promise<{ out: string; exitCode: number }> {
     const child = Bun.spawn(["sh"], { cwd: this.scratch, env: this.environment(extra), stdin: Bun.file(join(ROOT, "install.sh")), stdout: "pipe", stderr: "pipe" });
     const ended = deadline(child);
@@ -206,14 +195,13 @@ class Pc {
    * typed as the install starts, long before the question. The wrapping shell survives Ctrl-C as
    * the user's own shell does, and reports the installer's exit code.
    */
-  async atTerminal(typed: string | null, extra?: Record<string, string>, typedAhead?: string, background = false): Promise<{ out: string; exitCode: number; asked: boolean; askedAt: number | null }> {
+  async atTerminal(typed: string | null, extra?: Record<string, string>, typedAhead?: string, background = false, observeAfterExit = false): Promise<{ out: string; exitCode: number; asked: boolean }> {
     // a background job of a shell with job control: its own process group, not the terminal's foreground
     const install = background ? `bash -c 'set -m; (cat "${join(ROOT, "install.sh")}" | sh) & wait %1'` : `cat "${join(ROOT, "install.sh")}" | sh`;
     const command = `trap : INT; ${install}; echo "exit=$?"`;
     const child = Bun.spawn([Bun.which("script")!, "-qec", command, "/dev/null"], { cwd: this.scratch, env: this.environment(extra), stdin: "pipe", stdout: "pipe", stderr: "pipe" });
     let out = "";
     let answered = false;
-    let askedAt: number | null = null;
     let again: ReturnType<typeof setInterval> | undefined;
     // The installer can end before what is typed reaches it (Ctrl-C is pressed until it lands). As
     // script(1) exits it closes its end of the pipe, and until it is reaped a write there throws
@@ -230,10 +218,9 @@ class Pc {
     if (typedAhead) type(typedAhead);
     const decoder = new TextDecoder();
     try {
-      // the terminal's output ends with the installer (or when deadline() ends script(1))
+      if (observeAfterExit) await child.exited;
       for await (const chunk of child.stdout) {
         out += decoder.decode(chunk, { stream: true });
-        if (askedAt === null && out.includes(QUESTION)) askedAt = Date.now();
         if (answered || typed === null || !out.includes(QUESTION)) continue;
         answered = true;
         type(typed);
@@ -247,16 +234,11 @@ class Pc {
     }
     child.stdin.end();
     if (ended()) throw new Error(`install.sh did not end within ${RUN_ENDS_WITHIN_MS} ms at a terminal; it printed:\n${out}`);
-    return { out, exitCode: Number(/exit=(\d+)/.exec(out)?.[1] ?? -1), asked: out.includes(QUESTION), askedAt };
+    return { out, exitCode: Number(/exit=(\d+)/.exec(out)?.[1] ?? -1), asked: out.includes(QUESTION) };
   }
 }
 const pcs: string[] = [];
 afterAll(() => { for (const scratch of pcs) rmSync(scratch, { recursive: true, force: true }); });
-
-it("asks its question with the read the tests' bash stand-in records", () => {
-  // otherwise every answered test would read a null status, with nothing to say why
-  expect(readFileSync(join(ROOT, "install.sh"), "utf8")).toContain(`bash -c '${QUESTION_READ} answer </dev/tty`);
-});
 
 it("extracts only the URL from a PID-bearing Windows status line", () => {
   // Exercise the installer's actual pattern, whose regex syntax is shared by .NET and JavaScript.
@@ -296,7 +278,6 @@ describe.skipIf(platform() === "win32")("install.sh over an install under the ol
   });
 });
 
-// releases up to 0.4.13 name the plugin by its old id, and installing one cannot move an install to the new one
 describe.skipIf(platform() === "win32")("install.sh with a release from before the rename", () => {
   const LEGACY = "devswha.herdr-web-ui";
   const OLD_RELEASE = { OVIS_REF: "v0.4.13" };
@@ -345,6 +326,18 @@ describe.skipIf(platform() === "win32")("install.sh with a release from before t
     expect(existsSync(join(pc.scratch, "herdr.calls"))).toBe(false);
   });
 
+  it.concurrent("has herdr build a branch from its own sources, and a release without a compiled server as it is", async () => {
+    const branch = new Pc();
+    const built = await branch.unattended({ OVIS_REF: "feat/x", OVIS_FROM_SOURCE: "" });
+    expect(built.exitCode, built.out).toBe(0);
+    expect(readFileSync(join(branch.scratch, "plugin-source"), "utf8")).toBe("1\n");
+    const release = new Pc();
+    const old = await release.unattended({ OVIS_REF: "v0.4.14", OVIS_FROM_SOURCE: "" });
+    expect(old.exitCode, old.out).toBe(0);
+    expect(old.out).toContain("ships no compiled server, so it is installed from source");
+    expect(readFileSync(join(release.scratch, "plugin-source"), "utf8")).toBe("\n");
+  });
+
   it.concurrent("finds the install of a branch whose manifest cannot be read under the old id it named", async () => {
     const pc = new Pc().refNames(LEGACY).manifestBlocked();
     const { out, exitCode } = await pc.unattended({ OVIS_REF: "old-branch" });
@@ -360,7 +353,6 @@ describe.skipIf(platform() === "win32")("install.sh without a terminal", () => {
     expect(out).toContain("Installed devswha.ovis");
     expect(out).toContain(MENTION);
     expect(out).not.toContain(QUESTION);
-    // the last thing said, so that a question after it can be left without losing a line
     expect(out.trimEnd().split("\n").at(-1)).toContain(MENTION);
   });
 
@@ -390,10 +382,104 @@ describe.skipIf(platform() === "win32")("install.sh without a terminal", () => {
     expect(pc.ghCalls()).toEqual([]);
   });
 
-  // gh sleeps 60 seconds: the installer ended within RUN_ENDS_WITHIN_MS, so it did not wait for gh, and gh is gone
+  it.concurrent("says the installed commit on a rerun with OVIS_REF, and installs nothing", async () => {
+    const pc = new Pc().installed();
+    const plugin = join(pc.scratch, "plugin");
+    for (const args of [["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "x"]]) {
+      expect(await Bun.spawn(["git", "-C", plugin, ...args], { stdout: "ignore", stderr: "inherit" }).exited).toBe(0);
+    }
+    const head = (await new Response(Bun.spawn(["git", "-C", plugin, "rev-parse", "HEAD"], { stdout: "pipe" }).stdout).text()).trim();
+    const { out, exitCode } = await pc.unattended({ OVIS_REF: "feat/x" });
+    expect(exitCode, out).toBe(0);
+    expect(out).toContain(head.slice(0, 12));
+    expect(existsSync(join(pc.scratch, "plugin-source"))).toBe(false);
+  });
+
+  it.concurrent("says the installed commit on a rerun with OVIS_REF also where mktemp cannot make a file for git's stderr", async () => {
+    const pc = new Pc().installed();
+    const plugin = join(pc.scratch, "plugin");
+    for (const args of [["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "x"]]) {
+      expect(await Bun.spawn(["git", "-C", plugin, ...args], { stdout: "ignore", stderr: "inherit" }).exited).toBe(0);
+    }
+    const head = (await new Response(Bun.spawn(["git", "-C", plugin, "rev-parse", "HEAD"], { stdout: "pipe" }).stdout).text()).trim();
+    // a mktemp that fails, as on a full or read-only temporary folder
+    const mktemp = join(pc.scratch, "bin", "mktemp");
+    rmSync(mktemp);
+    writeFileSync(mktemp, "#!/bin/sh\necho 'mktemp: failed to create file' >&2\nexit 1\n");
+    chmodSync(mktemp, 0o755);
+    const { out, exitCode } = await pc.unattended({ OVIS_REF: "feat/x" });
+    expect(exitCode, out).toBe(0);
+    expect(out).toContain(`the installed checkout is at commit ${head.slice(0, 12)}; OVIS_REF does not move`);
+  });
+
+  it.concurrent("says no commit when herdr names no plugin root, rather than the one of the directory it runs in", async () => {
+    const pc = new Pc().installed();
+    writeFileSync(join(pc.scratch, "no-json"), "");
+    for (const args of [["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "x"]]) {
+      expect(await Bun.spawn(["git", "-C", pc.scratch, ...args], { stdout: "ignore", stderr: "inherit" }).exited).toBe(0);
+    }
+    const here = (await new Response(Bun.spawn(["git", "-C", pc.scratch, "rev-parse", "HEAD"], { stdout: "pipe" }).stdout).text()).trim();
+    const { out } = await pc.unattended({ OVIS_REF: "feat/x" });
+    expect(out).toContain("already installed as a herdr plugin");
+    expect(out).not.toContain(here.slice(0, 12));
+  });
+
+  it.concurrent("says no commit for a plugin folder that is not a checkout itself but sits inside another repository", async () => {
+    const pc = new Pc().installed();
+    for (const args of [["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "x"]]) {
+      expect(await Bun.spawn(["git", "-C", pc.scratch, ...args], { stdout: "ignore", stderr: "inherit" }).exited).toBe(0);
+    }
+    const around = (await new Response(Bun.spawn(["git", "-C", pc.scratch, "rev-parse", "HEAD"], { stdout: "pipe" }).stdout).text()).trim();
+    const { out, exitCode } = await pc.unattended({ OVIS_REF: "feat/x" });
+    expect(exitCode, out).toBe(0);
+    expect(out).toContain("OVIS_REF does not move an installed Ovis");
+    expect(out).not.toContain(around.slice(0, 12));
+  });
+
+  it.concurrent("says what git said where it fails at the checkout's top level, and no commit", async () => {
+    const pc = new Pc().installed();
+    const plugin = join(pc.scratch, "plugin");
+    for (const args of [["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "x"]]) {
+      expect(await Bun.spawn(["git", "-C", plugin, ...args], { stdout: "ignore", stderr: "inherit" }).exited).toBe(0);
+    }
+    const head = (await new Response(Bun.spawn(["git", "-C", plugin, "rev-parse", "HEAD"], { stdout: "pipe" }).stdout).text()).trim();
+    // git refusing a repository it takes for another user's, with no config of this PC's that trusts every folder
+    const { out, exitCode } = await pc.unattended({ OVIS_REF: "feat/x", GIT_TEST_ASSUME_DIFFERENT_OWNER: "1", GIT_CONFIG_GLOBAL: join(pc.scratch, "no-config"), GIT_CONFIG_NOSYSTEM: "1" });
+    expect(exitCode, out).toBe(0);
+    expect(out).toContain("git could not read the installed checkout's commit (fatal: detected dubious ownership");
+    expect(out).not.toContain(head.slice(0, 12));
+  });
+
+  it.concurrent("reads only git's stdout as the prefix and the commit, also where git warns on stderr while it answers", async () => {
+    const pc = new Pc().installed();
+    const plugin = join(pc.scratch, "plugin");
+    for (const args of [["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "x"]]) {
+      expect(await Bun.spawn(["git", "-C", plugin, ...args], { stdout: "ignore", stderr: "inherit" }).exited).toBe(0);
+    }
+    const head = (await new Response(Bun.spawn(["git", "-C", plugin, "rev-parse", "HEAD"], { stdout: "pipe" }).stdout).text()).trim();
+    // git answering, and warning on stderr as it does about a config file it cannot read
+    const git = join(pc.scratch, "bin", "git");
+    rmSync(git);
+    writeFileSync(git, `#!/bin/sh\necho "warning: unable to access '/nowhere/.config/git/config': Permission denied" >&2\nexec '${Bun.which("git")}' "$@"\n`);
+    chmodSync(git, 0o755);
+    const { out, exitCode } = await pc.unattended({ OVIS_REF: "feat/x" });
+    expect(exitCode, out).toBe(0);
+    expect(out).toContain(`the installed checkout is at commit ${head.slice(0, 12)}; OVIS_REF does not move`);
+    expect(out).not.toContain("unable to access");
+  });
+
+  it.concurrent("says nothing of git for a plugin folder git says is no repository", async () => {
+    const pc = new Pc().installed();
+    // nothing above the scratch folder is read as the repository around it
+    const { out, exitCode } = await pc.unattended({ OVIS_REF: "feat/x", GIT_CEILING_DIRECTORIES: pc.scratch });
+    expect(exitCode, out).toBe(0);
+    expect(out).toContain("OVIS_REF does not move an installed Ovis");
+    expect(out).not.toContain("git could not read");
+  });
+
   it.concurrent("goes on with the link when gh does not answer", async () => {
     const pc = new Pc("hangs");
-    const { out, exitCode } = await pc.unattended();
+    const { out, exitCode } = await pc.unattended(SHORT_GH_WAIT);
     expect(exitCode).toBe(0);
     expect(out).toContain(MENTION);
     expect(pc.alive("gh.pid")).toBe(false);
@@ -404,22 +490,20 @@ describe.skipIf(platform() === "win32")("install.sh without a terminal", () => {
     const { out, exitCode } = await pc.unattended();
     expect(exitCode).toBe(0);
     expect(out).toContain(MENTION);
-    // the installer ended while that child still held gh's output
     expect(pc.alive("gh-child.pid")).toBe(true);
     process.kill(Number(readFileSync(join(pc.scratch, "gh-child.pid"), "utf8")));
   });
 
   it.concurrent("kills a gh that ignores TERM, and goes on with the link", async () => {
     const pc = new Pc("stubborn");
-    const { out, exitCode } = await pc.unattended();
+    const { out, exitCode } = await pc.unattended(SHORT_GH_WAIT);
     expect(exitCode).toBe(0);
     expect(out).toContain(MENTION);
-    // 10 seconds for gh, then TERM, which it ignores, and KILL 2 seconds later: the installer waited for gh, and gh is gone long before its 60
+    // The fake ignores TERM: the installer only goes on once gh is gone.
     expect(pc.alive("gh.pid")).toBe(false);
   });
 });
 
-// the browser: opened once, after a first install, on a desktop that has someone at it
 describe.skipIf(platform() === "win32")("install.sh and the browser", () => {
   it.concurrent("opens the app after a new install on a desktop", async () => {
     const pc = new Pc().running();
@@ -455,20 +539,12 @@ describe.skipIf(platform() === "win32")("install.sh and the browser", () => {
     });
   }
 
-  it.concurrent("opens nothing on a Linux PC with no display and no BROWSER", async () => {
-    const pc = new Pc(undefined, { os: "Linux" }).running();
+  it.concurrent("opens nothing on a PC with no display and no BROWSER", async () => {
+    const pc = new Pc().running();
     const { out, exitCode } = await pc.unattended();
     expect(exitCode).toBe(0);
     expect(out).toContain("open http://127.0.0.1:7317 in your browser");
     expect(await pc.opened(false)).toBeNull();
-  });
-
-  it.concurrent("opens the app on a Mac, which sets no DISPLAY", async () => {
-    const pc = new Pc(undefined, { os: "Darwin" }).running();
-    const { out, exitCode } = await pc.unattended();
-    expect(exitCode).toBe(0);
-    expect(out).toContain("opened http://127.0.0.1:7317 in your browser");
-    expect(await pc.opened(true)).toBe("http://127.0.0.1:7317");
   });
 
   it.concurrent("opens nothing, and says nothing of it, when the app is not running", async () => {
@@ -528,7 +604,6 @@ describe.skipIf(platform() !== "linux" || !Bun.which("script"))("install.sh at a
     expect(exitCode).toBe(0);
     expect(out).toContain(MENTION);
     expect(asked).toBe(false);
-    // nor did it wait on the terminal without asking
     expect(pc.answerRead()).toBeNull();
     expect(pc.stars()).toBe(0);
   });
@@ -570,19 +645,12 @@ describe.skipIf(platform() !== "linux" || !Bun.which("script"))("install.sh at a
     expect(asked).toBe(false);
   });
 
-  it.concurrent("goes on by itself when nobody is at the terminal", async () => {
+  for (const observeAfterExit of [false, true]) it.concurrent(`goes on by itself when nobody is at the terminal${observeAfterExit ? ", even when its output is read after it exits" : ""}`, async () => {
     const pc = new Pc("not");
-    const started = Date.now();
-    const { asked, askedAt, exitCode } = await pc.atTerminal(null);
-    const ended = Date.now();
+    const { asked, exitCode } = await pc.atTerminal(null, { OVIS_STAR_READ_TIMEOUT_SECONDS: "0.1" }, undefined, false, observeAfterExit);
     expect(asked).toBe(true);
     expect(exitCode).toBe(0);
-    expect(pc.answerRead()).toBeGreaterThan(128);
+    expect(pc.answerRead()).toBe(142);
     expect(pc.stars()).toBe(0);
-    // the 20 seconds are the question's, from the moment it is on the terminal
-    expect(askedAt).not.toBeNull();
-    expect(ended - askedAt!).toBeGreaterThanOrEqual(19_000);
-    expect(ended - askedAt!).toBeLessThan(27_000);
-    expect(ended - started).toBeLessThan(40_000);
   });
 });

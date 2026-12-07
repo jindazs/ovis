@@ -1,9 +1,10 @@
 import { closeSync, constants, fstatSync, openSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { PANE_TOKEN_NAME, type AgentRowTokens, type PaneTokenRule, type PaneTokenSpec } from "../shared/pane-tokens.ts";
+import type { Machine } from "../shared/machines.ts";
+import type { SessionSnapshot } from "../shared/protocol.ts";
+import { isBackgroundRole, PANE_TOKEN_NAME, paneTokenRuleMatches, paneTokenSpecs, type AgentRowTokens, type PaneTokenRule, type PaneTokenSpec, ROLE_TOKEN } from "../shared/pane-tokens.ts";
 
-/** how often a watched config.toml is looked at again while a browser listens */
 const POLL_MS = 5_000;
 /** A config is a short TOML document, not an unbounded log. */
 const MAX_CONFIG_BYTES = 1024 * 1024;
@@ -94,9 +95,7 @@ function tokenRule(value: unknown): PaneTokenRule | null {
 }
 
 /**
- * The `$name` tokens of one layout's rows, in order, a token named twice kept twice: herdr tests each
- * place's rules on its own, so one hidden at its first place may still show at a later one
- * (paneTokenValues draws it once, at the first place that shows it). Null when it is not a list of rows.
+ * herdr tests each place's rules on its own, so a token hidden at its first place may still show at a later one.
  */
 function tokenSpecs(rows: unknown): PaneTokenSpec[] | null {
   if (!Array.isArray(rows) || !rows.every(Array.isArray)) return null;
@@ -109,7 +108,6 @@ function tokenSpecs(rows: unknown): PaneTokenSpec[] | null {
       const name = token.slice(1);
       if (!PANE_TOKEN_NAME.test(name)) continue;
       const rules = Array.isArray(style?.["rules"]) ? (style["rules"] as unknown[]).flatMap((rule) => tokenRule(rule) ?? []) : [];
-      // only a rule that hides decides anything here: the web UI does not draw herdr's styles
       specs.push(rules.some((rule) => rule.hide) ? { name, rules } : { name });
     }
   }
@@ -135,13 +133,99 @@ export function agentRowTokens(config: unknown): AgentRowTokens | null {
   return { rows, by_agent: byAgent };
 }
 
+const nonblank = (value: string | null | undefined): string | null => value?.trim() || null;
+
+function hiddenEverywhere(specs: PaneTokenSpec[], name: string, value: unknown): boolean {
+  if (typeof value !== "string" || !value.trim()) return false;
+  const places = specs.filter((spec) => spec.name === name);
+  return places.length > 0 && places.every(({ rules }) => rules?.find((rule) => paneTokenRuleMatches(rule, value))?.hide === true);
+}
+
+/**
+ * The PCs as browsers are told them (#1349): without the token values herdr's rows hide wherever
+ * they name them, so no roster, streamed or polled, holds a value the user chose to hide, whatever
+ * rows a browser holds when it lands. A row's tokens are its pane's, else its agent's, under its
+ * pane's agent, else its agent record's (src/lib/sidebarAgents.ts, src/components/AgentSidebar.tsx).
+ * The machines are copied where a value leaves, never changed: the manager keeps them.
+ */
+export function withoutHiddenTokens(layout: AgentRowTokens | null, machines: Machine[]): Machine[] {
+  if (layout === null) return machines;
+  return machines.map((machine) => {
+    if (!machine.snapshot) return machine;
+    const snapshot = snapshotWithoutHiddenTokens(layout, machine.snapshot);
+    return snapshot === machine.snapshot ? machine : { ...machine, snapshot };
+  });
+}
+
+/**
+ * One PC's snapshot as a browser is told it, wherever it goes (#2160): the session read, the /ws
+ * snapshot frame and the relayed or proxied ones, without the token values herdr's rows hide, as
+ * withoutHiddenTokens tells the roster. Copied where a value leaves; the same object when none does.
+ * Another Ovis server reading this PC with its bridge token gets the snapshot whole: it applies its
+ * own rows, as herdr's sidebar is the client's config.
+ */
+export function snapshotWithoutHiddenTokens<S extends Pick<SessionSnapshot, "panes" | "agents">>(layout: AgentRowTokens | null, snapshot: S): S {
+  if (layout === null) return snapshot;
+  const recordAgent = new Map<string, string | null | undefined>();
+  for (const record of snapshot.agents) if (!recordAgent.has(record.pane_id)) recordAgent.set(record.pane_id, record.agent);
+  const paneAgent = new Map<string, string | null>();
+  for (const pane of snapshot.panes) if (!paneAgent.has(pane.pane_id)) paneAgent.set(pane.pane_id, nonblank(pane.agent) ?? nonblank(recordAgent.get(pane.pane_id)));
+  let changed = false;
+  const shown = <T extends { pane_id: string; tokens?: Record<string, unknown> }>(item: T, agent: string | null): T => {
+    const specs = paneTokenSpecs(layout, agent);
+    if (!item.tokens || specs === null) return item;
+    // the background tag files the row under the Agents list's background part: a rule may hide it from
+    // the row (the browser applies the rows' rules too), never from the browser
+    const kept = Object.entries(item.tokens).filter(([name, value]) => (name === ROLE_TOKEN && isBackgroundRole(value)) || !hiddenEverywhere(specs, name, value));
+    if (kept.length === Object.keys(item.tokens).length) return item;
+    changed = true;
+    return { ...item, tokens: Object.fromEntries(kept) };
+  };
+  const panes = snapshot.panes.map((pane) => shown(pane, paneAgent.get(pane.pane_id) ?? null));
+  const agents = snapshot.agents.map((record) => shown(record, paneAgent.has(record.pane_id) ? paneAgent.get(record.pane_id)! : nonblank(record.agent)));
+  return changed ? { ...snapshot, panes, agents } : snapshot;
+}
+
+export function reportedTokenValues(machines: readonly Machine[]): Map<string, Set<string>> {
+  const reported = new Map<string, Set<string>>();
+  for (const { snapshot } of machines) {
+    for (const { tokens } of [...snapshot?.panes ?? [], ...snapshot?.agents ?? []]) {
+      for (const [name, value] of Object.entries(tokens ?? {})) {
+        if (typeof value !== "string" || !value.trim()) continue;
+        const values = reported.get(name) ?? new Set<string>();
+        reported.set(name, values.add(value));
+      }
+    }
+  }
+  return reported;
+}
+
+/**
+ * What browsers are told of the rows (#1349): the rows' tokens as they are, with the hide rules of
+ * each place that has them decided here for the values reported (reportedTokenValues, of one roster
+ * or of several): an `equals` rule that shows each such value the place draws, then one that hides
+ * any other (`contains: ""` matches every value). The rules' own operands (a literal no pane
+ * reports, a number's bound) stay on this PC, while a browser, an older one too, draws the same
+ * tokens for those values (shared/pane-tokens.ts paneTokenValues). A value the server has not
+ * decided, as one a browser kept from a roster told under other rows, is hidden there: a decision
+ * that lands out of step with a roster can hide a value for a moment, never show one.
+ */
+export function decidedRowTokens(layout: AgentRowTokens | null, ...reported: ReadonlyMap<string, ReadonlySet<string>>[]): AgentRowTokens | null {
+  if (layout === null) return null;
+  const valuesOf = (name: string): string[] => [...new Set(reported.flatMap((values) => [...values.get(name) ?? []]))];
+  const decide = (specs: PaneTokenSpec[]): PaneTokenSpec[] => specs.map(({ name, rules }) => {
+    if (rules === undefined) return { name };
+    const shown = valuesOf(name).filter((value) => !rules.find((rule) => paneTokenRuleMatches(rule, value))?.hide).sort();
+    return { name, rules: [...shown.map((value): PaneTokenRule => ({ equals: value })), { contains: "", hide: true }] };
+  });
+  return { rows: layout.rows && decide(layout.rows), by_agent: Object.fromEntries(Object.entries(layout.by_agent).map(([agent, specs]) => [agent, decide(specs)])) };
+}
+
 /**
  * herdr's sidebar rows for agents, read from its config.toml, and read again when the file
  * changes while a browser listens (herdr's own sidebar reads them at start and on reload-config).
- * A config that is missing or does not parse names no token: the rows draw every one.
  */
 export class HerdrSidebarConfig {
-  /** the file's mtime and size when last read; null when it was missing, undefined before the first look */
   private stamp: string | null | undefined;
   private layout: AgentRowTokens | null = null;
   private readonly listeners = new Set<(layout: AgentRowTokens | null) => void>();
@@ -154,7 +238,6 @@ export class HerdrSidebarConfig {
     return this.layout;
   }
 
-  /** Told each time what the rows draw changes; the file is looked at only while someone listens. */
   subscribe(listener: (layout: AgentRowTokens | null) => void): () => void {
     this.listeners.add(listener);
     if (this.timer === null) {
@@ -169,13 +252,11 @@ export class HerdrSidebarConfig {
     };
   }
 
-  /** A change found by any read is told to everyone listening: a browser that connects must not take it from the others. */
   private refresh(): void {
     if (!this.read()) return;
     for (const told of [...this.listeners]) told(this.layout);
   }
 
-  /** Reads the file again when it changed; true when what the rows draw changed with it. */
   private read(): boolean {
     let stamp: string | null;
     try {

@@ -3,7 +3,6 @@
  * Register and fixed terms follow ../i18n.zh.ts; a key another feature also uses goes there.
  */
 export const KANBAN_ZH: Record<string, string> = {
-  "Usage": "用量",
   "expires unknown": "到期时间未知",
   "expires {date}": "到期时间 {date}",
   "Reset credits: {n} available · {expiry}": "重置次数：{n} 次可用 · {expiry}",
@@ -13,7 +12,6 @@ export const KANBAN_ZH: Record<string, string> = {
   "Parking lot": "停车场",
   "In progress": "进行中",
   "Closed": "已关闭",
-  "Working": "工作中",
   "Background work running": "子代理等后台任务运行中",
   "Finished · check it": "已完成 · 需确认",
   "Checked · waiting": "已确认 · 等待中",
@@ -71,12 +69,9 @@ export const KANBAN_ZH: Record<string, string> = {
   "No dispatcher requests: showing all": "没有调度器请求，显示全部",
   "Reading the dashboard…": "正在读取仪表盘…",
   "Needs attention": "需要关注",
-  "Ready for review": "等待审核",
   "Usage limit": "用量限制",
   "Waiting for usage limit": "因用量上限等待",
   "Done or closed (last 7 days)": "已完成或已关闭（最近7天）",
-  "Stopped": "已停止",
-  "Idle": "空闲",
   "Lead: {agent} · {status}": "负责人：{agent} · {status}",
   "Implementer: {agent} · {status}": "实现者：{agent} · {status}",
   "Commits: {n}": "提交数：{n}",

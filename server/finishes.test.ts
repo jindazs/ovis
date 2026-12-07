@@ -1,13 +1,13 @@
 import { expect, it } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentStatus, SessionSnapshot } from "../shared/protocol.ts";
 import machines from "../site/demo/fixtures/machines.json";
 import { CompletionTracker } from "./completion.ts";
-import { Finishes, finishHerdrIdentity } from "./finishes.ts";
+import { Finishes, finishHerdrIdentity, herdrLifetime } from "./finishes.ts";
 import { LaunchedAgents } from "./launched-agents.ts";
 import { shownStatus } from "../src/lib/sidebarOrder.ts";
+import { withTempDir } from "../shared/fs-test-helpers.ts";
 
 function snapshot(status: AgentStatus): SessionSnapshot {
   const fixture = machines.machines[0]!.snapshot!;
@@ -118,14 +118,64 @@ it("starts with a random epoch per server and rotates on proven herdr identity c
   expect(finishes.snapshot(snapshot("done"), new CompletionTracker()).finish_epoch).toBe(restarted.finish_epoch);
 });
 
-it("recognizes a replaced socket file and Windows marker incarnation, never just a reused PID", () => {
-  const dir = mkdtempSync(join(tmpdir(), "finish-identity-"));
-  try {
-    const first = join(dir, "first"), second = join(dir, "second");
-    writeFileSync(first, "123:1790829888292852700");
-    writeFileSync(second, "123:1790829888292852701");
-    expect(finishHerdrIdentity(first, "linux")).not.toBe(finishHerdrIdentity(second, "linux"));
-    expect(finishHerdrIdentity(first, "win32")).not.toBe(finishHerdrIdentity(second, "win32"));
-    expect(finishHerdrIdentity(join(dir, "missing"), "linux")).toBeNull();
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+it("names one herdr by the same opaque lifetime from every server, and another herdr by another", () => {
+  const identity = "66306:1234567:1790829888292852700";
+  expect(herdrLifetime(identity)).toBe(herdrLifetime(identity));
+  expect(herdrLifetime(identity)).toMatch(/^[0-9a-f]{32}$/);
+  expect(herdrLifetime(identity)).not.toContain("1234567");
+  expect(herdrLifetime("66306:1234568:1790829888292852700")).not.toBe(herdrLifetime(identity));
+});
+
+it("recognizes a replaced socket file and Windows marker incarnation, never just a reused PID", () => withTempDir("finish-identity-", (dir) => {
+  const first = join(dir, "first"), second = join(dir, "second");
+  writeFileSync(first, "123:1790829888292852700");
+  writeFileSync(second, "123:1790829888292852701");
+  expect(finishHerdrIdentity(first, "linux")).not.toBe(finishHerdrIdentity(second, "linux"));
+  expect(finishHerdrIdentity(first, "win32")).not.toBe(finishHerdrIdentity(second, "win32"));
+  expect(finishHerdrIdentity(join(dir, "missing"), "linux")).toBeNull();
+}));
+
+it("keeps a moved pane's finish count under its new ID, so a finish read before the move stays read (#1503)", () => {
+  const finishes = new Finishes(() => "daemon-a");
+  finishes.status("w1:p1", "working");
+  expect(finishes.status("w1:p1", "done").finish_id).toBe(1);
+  finishes.moved("w1:p1", "w2:p1");
+  expect(finishes.status("w2:p1", "done").finish_id).toBe(1);
+  finishes.status("w2:p1", "working");
+  expect(finishes.status("w2:p1", "done").finish_id).toBe(2);
+  // herdr reusing the old ID later goes on from its count, as for any ended pane
+  expect(finishes.status("w1:p1", "done").finish_id).toBe(2);
+});
+
+it("counts a moved pane's finishes above what a reused new ID had, and renumbers the reads of its latest (#1503)", () => {
+  const finishes = new Finishes(() => "daemon-a");
+  for (let turn = 0; turn < 4; turn++) { finishes.status("w2:p1", "working"); finishes.status("w2:p1", "done"); }
+  finishes.status("w2:p1", "unknown");
+  finishes.status("w1:p1", "working");
+  expect(finishes.status("w1:p1", "done").finish_id).toBe(1);
+  const renumber = finishes.moved("w1:p1", "w2:p1");
+  expect(finishes.status("w2:p1", "done").finish_id).toBe(5);
+  expect(renumber(1)).toBe(5);
+  expect(renumber(0)).toBe(0);
+  finishes.status("w2:p1", "working");
+  expect(finishes.status("w2:p1", "done").finish_id).toBe(6);
+});
+
+it("counts a new finish under a moved pane's new ID when its work was still told under the old ID (#1503)", () => {
+  const finishes = new Finishes(() => "daemon-a");
+  finishes.status("w1:p1", "working");
+  expect(finishes.status("w1:p1", "done").finish_id).toBe(1);
+  finishes.moved("w1:p1", "w2:p1");
+  finishes.status("w1:p1", "working");
+  expect(finishes.status("w2:p1", "done").finish_id).toBe(2);
+});
+
+it("counts a late old-ID status for the pane's newest ID after two moves (#1503)", () => {
+  const finishes = new Finishes(() => "daemon-a");
+  finishes.status("a", "working");
+  expect(finishes.status("a", "done").finish_id).toBe(1);
+  finishes.moved("a", "b");
+  finishes.moved("b", "c");
+  finishes.status("a", "working");
+  expect(finishes.status("c", "done").finish_id).toBe(2);
 });

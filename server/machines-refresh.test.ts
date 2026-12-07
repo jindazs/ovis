@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +8,7 @@ import type { ServerMessage, SessionSnapshot } from "../shared/protocol.ts";
 import { CompletionTracker } from "./completion.ts";
 import { handleMachineRequest } from "./machine-api.ts";
 import { bridgeAgentNews, MachineManager, SOURCE_CHECK_INTERVAL_MS } from "./machines.ts";
+import { privateStateFs } from "./private-state.ts";
 import type { PushService } from "./push.ts";
 import { REMOTE_LIMITS, RemoteResponseTooLarge } from "./remote-json.ts";
 
@@ -30,7 +31,6 @@ function snapshot(agent_status = "working"): SessionSnapshot {
 }
 
 const OVER_SNAPSHOT_CAP = 96 * 1024 * 1024;
-/** `value` as JSON of `total` bytes, served lazily; `cancelled` settles when the reader gives up early. */
 function padded(value: unknown, total: number): { stream: ReadableStream<Uint8Array>; cancelled: Promise<void> } {
   const json = JSON.stringify(value);
   const space = new Uint8Array(64 * 1024).fill(0x20);
@@ -54,7 +54,6 @@ async function within(event: Promise<void>): Promise<void> {
   finally { clearTimeout(timer); }
 }
 
-/** Actual RPC/HTTP responses wait at the server, after capturing their older state. */
 function responses() {
   let current = snapshot();
   let hold = false;
@@ -67,7 +66,6 @@ function responses() {
       const captured = structuredClone(current);
       return new Promise((resolve) => { if (hold) { pending.push(() => resolve(captured)); waited?.(); } else resolve(captured); });
     },
-    /** resolves once a read is held at the server */
     held: (): Promise<void> => pending.length > 0 ? Promise.resolve() : new Promise((resolve) => { waited = resolve; }),
     hold: () => { hold = true; },
     set: (next: SessionSnapshot) => { current = next; },
@@ -78,7 +76,7 @@ function responses() {
   };
 }
 
-async function fixture(options: { bootId?: string; now?: () => number } = {}) {
+async function fixture(options: { bootId?: string; now?: () => number; serverId?: () => string | undefined; moveOfferMs?: { idle: number; active: number } } = {}) {
   const root = mkdtempSync(join(tmpdir(), "herdr-machine-refresh-"));
   const path = join(root, "herdr.sock");
   const local = responses();
@@ -99,7 +97,8 @@ async function fixture(options: { bootId?: string; now?: () => number } = {}) {
   await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(path, resolve); });
   const previousSocket = process.env["HERDR_SOCKET"];
   process.env["HERDR_SOCKET"] = path;
-  const push = { seed() {}, async onStatus() {}, async onEnded() {} } as unknown as PushService;
+  const terminalsLost: string[] = [];
+  const push = { seed() {}, async onStatus() {}, async onEnded() {}, async onTerminalsLost(machineId: string) { terminalsLost.push(machineId); } } as unknown as PushService;
   const manager = new MachineManager(join(root, "state"), push, new CompletionTracker(null), undefined, options);
   cleanups.push(() => {
     manager.stop(); local.finish();
@@ -119,14 +118,39 @@ async function fixture(options: { bootId?: string; now?: () => number } = {}) {
     disconnect(runtime: TestRuntime): void;
   };
   const rosters: string[] = [];
-  manager.subscribe((event) => {
+  const stopRecording = manager.subscribe((event) => {
     if (event.type === "machines") for (const machine of event.machines) {
       const status = machine.snapshot?.panes[0]?.agent_status;
       if (status) rosters.push(`${machine.id}:${status}`);
     }
   });
-  return { manager, drive, local, rosters };
+  return { manager, drive, local, rosters, stopRecording, terminalsLost };
 }
+
+it("dates accepted status changes before anyone asks for the roster", async () => {
+  const { manager, local, stopRecording } = await fixture();
+  stopRecording();
+  local.set(snapshot("blocked"));
+  await manager.refreshLocal();
+  local.set(snapshot("working"));
+  await manager.refreshLocal();
+  expect(manager.list()[0]?.snapshot?.panes[0]?.changed_at).toBeGreaterThan(0);
+});
+
+it("keeps internal machine listeners without counting them as roster viewers", async () => {
+  const { manager, stopRecording } = await fixture();
+  stopRecording();
+  const heard: string[] = [];
+  const unsubscribe = manager.subscribe((event) => { heard.push(event.type); }, { internal: true });
+  expect(manager.rosterWatched).toBe(false);
+  const stopWatching = manager.subscribe(() => {});
+  expect(manager.rosterWatched).toBe(true);
+  stopWatching();
+  expect(manager.rosterWatched).toBe(false);
+  manager.localMessage({ type: "session-changed" });
+  expect(heard).toEqual(["machines", "machine-message"]);
+  unsubscribe();
+});
 
 type TestRuntime = {
   machine: Machine;
@@ -138,10 +162,10 @@ type TestRuntime = {
   retry?: ReturnType<typeof setTimeout>;
 };
 
-async function remoteFixture(options: { bootId?: string; now?: () => number } = {}) {
+async function remoteFixture(options: { bootId?: string; now?: () => number; serverId?: () => string | undefined; moveOfferMs?: { idle: number; active: number } } = {}) {
   const local = await fixture(options);
-  /** the bridge's own /api/health; without one it answers as before (a snapshot, so no boot id) */
   let health: ((request: Request) => Response | Promise<Response>) | null = null;
+  let move: (() => Response | Promise<Response>) | null = null;
   const remote = responses();
   let observer: { send(data: string): unknown } | undefined;
   let observing = false;
@@ -149,6 +173,7 @@ async function remoteFixture(options: { bootId?: string; now?: () => number } = 
   let sshCloses = 0;
   let terminalCloses = 0;
   let answerNext: ((captured: SessionSnapshot) => Promise<Response>) | null = null;
+  let observedNext: (() => void) | undefined;
   const bridge = Bun.serve({
     port: 0, hostname: "127.0.0.1",
     async fetch(request, server) {
@@ -158,13 +183,14 @@ async function remoteFixture(options: { bootId?: string; now?: () => number } = 
         return new Response(null, { status: 400 });
       }
       if (health && new URL(request.url).pathname === "/api/health") return health(request);
+      if (new URL(request.url).pathname === "/api/runtime/move") return move ? move() : Response.json({ error: { code: "not_found", message: "unknown endpoint /api/runtime/move" } }, { status: 404 });
       const status = httpStatus;
       const captured = await remote.read();
       const answer = answerNext;
       answerNext = null;
       return answer ? answer(captured) : Response.json({ snapshot: captured }, { status });
     },
-    websocket: { open(ws) { observer = ws; }, message(_ws, data) { observing = JSON.parse(String(data)).mode === "observe"; } },
+    websocket: { open(ws) { observer = ws; }, message(_ws, data) { observing = JSON.parse(String(data)).mode === "observe"; if (observing) observedNext?.(); } },
   });
   cleanups.push(() => { remote.finish(); bridge.stop(true); });
   const runtime = local.drive.runtime({ id: "remote", name: "Fixture PC", kind: "ssh", enabled: true, state: "connecting", error: null, snapshot: null });
@@ -179,8 +205,9 @@ async function remoteFixture(options: { bootId?: string; now?: () => number } = 
     send: (message: ServerMessage) => observer!.send(JSON.stringify(message)),
     setHttpStatus: (status: number) => { httpStatus = status; },
     setHealth: (answer: typeof health) => { health = answer; },
-    /** the next /api/session answer, built from the snapshot the PC had when asked */
+    setMove: (answer: typeof move) => { move = answer; },
     answerNext: (answer: (captured: SessionSnapshot) => Promise<Response>) => { answerNext = answer; },
+    observed: (): Promise<void> => new Promise((resolve) => { observedNext = resolve; }),
     sshCloses: () => sshCloses,
     terminalCloses: () => terminalCloses,
   };
@@ -215,6 +242,53 @@ it("records a remote bridge failure and a later recovery without its address or 
 });
 
 describe("machine snapshot refresh races", () => {
+  it("dates a newer counter after the remote observer disconnects with an unmatched status frame", async () => {
+    const { manager, drive, remote, runtime, endpoint, send } = await remoteFixture();
+    const counted = (status: string, state_change_seq: number): SessionSnapshot => {
+      const state = snapshot(status);
+      return { ...state, agents: [{ ...state.panes[0]!, state_change_seq }] };
+    };
+    remote.set(counted("working", 12));
+    await drive.refresh(runtime);
+    remote.hold();
+    const frame = Promise.withResolvers<number | undefined>();
+    const off = manager.subscribe((event) => {
+      if (event.type === "machine-message" && event.machine_id === "remote" && event.message.type === "pane-status") frame.resolve(event.message.changed_at);
+    });
+    try {
+      send({ type: "pane-status", pane_id: "fixture:p1", agent_status: "done" });
+      await until(() => manager.list().find((pc) => pc.id === "remote")?.snapshot?.panes[0]?.changed_at !== undefined);
+      const before = await frame.promise;
+      expect(before).toBeGreaterThan(0);
+      drive.disconnect(runtime);
+      remote.set(counted("done", 15));
+      remote.finish();
+      await until(() => !runtime.refreshing && Date.now() > (before ?? Infinity));
+      runtime.endpoint = endpoint;
+      runtime.ssh = { close() {} };
+      await drive.observe(runtime);
+      expect(runtime.machine.snapshot?.agents[0]?.state_change_seq).toBe(15);
+      expect(manager.list().find((pc) => pc.id === "remote")?.snapshot?.panes[0]?.changed_at).toBeGreaterThan(before ?? Infinity);
+    } finally { off(); }
+  });
+
+  it("forwards the hub's timestamp in the remote snapshot as well as the roster", async () => {
+    const { manager, send } = await remoteFixture();
+    const incoming = snapshot("done");
+    incoming.panes[0]!.changed_at = 99;
+    const forwarded = Promise.withResolvers<SessionSnapshot>();
+    const off = manager.subscribe((event) => {
+      if (event.type === "machine-message" && event.machine_id === "remote" && event.message.type === "snapshot") forwarded.resolve(event.message.snapshot);
+    });
+    try {
+      send({ type: "snapshot", snapshot: incoming });
+      await until(() => manager.list().find((pc) => pc.id === "remote")?.snapshot?.panes[0]?.agent_status === "done");
+      const roster = manager.list().find((pc) => pc.id === "remote")?.snapshot?.panes[0]?.changed_at;
+      expect(roster).toBeGreaterThan(99);
+      expect((await forwarded.promise).panes[0]?.changed_at).toBe(roster);
+    } finally { off(); }
+  });
+
   it("preserves newest snapshot on oversized stale refresh", async () => {
     const { manager, drive, rosters, remote, runtime, send, answerNext } = await remoteFixture();
     const asked = Promise.withResolvers<void>();
@@ -267,6 +341,50 @@ describe("machine snapshot refresh races", () => {
     expect(runtime.machine.error).toBeNull();
   });
 
+  it("dates a remote agent's status change by this server's clock, never by the PC's own", async () => {
+    const { manager, drive, remote, runtime, send } = await remoteFixture();
+    remote.set(snapshot("working"));
+    await drive.refresh(runtime);
+    const next = (): Promise<ServerMessage> => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { unsubscribe(); reject(new Error("no remote status event")); }, 2000);
+      const unsubscribe = manager.subscribe((event) => {
+        if (event.type === "machine-message" && event.machine_id === "remote" && event.message.type === "pane-status") {
+          clearTimeout(timer); unsubscribe(); resolve(event.message);
+        }
+      });
+    });
+    const before = Date.now();
+    // the PC's own Ovis names a time of its own clock: it is dropped
+    let told = next();
+    send({ type: "pane-status", pane_id: "fixture:p1", agent_status: "working", changed_at: 99 });
+    expect(await told).not.toHaveProperty("changed_at");
+    told = next();
+    send({ type: "pane-status", pane_id: "fixture:p1", agent_status: "done", changed_at: 99 });
+    const changed = (await told) as Extract<ServerMessage, { type: "pane-status" }>;
+    expect(changed.changed_at).toBeGreaterThanOrEqual(before);
+    // the roster every browser gets names the same time
+    const pane = manager.list().find((machine) => machine.id === "remote")?.snapshot?.panes[0];
+    expect(pane).toMatchObject({ agent_status: "done", changed_at: changed.changed_at });
+  });
+
+  it("keeps a PC's change times while it is not listed yet, as at a start before its catalog answers", async () => {
+    const { manager, drive, remote, runtime, send } = await remoteFixture();
+    remote.set(snapshot("working"));
+    await drive.refresh(runtime);
+    const told = new Promise<void>((resolve) => {
+      const off = manager.subscribe((event) => { if (event.type === "machine-message" && event.message.type === "pane-status") { queueMicrotask(off); resolve(); } });
+    });
+    send({ type: "pane-status", pane_id: "fixture:p1", agent_status: "done" });
+    await told;
+    const dated = manager.list().find((machine) => machine.id === "remote")?.snapshot?.panes[0]?.changed_at;
+    expect(dated).toBeNumber();
+    // the roster is read while the PC is not among the manager's PCs
+    drive.machines.delete("remote");
+    manager.list();
+    drive.machines.set("remote", runtime);
+    expect(manager.list().find((machine) => machine.id === "remote")?.snapshot?.panes[0]?.changed_at).toBe(dated!);
+  });
+
   it("preserves a remote bridge's finish identity through HTTP snapshots and status events", async () => {
     const { manager, drive, remote, runtime, send } = await remoteFixture();
     const current = snapshot("done");
@@ -286,6 +404,22 @@ describe("machine snapshot refresh races", () => {
     send({ type: "pane-status", pane_id: "fixture:p1", agent_status: "done", finish_id: 4, finish_epoch: "remote-server" });
     expect(await received).toMatchObject({ finish_id: 4, finish_epoch: "remote-server" });
     expect(runtime.machine.snapshot?.panes[0]?.finish_id).toBe(4);
+  });
+
+  it("ends a remote PC's herdr run for read finishes only once a read of the PC names another, never from a saved snapshot", async () => {
+    const { manager, drive } = await fixture();
+    const saved = { ...snapshot("done"), finish_epoch: "saved-run" };
+    drive.machines.set("saved", drive.runtime({ id: "saved", name: "Saved PC", kind: "ssh", enabled: true, state: "disconnected", error: null, snapshot: saved }));
+    expect(manager.list().find((machine) => machine.id === "saved")?.snapshot?.finish_epoch).toBe("saved-run");
+    expect(manager.finishEnded("saved", "saved-run")).toBe(false);
+
+    const { manager: live, drive: liveDrive, remote, runtime } = await remoteFixture();
+    remote.set({ ...snapshot("done"), finish_epoch: "remote-server" });
+    await liveDrive.refresh(runtime);
+    expect(live.finishEnded("remote", "remote-server")).toBe(false);
+    remote.set({ ...snapshot("done"), finish_epoch: "remote-next" });
+    await liveDrive.refresh(runtime);
+    expect([live.finishEnded("remote", "remote-server"), live.finishEnded("remote", "remote-next")]).toEqual([true, false]);
   });
 
   it("keeps a newer local status and retries the invalidated snapshot", async () => {
@@ -326,16 +460,13 @@ describe("machine snapshot refresh races", () => {
   it("reads the roster again when herdr names a local pane's agent anew, not at the next 5 s read", async () => {
     const { manager, drive, local } = await fixture();
     await manager.refreshLocal();
-    // what the collector has heard so far is what the roster shows
     manager.localAgents(snapshot("idle").panes);
     await until(() => !drive.localBusy && manager.list()[0]?.snapshot?.panes[0]?.agent === "codex");
     const before = local.calls();
-    // another agent starts there: herdr names it in a status event, and the frame that tells pages of it names none
     local.set({ ...snapshot("idle"), panes: [{ ...snapshot("idle").panes[0]!, agent: "opencode" }] });
     manager.localAgents([{ pane_id: "fixture:p1", agent: "opencode" }]);
     await until(() => manager.list()[0]?.snapshot?.panes[0]?.agent === "opencode");
     expect(local.calls()).toBe(before + 1);
-    // said again, in an event or a snapshot, it is no news: nothing is read
     manager.localAgents([{ pane_id: "fixture:p1", agent: "opencode" }]);
     manager.localAgents([{ pane_id: "fixture:p1", agent: "opencode" }, { pane_id: "fixture:p2", agent: null }]);
     await until(() => !drive.localBusy);
@@ -347,16 +478,13 @@ describe("machine snapshot refresh races", () => {
     await manager.refreshLocal();
     manager.localAgents(snapshot("idle").panes);
     await until(() => !drive.localBusy);
-    // the pane closes: the roster no longer lists it
     local.set({ ...snapshot("idle"), panes: [] });
     await manager.refreshLocal();
     const closed = local.calls();
-    // the id comes back with the same agent: news again
     local.set(snapshot("idle"));
     manager.localAgents(snapshot("idle").panes);
     await until(() => manager.list()[0]?.snapshot?.panes[0]?.agent === "codex" && !drive.localBusy);
     expect(local.calls()).toBe(closed + 1);
-    // so is one that ended, before any roster was read without it
     manager.localMessage({ type: "pane-exited", pane_id: "fixture:p1" });
     await until(() => !drive.localBusy);
     const ended = local.calls();
@@ -407,7 +535,6 @@ describe("machine snapshot refresh races", () => {
       const generation = runtime.generation;
       remote.hold();
       setHttpStatus(503);
-      // Use the observer's actual refresh().catch(lost) path, not a direct load.
       send({ type: "session-changed" });
       await until(() => remote.waiting() === 1);
       setHttpStatus(200);
@@ -569,7 +696,6 @@ describe("machine snapshot refresh races", () => {
     await until(() => remote.waiting() === 1);
     expect(remote.calls()).toBe(3);
     remote.answer();
-    // The old connection's caller cannot report an error for its replacement.
     expect(await loading.then(() => null, (error: unknown) => error)).toBeNull();
     await until(() => runtime.machine.state === "reconnecting");
     expect(runtime.machine.error).toBe("Remote herdr unavailable (503)");
@@ -597,7 +723,6 @@ describe("a bridge's agent news (#555)", () => {
 
   it("tells its connection server of an agent first seen in a reconciled snapshot, once", () => {
     const { news, told } = bridge();
-    // a pane first seen as a shell is what the roster's own read showed
     news.reconciled(pane(null));
     expect(told()).toBe(0);
     // herdr names an agent there with no status event: only a reconcile shows it
@@ -619,7 +744,6 @@ describe("a bridge's agent news (#555)", () => {
     const { news, told } = bridge();
     news.reconciled(pane("claude"));
     expect(told()).toBe(1);
-    // the collector filters out a pane heard of while its snapshot was read
     news.reconciled([]);
     news.status(pane("claude"));
     news.reconciled(pane("claude"));
@@ -636,7 +760,6 @@ describe("a bridge's agent news (#555)", () => {
 });
 
 const paired = (epoch: string, seq: number, agent_status = "working"): SessionSnapshot => ({ ...snapshot(agent_status), order_epoch: epoch, read_seq: seq });
-/** /api/health answers the test releases, counted as they start */
 function gatedHealth() {
   const calls: { request: Request; answer(boot: string | null, status?: number): void; reply(response: Response): void }[] = [];
   let started = 0;
@@ -652,13 +775,11 @@ function gatedHealth() {
   };
   return { handler, next, started: () => started };
 }
-/** the next roster the manager publishes that `check` accepts */
 function published(manager: MachineManager, check: (machines: Machine[]) => boolean): Promise<Machine[]> {
   return new Promise((resolve) => {
     const stop = manager.subscribe((event) => { if (event.type === "machines" && check(event.machines)) { stop(); resolve(event.machines); } });
   });
 }
-/** every remote pair the manager publishes, in order */
 function remotePairs(manager: MachineManager): string[] {
   const pairs: string[] = [];
   manager.subscribe((event) => {
@@ -668,7 +789,6 @@ function remotePairs(manager: MachineManager): string[] {
   });
   return pairs;
 }
-/** a frame sent after the others: once it is heard, everything before it was handled */
 function heard(manager: MachineManager, send: (message: ServerMessage) => void): Promise<void> {
   const done = new Promise<void>((resolve) => {
     const stop = manager.subscribe((event) => {
@@ -680,6 +800,16 @@ function heard(manager: MachineManager, send: (message: ServerMessage) => void):
 }
 const remoteOf = (manager: MachineManager) => manager.list().find((machine) => machine.id === "remote");
 
+it("alerts once for another PC whose terminals all stopped, and passes the notice on", async () => {
+  const { manager, send, terminalsLost } = await remoteFixture();
+  const passed = new Promise<void>((resolve) => {
+    const stop = manager.subscribe((event) => { if (event.type === "machine-message" && event.machine_id === "remote" && event.message.type === "terminals-lost") { stop(); resolve(); } });
+  });
+  send({ type: "terminals-lost" });
+  await passed;
+  expect(terminalsLost).toEqual(["remote"]);
+});
+
 describe("workspace order evidence through the manager", () => {
   it("a remote opening snapshot cannot acquire freshness on arrival", async () => {
     const { manager, drive, remote, runtime, send, setHealth } = await remoteFixture();
@@ -690,11 +820,9 @@ describe("workspace order evidence through the manager", () => {
     const before = remote.calls();
     const loading = drive.refresh(runtime);
     await remote.held();
-    // the observer's opening snapshot was read before the proxied move: its pair arrives as the source made it
     send({ type: "snapshot", snapshot: paired("R", 0) });
     await published(manager, (machines) => machines.some((machine) => machine.id === "remote" && machine.snapshot?.order_epoch === "R"));
     expect(remoteOf(manager)?.snapshot).toMatchObject({ order_epoch: "R", read_seq: 0 });
-    // the move is confirmed at the source; the HTTP read the snapshot invalidated is read again
     remote.set(paired("R", 1));
     remote.answer();
     await remote.held();
@@ -718,10 +846,112 @@ describe("workspace order evidence through the manager", () => {
     await heard(manager, send);
     expect(remoteOf(manager)?.snapshot).toMatchObject({ order_epoch: "R", read_seq: 1, panes: [{ agent_status: "working" }] });
     expect(pairs).not.toContain("R:0");
-    // an actual GET /api/machines still carries the fresher read
     const response = await handleMachineRequest(new Request("http://127.0.0.1/api/machines"), manager);
     const roster = await response.json() as { machines: Machine[] };
     expect(roster.machines.find((machine) => machine.id === "remote")?.snapshot).toMatchObject({ order_epoch: "R", read_seq: 1 });
+  });
+
+  it("a late read of a herdr run an HTTP read showed ended cannot bring it back with the same order pair (#2206)", async () => {
+    const { manager, drive, remote, runtime, send, setHealth } = await remoteFixture();
+    setHealth(() => Response.json({ ok: true, web_ui: { boot_id: "R", revision: null } }));
+    const run = (finish_epoch: string, agent_status = "done"): SessionSnapshot => ({ ...paired("R", 0, agent_status), finish_epoch });
+    const proved = published(manager, (machines) => machines.some((machine) => machine.id === "remote" && machine.snapshot?.finish_epoch === "A"));
+    remote.set(run("A"));
+    await drive.refresh(runtime);
+    await proved;
+    remote.set(run("B"));
+    await drive.refresh(runtime);
+    expect(remoteOf(manager)?.snapshot).toMatchObject({ finish_epoch: "B", order_epoch: "R", read_seq: 0 });
+    const told: string[] = [];
+    manager.subscribe((event) => { if (event.type === "machine-message" && event.machine_id === "remote" && event.message.type === "pane-status") told.push(event.message.finish_epoch ?? ""); });
+    send({ type: "snapshot", snapshot: run("A", "blocked") });
+    send({ type: "pane-status", pane_id: "fixture:p1", agent_status: "blocked", finish_id: 9, finish_epoch: "A" });
+    send({ type: "pane-status", pane_id: "fixture:p1", agent_status: "done", finish_id: 2, finish_epoch: "B" });
+    await heard(manager, send);
+    expect(remoteOf(manager)?.snapshot).toMatchObject({ finish_epoch: "B", panes: [{ agent_status: "done" }] });
+    expect(told).toEqual(["B"]);
+    expect([manager.finishEnded("remote", "A"), manager.finishEnded("remote", "B")]).toEqual([true, false]);
+    remote.hold();
+    send({ type: "snapshot", snapshot: run("C") });
+    await heard(manager, send);
+    expect(remoteOf(manager)?.snapshot?.finish_epoch).toBe("C");
+    expect([manager.finishEnded("remote", "B"), manager.finishEnded("remote", "C")]).toEqual([false, false]);
+    const reread = published(manager, (machines) => machines.some((machine) => machine.id === "remote" && machine.snapshot?.finish_epoch === "B"));
+    remote.finish();
+    await reread;
+    expect([manager.finishEnded("remote", "A"), manager.finishEnded("remote", "C")]).toEqual([true, true]);
+  });
+
+  it("a snapshot held for health that a status laid another run over names no server for that run (#2206)", async () => {
+    const { manager, drive, remote, runtime, send, setHealth } = await remoteFixture();
+    const health = gatedHealth();
+    setHealth(health.handler);
+    const run = (finish_epoch: string): SessionSnapshot => ({ ...paired("R", 0, "done"), finish_epoch });
+    remote.set(run("A"));
+    await drive.refresh(runtime);
+    const call = await health.next();
+    remote.hold();
+    send({ type: "pane-status", pane_id: "fixture:p1", agent_status: "done", finish_id: 1, finish_epoch: "B" });
+    await heard(manager, send);
+    const proved = published(manager, (machines) => machines.some((machine) => machine.id === "remote" && machine.source_boot_id === "R"));
+    call.answer("R");
+    await proved;
+    expect(remoteOf(manager)?.snapshot).toMatchObject({ order_epoch: "R", finish_epoch: "B" });
+    remote.set(run("C"));
+    const settled = published(manager, (machines) => machines.some((machine) => machine.id === "remote" && machine.snapshot?.finish_epoch === "C"));
+    remote.finish();
+    await settled;
+    expect(manager.finishEnded("remote", "B")).toBe(true);
+    const told: string[] = [];
+    manager.subscribe((event) => { if (event.type === "machine-message" && event.machine_id === "remote" && event.message.type === "pane-status") told.push(event.message.finish_epoch ?? ""); });
+    send({ type: "pane-status", pane_id: "fixture:p1", agent_status: "working", finish_id: 1, finish_epoch: "B" });
+    await heard(manager, send);
+    expect(told).toEqual(["B"]);
+    expect(manager.finishEnded("remote", "B")).toBe(false);
+  });
+
+  it("a status heard before a connection's health proof cannot end its run for good under the cached roster's server (#2206)", async () => {
+    let clock = 0;
+    const { manager, drive, remote, runtime, endpoint, send, setHealth, observed } = await remoteFixture({ now: () => clock });
+    const health = gatedHealth();
+    setHealth(health.handler);
+    const run = (server: string, finish_epoch: string, seq = 0, agent_status = "done"): SessionSnapshot => ({ ...paired(server, seq, agent_status), finish_epoch });
+    const reconnect = async () => {
+      const open = observed();
+      drive.disconnect(runtime);
+      runtime.endpoint = endpoint; runtime.ssh = { close() {} };
+      clock += SOURCE_CHECK_INTERVAL_MS;
+      await drive.observe(runtime);
+      await open;
+    };
+    remote.set(run("R", "A"));
+    await drive.refresh(runtime);
+    const provedR = published(manager, (machines) => machines.some((machine) => machine.id === "remote" && machine.snapshot?.finish_epoch === "A"));
+    (await health.next()).answer("R");
+    await provedR;
+    await drive.refresh(runtime);
+    remote.set(run("S", "B"));
+    await reconnect();
+    const slow = await health.next();
+    send({ type: "pane-status", pane_id: "fixture:p1", agent_status: "working", finish_id: 1, finish_epoch: "B" });
+    await heard(manager, send);
+    expect(remoteOf(manager)?.snapshot).toMatchObject({ order_epoch: "R", finish_epoch: "B" });
+    remote.set(run("R", "A", 1));
+    await reconnect();
+    slow.answer("S");
+    const backR = published(manager, (machines) => machines.some((machine) => machine.id === "remote" && machine.snapshot?.read_seq === 1));
+    (await health.next()).answer("R");
+    await backR;
+    await drive.refresh(runtime);
+    expect([manager.finishEnded("remote", "A"), manager.finishEnded("remote", "B")]).toEqual([false, true]);
+    remote.set(run("S", "B", 2, "blocked"));
+    await reconnect();
+    expect((runtime as unknown as { verification?: unknown }).verification).toBeDefined();
+    const backS = published(manager, (machines) => machines.some((machine) => machine.id === "remote" && machine.snapshot?.order_epoch === "S"));
+    (await health.next()).answer("S");
+    await backS;
+    expect(remoteOf(manager)?.snapshot).toMatchObject({ finish_epoch: "B", panes: [{ agent_status: "blocked" }] });
+    expect(manager.finishEnded("remote", "B")).toBe(false);
   });
 
   it("remote epoch proof comes only from manager sideband health", async () => {
@@ -738,6 +968,28 @@ describe("workspace order evidence through the manager", () => {
     call.answer("R");
     await proved;
     expect(remoteOf(manager)?.snapshot).toMatchObject({ order_epoch: "R", read_seq: 0 });
+  });
+
+  it("names each PC by the relay ID its own server has: this one's, and a remote one's from its health (#2876)", async () => {
+    const own = "ab".repeat(16), theirs = "cd".repeat(16);
+    const { manager, send, setHealth } = await remoteFixture({ serverId: () => own });
+    setHealth(() => Response.json({ ok: true, web_ui: { boot_id: "R", revision: null, server_id: theirs } }));
+    expect(manager.list()[0]?.server_id).toBe(own);
+    const proved = published(manager, (machines) => machines.some((machine) => machine.id === "remote" && machine.source_boot_id === "R"));
+    send({ type: "snapshot", snapshot: paired("R", 0) });
+    await proved;
+    expect(remoteOf(manager)?.server_id).toBe(theirs);
+  });
+
+  it("keeps an SSH PC's relay ID across a restart, so its alerts are known by it before it answers (#2876)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "herdr-machine-id-"));
+    const id = "0f0f0f0f-0000-4000-8000-000000000001", theirs = "cd".repeat(16);
+    writeFileSync(join(dir, "machines.json"), JSON.stringify([{ id, name: "Office", enabled: false, target: { destination: "office" }, server_id: theirs, snapshot: null }]));
+    const manager = new MachineManager(dir, { seed() {} } as unknown as PushService, new CompletionTracker(null));
+    cleanups.push(() => { manager.stop(); rmSync(dir, { recursive: true, force: true }); });
+    expect(manager.list().find((machine) => machine.id === id)?.server_id).toBe(theirs);
+    manager.patch(id, { name: "Office 2" });
+    expect(JSON.parse(readFileSync(join(dir, "machines.json"), "utf8"))[0].server_id).toBe(theirs);
   });
 
   it("a connection's first epoch is published only once its health proves it", async () => {
@@ -765,7 +1017,6 @@ describe("workspace order evidence through the manager", () => {
     await drive.refresh(runtime);
     (await health.next()).answer("R1");
     await published(manager, (machines) => machines.some((machine) => machine.id === "remote" && machine.source_boot_id === "R1"));
-    // the connection drops and comes back: the cache stays, its proof goes
     drive.disconnect(runtime);
     runtime.endpoint = endpoint;
     clock = SOURCE_CHECK_INTERVAL_MS;
@@ -805,12 +1056,10 @@ describe("workspace order evidence through the manager", () => {
     await drive.refresh(runtime);
     (await health.next()).answer("R1");
     await published(manager, (machines) => machines.some((machine) => machine.id === "remote" && machine.source_boot_id === "R1"));
-    // a snapshot of another epoch is held back while its health call runs
     clock = SOURCE_CHECK_INTERVAL_MS;
     send({ type: "snapshot", snapshot: paired("R2", 0, "blocked") });
     const stale = await health.next();
     expect(remoteOf(manager)?.snapshot).toMatchObject({ order_epoch: "R1", read_seq: 2 });
-    // the connection is replaced before that answer comes
     const check = (runtime as unknown as { verification?: { promise: Promise<string | null> } }).verification!.promise;
     runtime.generation++;
     const pairs = remotePairs(manager);
@@ -825,7 +1074,6 @@ describe("workspace order evidence through the manager", () => {
     const { manager, runtime, send, setHealth } = await remoteFixture({ now: () => clock });
     const health = gatedHealth();
     setHealth(health.handler);
-    /** a health answer naming `boot`, padded with whitespace to exactly `total` bytes and streamed without a length, so the bytes are counted */
     const sized = (boot: string, total: number) => new Response(padded({ ok: true, web_ui: { boot_id: boot, revision: null } }, total).stream);
     const pairs = remotePairs(manager);
     send({ type: "snapshot", snapshot: paired("R", 0) });
@@ -835,7 +1083,6 @@ describe("workspace order evidence through the manager", () => {
     expect(await check).toBeNull();
     expect(remoteOf(manager)?.source_boot_id).toBeUndefined();
     expect(pairs).toEqual([]);
-    // the next roster asks again once the interval allows it, and an answer exactly at the ceiling is read
     clock = SOURCE_CHECK_INTERVAL_MS;
     const proved = published(manager, (machines) => machines.some((machine) => machine.id === "remote" && machine.source_boot_id === "R" && machine.snapshot?.order_epoch === "R"));
     send({ type: "snapshot", snapshot: paired("R", 0) });
@@ -849,13 +1096,11 @@ describe("workspace order evidence through the manager", () => {
     setHealth(health.handler);
     send({ type: "snapshot", snapshot: paired("R1", 0) });
     const stale = await health.next();
-    // the same generation, but another endpoint answers for the PC now
     const check = (runtime as unknown as { verification?: { promise: Promise<string | null> } }).verification!.promise;
     const generation = runtime.generation;
     runtime.endpoint = { ...runtime.endpoint! };
     const pairs = remotePairs(manager);
     stale.answer("R1");
-    // asserted once the health answer has been handled, not merely sent
     expect(await check).toBeNull();
     await heard(manager, send);
     expect(runtime.generation).toBe(generation);
@@ -891,7 +1136,6 @@ describe("workspace order evidence through the manager", () => {
     (await health.next()).answer("R1");
     await published(manager, (machines) => machines.some((machine) => machine.id === "remote" && machine.source_boot_id === "R1"));
     clock = SOURCE_CHECK_INTERVAL_MS;
-    // the new server's current roster, which the status frame's follow-up read returns
     remote.set(paired("R2", 1, "blocked"));
     remote.hold();
     send({ type: "snapshot", snapshot: paired("R2", 0, "working") });
@@ -907,7 +1151,6 @@ describe("workspace order evidence through the manager", () => {
     const proved = published(manager, (machines) => machines.some((machine) => machine.id === "remote" && machine.source_boot_id === "R2"));
     call.answer("R2");
     await proved;
-    // the held snapshot is published with its order pair, and with the status heard while it waited
     expect(remoteOf(manager)?.snapshot).toMatchObject({ order_epoch: "R2", read_seq: 0, panes: [{ agent_status: "blocked" }] });
     const current = published(manager, (machines) => machines.some((machine) => machine.id === "remote" && machine.snapshot?.read_seq === 1));
     remote.finish();
@@ -926,7 +1169,6 @@ describe("workspace order evidence through the manager", () => {
     call.answer("R");
     const settled = await Promise.all(answers);
     expect(health.started()).toBe(1);
-    // the caller whose request started the call gets proof; every later one joined it and is refused
     expect(settled[0]).toEqual({ boot_id: "R" });
     expect(settled.slice(1).every((answer) => "refused" in answer && answer.refused === "unverified")).toBe(true);
   });
@@ -941,13 +1183,11 @@ describe("workspace order evidence through the manager", () => {
     expect(await manager.verifySourceBoot("remote")).toEqual({ boot_id: "R" });
     clock = 500;
     expect(await manager.verifySourceBoot("remote")).toEqual({ refused: "interval" });
-    // another PC has its own budget
     expect(await manager.verifySourceBoot("remote-2")).toEqual({ boot_id: "R" });
     clock = SOURCE_CHECK_INTERVAL_MS - 1;
     expect(await manager.verifySourceBoot("remote")).toEqual({ refused: "interval" });
     clock = SOURCE_CHECK_INTERVAL_MS;
     expect(await manager.verifySourceBoot("remote")).toEqual({ boot_id: "R" });
-    // a reconnect keeps the budget
     second.generation++;
     clock = SOURCE_CHECK_INTERVAL_MS + 400;
     expect(await manager.verifySourceBoot("remote-2")).toEqual({ refused: "interval" });
@@ -1020,4 +1260,106 @@ describe("workspace order evidence through the manager", () => {
     expect(await refused.json()).toMatchObject({ error: { code: "source_unverified" } });
     expect(JSON.stringify(await (await ask("")).json())).not.toContain("fixture-token");
   });
+});
+
+describe("saving a remote PC's snapshot", () => {
+  it("rewrites machines.json durably, and only when a refresh changed what it holds", async () => {
+    const callbacks = new Map<unknown, () => void>();
+    const realSetTimeout = globalThis.setTimeout;
+    const timers = spyOn(globalThis, "setTimeout");
+    cleanups.push(() => timers.mockRestore());
+    timers.mockImplementation(((callback: () => void, ms?: number, ...args: unknown[]) => {
+      const timer = realSetTimeout(callback, ms, ...args);
+      callbacks.set(timer, callback);
+      return timer;
+    }) as unknown as typeof setTimeout);
+    const { manager, drive, remote, runtime } = await remoteFixture();
+    const internals = manager as unknown as { stateDir: string; saveTimer?: ReturnType<typeof setTimeout> };
+    // each durable write creates its temporary file exclusively ("wx") and fsyncs it
+    const temporaries: string[] = [];
+    const open = spyOn(privateStateFs, "openSync");
+    const fsync = spyOn(privateStateFs, "fsyncSync");
+    cleanups.push(() => { open.mockRestore(); fsync.mockRestore(); });
+    open.mockImplementation(((path: string, flags: string, mode?: number) => {
+      if (flags === "wx" && path.includes("machines.json")) temporaries.push(path);
+      return openSync(path, flags, mode);
+    }) as typeof openSync);
+    const refreshed = async () => {
+      await drive.refresh(runtime);
+      const timer = internals.saveTimer;
+      const save = callbacks.get(timer);
+      expect(save).toBeDefined();
+      clearTimeout(timer);
+      save!();
+      expect(internals.saveTimer).toBeUndefined();
+    };
+    const saved = () => JSON.parse(readFileSync(join(internals.stateDir, "machines.json"), "utf8")) as { snapshot: SessionSnapshot | null }[];
+
+    await refreshed();
+    expect(temporaries).toHaveLength(1);
+    expect(fsync).toHaveBeenCalled();
+    expect(saved()[0]!.snapshot?.panes[0]?.agent_status).toBe("working");
+
+    await refreshed();
+    await refreshed();
+    expect(temporaries).toHaveLength(1);
+
+    remote.set(snapshot("done"));
+    await refreshed();
+    expect(temporaries).toHaveLength(2);
+    expect(saved()[0]!.snapshot?.panes[0]?.agent_status).toBe("done");
+  });
+});
+
+it("shows a connected PC's move to herdr-core on its roster, one read at a time, often while it runs, and drops it when the PC goes", async () => {
+  const f = await remoteFixture({ moveOfferMs: { idle: 60_000, active: 1 } });
+  await until(() => f.runtime.machine.runtime_move === null);
+  const told: unknown[] = [];
+  f.manager.subscribe((event) => { if (event.type === "machines") told.push(event.machines.find((machine) => machine.id === "remote")?.runtime_move); });
+  let answer: unknown = { available: true, plan: { workspaces: [], panes: [], ready: true, revision: "r1" }, status: { state: "idle" } };
+  let failing = false;
+  let reads = 0;
+  let open = 0;
+  let most = 0;
+  let held: ReturnType<typeof Promise.withResolvers<void>> | null = Promise.withResolvers<void>();
+  f.setMove(async () => {
+    reads++; open++; most = Math.max(most, open);
+    if (held) await held.promise;
+    open--;
+    return failing ? Response.json({ error: { code: "connect_failed", message: "herdr did not answer" } }, { status: 502 }) : Response.json(answer);
+  });
+  f.manager.moveOfferSoon("remote");
+  await until(() => open === 1);
+  f.manager.moveOfferSoon("remote");
+  held.resolve(); held = null;
+  await until(() => reads === 2 && open === 0);
+  expect(most).toBe(1);
+  expect(f.runtime.machine.runtime_move).toEqual({ serving: "herdr", offered: true, reason: null, status: { state: "idle" } });
+  expect(told).toContainEqual({ serving: "herdr", offered: true, reason: null, status: { state: "idle" } });
+  answer = { available: true, plan: { workspaces: [], panes: [], ready: false, revision: "r1" }, status: { state: "waiting", revision: "r1" } };
+  f.manager.moveOfferSoon("remote");
+  await until(() => reads >= 6);
+  expect(f.runtime.machine.runtime_move?.status).toEqual({ state: "waiting" });
+  failing = true;
+  const before = reads;
+  await until(() => reads >= before + 3);
+  expect(f.runtime.machine.runtime_move?.status).toEqual({ state: "waiting" });
+  failing = false;
+  // a move that could not finish names folders and agents' words: the roster tells only how it ended
+  const secret = "/home/someone/secret-project";
+  answer = { available: true, plan: { workspaces: [], panes: [], ready: true, revision: "r2" }, status: { state: "rolled_back", reason: `could not start ${secret}`, left: [{ pane_id: "w1:p1", agent: "claude", why: `${secret} is gone` }] } };
+  await until(() => f.runtime.machine.runtime_move?.status.state === "rolled_back");
+  expect(f.runtime.machine.runtime_move?.status).toEqual({ state: "rolled_back", left: 1 });
+  const watched = await handleMachineRequest(new Request("http://127.0.0.1/api/machines"), f.manager, undefined, undefined, true);
+  expect(await watched.text()).not.toContain("secret-project");
+  // a reason this version does not know is not carried: it could be any words of that PC's
+  answer = { available: false, reason: `cannot move ${secret}`, status: { state: "idle" } };
+  f.manager.moveOfferSoon("remote");
+  await until(() => f.runtime.machine.runtime_move === null);
+  answer = { available: false, reason: "not_herdr", status: { state: "idle" } };
+  f.manager.moveOfferSoon("remote");
+  await until(() => f.runtime.machine.runtime_move?.serving === "herdr-core");
+  expect(f.runtime.machine.runtime_move).toEqual({ serving: "herdr-core", offered: false, reason: "not_herdr", status: { state: "idle" } });
+  f.drive.disconnect(f.runtime);
+  expect(f.runtime.machine.runtime_move).toBeUndefined();
 });

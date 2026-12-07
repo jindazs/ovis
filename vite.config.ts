@@ -1,17 +1,24 @@
-import { buildXtermSource } from "./scripts/build-xterm.ts";
 import { compressedAssets } from "./scripts/compressed-assets.ts";
 import { serviceWorkerBuild } from "./scripts/service-worker-build.ts";
 import { themeBootstrapBuild } from "./scripts/theme-bootstrap-build.ts";
-import { defineConfig, normalizePath, type Plugin } from "vite";
+import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
-import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { taggedVersion } from "./shared/update.ts";
 
-const xtermSource = normalizePath(buildXtermSource(fileURLToPath(new URL(".", import.meta.url))));
 
 let revision: string | null = null;
-try { revision = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch { /* non-Git build */ }
+try { revision = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch {}
+// whether the tree differs from that commit, an untracked (not ignored) file included: it can go into the build, so such a
+// build is not that revision (server/app-revision.ts trusts no dirty one)
+let dirty = true;
+try { dirty = execFileSync("git", ["status", "--porcelain", "--untracked-files=normal"], { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"] }).trim() !== ""; } catch { /* non-Git build: unverified */ }
+// a beta tag's version, where package.json still names the release before it; build.json carries it to the server
+// (server/build-version.ts), so the page, Settings, /api/health and `ovis --version` say the same
+let tags: string[] = [];
+try { tags = execFileSync("git", ["tag", "--points-at", "HEAD"], { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"] }).split("\n"); } catch { /* non-Git build: package.json's */ }
+const version = taggedVersion(tags) ?? (JSON.parse(readFileSync("package.json", "utf8")) as { version: string }).version;
 
 // agentSvgMarks.ts carries LobeHub Icons paths (MIT): their notice ships with every built client
 const thirdPartyNotices: Plugin = {
@@ -21,21 +28,20 @@ const thirdPartyNotices: Plugin = {
   },
 };
 
-// the commit this client was built from, read by the managed bridge that serves it (server/update-api.ts):
-// a checkout rebuilt under a running server serves this build before the server runs it
 const buildRevision: Plugin = {
   name: "build-revision",
   generateBundle() {
-    if (revision !== null) this.emitFile({ type: "asset", fileName: "build.json", source: `${JSON.stringify({ revision })}\n` });
+    if (revision !== null) this.emitFile({ type: "asset", fileName: "build.json", source: `${JSON.stringify({ revision, dirty, version })}\n` });
   },
 };
 
-export default defineConfig({
+export default defineConfig(async ({ mode }) => ({
   // the theme boot script is emitted before compressedAssets and serviceWorkerBuild read the bundle
-  plugins: [react(), thirdPartyNotices, buildRevision, themeBootstrapBuild(), compressedAssets(), serviceWorkerBuild()],
+  plugins: [react(), thirdPartyNotices, buildRevision, themeBootstrapBuild(), compressedAssets(), serviceWorkerBuild(mode === "shell"),
+    ...(mode === "shell" ? [(await import("./scripts/shell-build.ts")).shellBuild()] : [])],
   define: {
     __APP_REVISION__: JSON.stringify(revision),
-    __APP_VERSION__: JSON.stringify((JSON.parse(readFileSync("package.json", "utf8")) as { version: string }).version),
+    __APP_VERSION__: JSON.stringify(version),
     // test hooks (src/lib/crashProbe.ts): on only in the browser lane's demo build (scripts/demo-build.ts)
     __HERDR_TEST_HOOKS__: JSON.stringify(process.env["HERDR_TEST_HOOKS"] === "1"),
   },
@@ -49,13 +55,8 @@ export default defineConfig({
     },
   },
   // Keep Vite 6's syntax targets when changing the bundler, including installed mobile clients.
-  build: { outDir: "dist", target: ["es2020", "edge88", "firefox78", "chrome87", "safari14"] },
-  // The Bun patch targets xterm's readable source, not its minified distribution. Build that
-  // source so dev, production and the website use the same reviewed IME backport.
+  build: { outDir: mode === "shell" ? "dist-shell" : "dist", target: ["es2020", "edge88", "firefox78", "chrome87", "safari14"] },
   resolve: { alias: [
-    { find: /^@xterm\/xterm$/, replacement: `${xtermSource}/browser/public/Terminal.js` },
-    { find: /^browser\//, replacement: `${xtermSource}/browser/` },
-    { find: /^common\//, replacement: `${xtermSource}/common/` },
     { find: "@shared", replacement: new URL("./shared", import.meta.url).pathname },
   ] },
-});
+}));

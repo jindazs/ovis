@@ -1,27 +1,34 @@
 import { afterAll, afterEach, describe, expect, it } from "bun:test";
+import { sheetStep } from "./historyKeys.ts";
 
 const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
 
-/** A browser's history, as far as this module uses it: a stack, a cursor, and popstate after `go`. */
 function fakeWindow() {
   const stack: unknown[] = [null];
+  const urls = ["https://ovis.test/"];
   let index = 0;
   const listeners: Array<(event: { state: unknown }) => void> = [];
+  // an entry keeps its address unless the write names one, as the browser's history does
+  const resolve = (url: string | undefined) => url === undefined ? urls[index]! : new URL(url, urls[index]).href;
   const history = {
     get state() { return stack[index]; },
-    pushState(state: unknown) { stack.splice(index + 1); stack.push(state); index += 1; },
-    replaceState(state: unknown) { stack[index] = state; },
+    pushState(state: unknown, _unused?: string, url?: string) { const next = resolve(url); stack.splice(index + 1); urls.splice(index + 1); stack.push(state); urls.push(next); index += 1; },
+    replaceState(state: unknown, _unused?: string, url?: string) { stack[index] = state; urls[index] = resolve(url); },
     go(by: number) { index = Math.max(0, Math.min(stack.length - 1, index + by)); queueMicrotask(() => { for (const listener of listeners) listener({ state: stack[index] }); }); },
   };
   const window = { history, addEventListener(type: string, listener: (event: { state: unknown }) => void) { if (type === "popstate") listeners.push(listener); } };
-  /** the Settings entries up to the current one, as the module wrote them */
   const held = () => stack.slice(0, index + 1).map((state) => (state as Record<string, unknown> | null)?.["ovis:settings"] ?? null);
-  return { window, held };
+  const here = () => new URL(urls[index]!);
+  const location = { get href() { return here().href; }, get pathname() { return here().pathname; }, get search() { return here().search; }, get hash() { return here().hash; } };
+  const addresses = () => urls.slice(0, index + 1).map((url) => { const { pathname, search, hash } = new URL(url); return `${pathname}${search}${hash}`; });
+  const visit = (url: string) => { urls[index] = new URL(url, urls[index]).href; };
+  return { window, held, location, addresses, visit };
 }
 const fake = fakeWindow();
 (globalThis as unknown as { window: unknown }).window = fake.window;
-// after the window: the module listens to it as it loads
-const { outsideSettings, recordSettings, settingsEntry, settingsLevels } = await import("./settingsHistory.ts");
+// a copy of its own: the module listens on the window it loads with, and another file may have loaded it first
+const modulePath = "./settingsHistory.ts?settings-history-test";
+const { outsideSettings, recordSettings, settingsEntry, settingsLevels, settingsSteppedOff }: typeof import("./settingsHistory.ts") = await import(modulePath);
 const settled = async () => { for (let i = 0; i < 4; i++) await new Promise((resolve) => queueMicrotask(() => resolve(undefined))); };
 
 describe("settingsLevels", () => {
@@ -57,34 +64,211 @@ describe("settingsEntry", () => {
   });
 });
 
+function openSheet(history: { state: unknown; replaceState(state: unknown): void; pushState(state: unknown): void }, id: string): void {
+  const fields = history.state !== null && typeof history.state === "object" ? history.state : {};
+  history.replaceState({ ...fields, "ovis:sheet-under": id });
+  history.pushState({ ...fields, "ovis:sheet-under": id, "ovis:sheet": id });
+}
+
+const withoutSheet = (state: unknown): unknown => {
+  if (state === null || typeof state !== "object") return state;
+  const { ["ovis:sheet"]: _sheet, ...rest } = state as Record<string, unknown>;
+  return rest;
+};
+
 describe("recordSettings", () => {
-  it("rebuilds the earlier steps when the width changes: the list goes under a page a wider dialog opened, and away again", async () => {
-    // a wider dialog opened on Terminal: one step
-    recordSettings([{ page: "terminal", keyBar: false }]);
+  it("keeps the confirmation and Devices over a resize, then rebuilds after the confirmation goes", async () => {
+    const narrow = settingsLevels(true, "devices", false);
+    const wide = settingsLevels(false, "devices", false);
+    recordSettings(narrow);
     await settled();
-    expect(fake.held()).toEqual([null, { page: "terminal", keyBar: false, depth: 1 }]);
-    // the window narrows: a phone's list belongs under the page, not a second Terminal over it
-    recordSettings([{ page: null, keyBar: false }, { page: "terminal", keyBar: false }]);
+    openSheet(fake.window.history, "revoke");
+
+    recordSettings(wide);
     await settled();
-    expect(fake.held()).toEqual([null, { page: null, keyBar: false, depth: 1 }, { page: "terminal", keyBar: false, depth: 2 }]);
-    // the key bar editor opens on the phone, then the window widens: the list under them goes
-    recordSettings([{ page: null, keyBar: false }, { page: "terminal", keyBar: false }, { page: "terminal", keyBar: true }]);
+    expect(fake.window.history.state).toMatchObject({ "ovis:sheet": "revoke", "ovis:settings": { page: "devices" } });
+    fake.window.history.go(-1);
     await settled();
-    recordSettings([{ page: "terminal", keyBar: false }, { page: "terminal", keyBar: true }]);
-    await settled();
-    expect(fake.held()).toEqual([null, { page: "terminal", keyBar: false, depth: 1 }, { page: "terminal", keyBar: true, depth: 2 }]);
-    // closing takes every step off
+    expect(fake.held()).toEqual([null, { page: "devices", keyBar: false, depth: 1 }]);
+
     recordSettings([]);
     await settled();
     expect(fake.held()).toEqual([null]);
   });
 
+  it("rebuilds the earlier steps when the width changes: the list goes under a page a wider dialog opened, and away again", async () => {
+    recordSettings([{ page: "terminal", keyBar: false }]);
+    await settled();
+    expect(fake.held()).toEqual([null, { page: "terminal", keyBar: false, depth: 1 }]);
+    recordSettings([{ page: null, keyBar: false }, { page: "terminal", keyBar: false }]);
+    await settled();
+    expect(fake.held()).toEqual([null, { page: null, keyBar: false, depth: 1 }, { page: "terminal", keyBar: false, depth: 2 }]);
+    recordSettings([{ page: null, keyBar: false }, { page: "terminal", keyBar: false }, { page: "terminal", keyBar: true }]);
+    await settled();
+    recordSettings([{ page: "terminal", keyBar: false }, { page: "terminal", keyBar: true }]);
+    await settled();
+    expect(fake.held()).toEqual([null, { page: "terminal", keyBar: false, depth: 1 }, { page: "terminal", keyBar: true, depth: 2 }]);
+    recordSettings([]);
+    await settled();
+    expect(fake.held()).toEqual([null]);
+  });
+
+  it("tells the app's Back that closing Settings stepped off its entries, and that a Back between panes did not", async () => {
+    const seen: boolean[] = [];
+    fake.window.addEventListener("popstate", () => seen.push(settingsSteppedOff()));
+    fake.window.history.pushState({ "ovis:nav": true });
+    recordSettings([{ page: "remote", keyBar: false }]);
+    await settled();
+    recordSettings([]);
+    await settled();
+    expect(seen).toEqual([true]);
+    fake.window.history.go(-1);
+    await settled();
+    expect(seen).toEqual([true, false]);
+  });
+
+  it("counts Settings closing when it opened from a phone sheet whose entry it took over", async () => {
+    const seen: boolean[] = [];
+    fake.window.addEventListener("popstate", () => seen.push(settingsSteppedOff()));
+    fake.window.history.pushState({ "ovis:nav": true });
+    openSheet(fake.window.history, "palette");
+    const push = fake.window.history.pushState;
+    fake.window.history.pushState = (state: unknown) => { fake.window.history.pushState = push; fake.window.history.replaceState(withoutSheet(state)); };
+    recordSettings([{ page: null, keyBar: false }, { page: "remote", keyBar: false }]);
+    await settled();
+    expect(Object.keys((fake.window.history.state ?? {}) as object)).not.toContain("ovis:sheet");
+    fake.window.history.go(-1);
+    await settled();
+    expect(Object.keys((fake.window.history.state ?? {}) as object)).not.toContain("ovis:sheet");
+    fake.window.history.go(-1);
+    await settled();
+    expect(seen).toEqual([false, true]);
+    recordSettings([]);
+    await settled();
+    openSheet(fake.window.history, "palette-2");
+    fake.window.history.pushState = (state: unknown) => { fake.window.history.pushState = push; fake.window.history.replaceState(withoutSheet(state)); };
+    recordSettings([{ page: null, keyBar: false }, { page: "remote", keyBar: false }]);
+    await settled();
+    recordSettings([]);
+    await settled();
+    expect(seen).toEqual([false, true, true]);
+    fake.window.history.go(-1);
+    await settled();
+  });
+
+  it("does not take a jump past the entry a phone sheet opened over for Settings closing", async () => {
+    const seen: boolean[] = [];
+    fake.window.addEventListener("popstate", () => seen.push(settingsSteppedOff()));
+    fake.window.history.pushState({ "ovis:nav": "a" });
+    fake.window.history.pushState({ "ovis:nav": "b" });
+    openSheet(fake.window.history, "palette-3");
+    const push = fake.window.history.pushState;
+    fake.window.history.pushState = (state: unknown) => { fake.window.history.pushState = push; fake.window.history.replaceState(withoutSheet(state)); };
+    recordSettings([{ page: null, keyBar: false }, { page: "remote", keyBar: false }]);
+    await settled();
+    fake.window.history.go(-3);
+    await settled();
+    expect(seen).toEqual([false]);
+    recordSettings([]);
+    await settled();
+    fake.window.history.go(-(fake.held().length - 1));
+    await settled();
+  });
+
+  it("keeps the entry a phone sheet opened over as its anchor when another sheet opens inside Settings", async () => {
+    const seen: boolean[] = [];
+    fake.window.addEventListener("popstate", () => seen.push(settingsSteppedOff()));
+    fake.window.history.pushState({ "ovis:nav": "a" });
+    fake.window.history.pushState({ "ovis:nav": "b" });
+    openSheet(fake.window.history, "palette-4");
+    const push = fake.window.history.pushState;
+    fake.window.history.pushState = (state: unknown) => { fake.window.history.pushState = push; fake.window.history.replaceState(withoutSheet(state)); };
+    recordSettings([{ page: null, keyBar: false }, { page: "devices", keyBar: false }]);
+    await settled();
+    openSheet(fake.window.history, "sign-out");
+    fake.window.history.go(-1);
+    await settled();
+    recordSettings([{ page: null, keyBar: false }, { page: "remote", keyBar: false }]);
+    await settled();
+    fake.window.history.go(-2);
+    await settled();
+    expect(seen).toEqual([false, true]);
+    recordSettings([]);
+    await settled();
+    fake.window.history.go(-(fake.held().length - 1));
+    await settled();
+  });
+
+  it("does not carry an earlier opening's anchor into Settings opened again over the same entries", async () => {
+    const seen: boolean[] = [];
+    fake.window.addEventListener("popstate", () => seen.push(settingsSteppedOff()));
+    fake.window.history.pushState({ "ovis:nav": "a" });
+    fake.window.history.pushState({ "ovis:nav": "b" });
+    openSheet(fake.window.history, "palette-5");
+    const push = fake.window.history.pushState;
+    fake.window.history.pushState = (state: unknown) => { fake.window.history.pushState = push; fake.window.history.replaceState(withoutSheet(state)); };
+    recordSettings([{ page: null, keyBar: false }, { page: "remote", keyBar: false }]);
+    await settled();
+    fake.window.history.pushState(outsideSettings(fake.window.history.state));
+    recordSettings([]);
+    await settled();
+    recordSettings([{ page: null, keyBar: false }, { page: "devices", keyBar: false }]);
+    await settled();
+    openSheet(fake.window.history, "sign-out-2");
+    fake.window.history.go(-1);
+    await settled();
+    fake.window.history.go(-5);
+    await settled();
+    expect(settingsEntry(fake.window.history.state)).toBeNull();
+    expect((fake.window.history.state as Record<string, unknown>)["ovis:nav"]).toBe("b");
+    expect(seen).toEqual([false, false]);
+    recordSettings([]);
+    await settled();
+    fake.window.history.go(-(fake.held().length - 1));
+    await settled();
+  });
+
+  it("does not take a jump from Settings past the entry it opened over for Settings closing", async () => {
+    const seen: boolean[] = [];
+    fake.window.addEventListener("popstate", () => seen.push(settingsSteppedOff()));
+    fake.window.history.pushState({ "ovis:nav": "a" });
+    fake.window.history.pushState({ "ovis:nav": "b" });
+    recordSettings([{ page: "remote", keyBar: false }]);
+    await settled();
+    fake.window.history.go(-2);
+    await settled();
+    expect(seen).toEqual([false]);
+    recordSettings([]);
+    await settled();
+    fake.window.history.go(-(fake.held().length - 1));
+    await settled();
+  });
+
+  it("does not take Forward onto a preview opened over Settings for Settings closing", async () => {
+    const seen: boolean[] = [];
+    fake.window.addEventListener("popstate", () => seen.push(settingsSteppedOff()));
+    fake.window.history.pushState({ "ovis:nav": true });
+    recordSettings([{ page: "remote", keyBar: false }]);
+    await settled();
+    fake.window.history.pushState(outsideSettings(fake.window.history.state));
+    fake.window.history.go(-1);
+    await settled();
+    fake.window.history.go(1);
+    await settled();
+    expect(seen).toEqual([false, false]);
+    fake.window.history.go(-1);
+    await settled();
+    recordSettings([]);
+    await settled();
+    expect(seen).toEqual([false, false, false, true]);
+    fake.window.history.go(-1);
+    await settled();
+  });
+
   it("does not take a step it cannot see on trust: entries of an earlier opening a Forward landed on are rebuilt", async () => {
-    // entries an earlier opening left (a wider dialog's Terminal and its editor), landed on by Forward
     const key = "ovis:settings";
     fake.window.history.pushState({ [key]: { page: "terminal", keyBar: false, depth: 1 } });
     fake.window.history.pushState({ [key]: { page: "terminal", keyBar: true, depth: 2 } });
-    // the dialog opens on a phone showing the editor: the list, the page, the editor
     recordSettings([{ page: null, keyBar: false }, { page: "terminal", keyBar: false }, { page: "terminal", keyBar: true }]);
     await settled();
     expect(fake.held()).toEqual([null, { page: null, keyBar: false, depth: 1 }, { page: "terminal", keyBar: false, depth: 2 }, { page: "terminal", keyBar: true, depth: 3 }]);
@@ -92,10 +276,47 @@ describe("recordSettings", () => {
     await settled();
     expect(fake.held()).toEqual([null]);
   });
+
+  // Settings opened by a link: the address bar has not yet rewritten the link's address when the entries are made
+  describe("from a link", () => {
+    const page = globalThis as unknown as { location?: unknown; document?: unknown };
+    const relayDocument = { querySelector: (selector: string) => selector === 'meta[name="ovis-shell"]' ? { getAttribute: () => "relay" } : null };
+    const opened = async (address: string, relay: boolean): Promise<string[]> => {
+      fake.visit(address);
+      page.location = fake.location;
+      if (relay) page.document = relayDocument;
+      try {
+        recordSettings(settingsLevels(true, "about", false));
+        await settled();
+        expect(fake.held()).toEqual([null, { page: null, keyBar: false, depth: 1 }, { page: "about", keyBar: false, depth: 2 }]);
+        return fake.addresses();
+      } finally {
+        recordSettings([]);
+        await settled();
+        Reflect.deleteProperty(page, "location");
+        Reflect.deleteProperty(page, "document");
+      }
+    };
+
+    it("leaves the entry Settings closes onto without the link's settings and section, and the Settings entries on the link", async () => {
+      const link = "/?ws=1-a&pane=p1&settings=about&section=updates&foo=1#frag";
+      expect(await opened(link, false)).toEqual(["/?ws=1-a&pane=p1&foo=1#frag", link, link]);
+      expect(fake.addresses()).toEqual(["/?ws=1-a&pane=p1&foo=1#frag"]);
+    });
+
+    it("does the same in the relay shell, whose page state is in the fragment", async () => {
+      const link = "/s/abc/#ws=1-a&settings=about&section=updates";
+      expect(await opened(link, true)).toEqual(["/s/abc/#ws=1-a", link, link]);
+      expect(await opened("/s/abc/#settings=about", true)).toEqual(["/s/abc/", "/s/abc/#settings=about", "/s/abc/#settings=about"]);
+    });
+
+    it("leaves every address alone when the page was not opened on a Settings link", async () => {
+      expect(await opened("/?ws=1-a&pane=p1", false)).toEqual(["/?ws=1-a&pane=p1", "/?ws=1-a&pane=p1", "/?ws=1-a&pane=p1"]);
+    });
+  });
 });
 
-// Slow traversals need a cursor that moves only when they land, and a clock under the test's
-// control. Restore globals so this import-time browser stub cannot leak into another file.
+// Restore globals so this import-time browser stub cannot leak into another file.
 const baselineWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
 const originalSetTimeout = globalThis.setTimeout;
 const originalClearTimeout = globalThis.clearTimeout;
@@ -222,7 +443,6 @@ describe("history traversal races", () => {
     browser.onSettingsHistory((_entry, own) => moves.push(own));
     browser.recordSettings(browser.settingsLevels(false, "terminal", true));
     browser.advance(1001);
-    // SettingsDialog unmounts before its width-change traversal has landed.
     browser.recordSettings([]);
     expect(browser.requests).toHaveLength(1);
     await browser.land();
@@ -252,42 +472,50 @@ describe("history traversal races", () => {
     browser.history.pushState({ route: "markerless" });
     browser.history.pushState({ route: "after-markerless" });
 
-    // Back lands on a state without the marker that is not the one Settings opened from: the app
-    // closes Settings, and its entries stay buried under that state
     await browser.move(-1);
     expect(moves).toEqual([[null, false]]);
     browser.recordSettings([]);
     expect(browser.requests).toEqual([]);
-    // the next Back lands on them from above: they are stepped over, never shown again
     await browser.move(-1);
     expect(moves).toEqual([[null, false]]);
     await browser.land();
     expect(moves).toEqual([[null, false], [null, true]]);
     expect(browser.index).toBe(0);
     expect(browser.settingsEntry(browser.history.state)).toBeNull();
-    // Forward from where they began still opens them again, as for any earlier opening
     await browser.move(1);
     expect(moves[2]).toEqual([{ page: null, keyBar: false, depth: 1 }, false]);
+  });
+
+  it("does not take the step over buried Settings entries for Settings closing: the app's Back still goes back", async () => {
+    const browser = await delayedHistory();
+    browser.recordSettings(browser.settingsLevels(false, "about", false));
+    const stepped: boolean[] = [];
+    browser.onSettingsHistory(() => stepped.push(browser.settingsSteppedOff()));
+    browser.history.pushState({ route: "markerless" });
+    browser.history.pushState({ route: "after-markerless" });
+    await browser.move(-1);
+    browser.recordSettings([]);
+    await browser.move(-1);
+    await browser.land();
+    expect(browser.index).toBe(0);
+    expect(stepped).toEqual([false, false]);
   });
 
   it("steps over every opening a markerless entry buried, not only the latest", async () => {
     const browser = await delayedHistory();
     const moves: Array<[ReturnType<typeof browser.settingsEntry>, boolean]> = [];
     browser.onSettingsHistory((entry, own) => moves.push([entry, own]));
-    // a first opening, buried by a markerless entry and closed
     browser.recordSettings(browser.settingsLevels(false, "appearance", false));
     browser.history.pushState({ route: "first" });
     browser.history.pushState({ route: "after-first" });
     await browser.move(-1);
     browser.recordSettings([]);
-    // a second opening from there, buried the same way and closed
     browser.recordSettings(browser.settingsLevels(false, "appearance", false));
     browser.history.pushState({ route: "second" });
     browser.history.pushState({ route: "after-second" });
     await browser.move(-1);
     browser.recordSettings([]);
     expect(browser.requests).toEqual([]);
-    // Back steps over the newer opening, then the older one: neither shows Settings again
     await browser.move(-1);
     await browser.land();
     await browser.move(-1);
@@ -304,7 +532,6 @@ describe("history traversal races", () => {
     const moves: boolean[] = [];
     browser.onSettingsHistory((_entry, own) => moves.push(own));
     browser.history.pushState({ route: "other" });
-    // the X: nothing of Settings is under the cursor, so nothing is stepped back over now
     browser.recordSettings([]);
     expect(browser.requests).toEqual([]);
     await browser.move(-1);
@@ -314,7 +541,6 @@ describe("history traversal races", () => {
   });
 
   it("keeps a preview opened over Settings on a reload, and steps Back over the Settings under it", async () => {
-    // what a link to a file and Settings leaves: the entry it opened from, Settings, the preview over it
     const base = { "ovis:settings-base": "a" };
     const settings = { ...base, "ovis:settings": { page: "about", keyBar: false, depth: 1 } };
     const preview = { ...outsideSettings(settings), "ovis:file-preview": { path: "README.md", paneId: null, machineId: "local" } };
@@ -322,7 +548,6 @@ describe("history traversal races", () => {
     const browser = await delayedHistory([base, settings, preview]);
     const moves: Array<[ReturnType<typeof browser.settingsEntry>, boolean]> = [];
     browser.onSettingsHistory((entry, own) => moves.push([entry, own]));
-    // the reload closes Settings without stepping back: the preview's entry stays where it is
     expect(browser.loadedOnSettingsEntry()).toBe(true);
     expect(browser.requests).toEqual([]);
     await browser.move(-1);
@@ -348,6 +573,83 @@ describe("history traversal races", () => {
     browser.advance(1001);
     browser.recordSettings(browser.settingsLevels(false, "appearance", false));
     expect(browser.requests).toHaveLength(1);
+  });
+
+  it("keeps its step back through the address written as Settings closes, and opens again once it lands (#2000)", async () => {
+    const browser = await delayedHistory();
+    browser.recordSettings(browser.settingsLevels(false, "appearance", false));
+    const moves: boolean[] = [];
+    browser.onSettingsHistory((_entry, own) => moves.push(own));
+    browser.recordSettings([]);
+    browser.history.replaceState({ ...browser.history.state as object });
+    browser.recordSettings(browser.settingsLevels(false, "appearance", false));
+    await browser.land();
+    expect(moves).toEqual([true]);
+    expect(browser.settingsEntry(browser.history.state)).toEqual({ page: "appearance", keyBar: false, depth: 1 });
+  });
+
+  it("stays open when a closed sheet's step off the entry it opened over lands under it (#2000)", async () => {
+    for (const step of [true, false]) {
+      const browser = await delayedHistory([{ "ovis:sheet-under": "palette" }, { "ovis:sheet-under": "palette", "ovis:sheet": "palette" }]);
+      const moves: boolean[] = [];
+      browser.onSettingsHistory((_entry, own) => moves.push(own));
+      browser.recordSettings(browser.settingsLevels(true, null, false));
+      const answer = sheetStep.lands;
+      sheetStep.lands = () => step;
+      try { await browser.move(-2); }
+      finally { sheetStep.lands = answer; }
+      expect(moves).toEqual(step ? [] : [false]);
+      expect(browser.settingsEntry(browser.history.state)).toEqual(step ? { page: null, keyBar: false, depth: 1 } : null);
+      expect(browser.index).toBe(step ? 1 : 0);
+    }
+  });
+
+  it("leaves Settings as it is for a Back that a phone sheet with no entry refused, and for its way back", async () => {
+    const browser = await delayedHistory([{ "ovis:nav": true }]);
+    browser.recordSettings(browser.settingsLevels(false, "appearance", false));
+    expect(browser.index).toBe(1);
+    const moves: Array<[string | null, boolean]> = [];
+    browser.onSettingsHistory((entry, own) => moves.push([entry?.page ?? null, own]));
+    const answer = sheetStep.holds;
+    sheetStep.holds = () => true;
+    try { await browser.move(-1); await browser.move(1); }
+    finally { sheetStep.holds = answer; }
+    expect(moves).toEqual([]);
+    expect(browser.settingsEntry(browser.history.state)).toEqual({ page: "appearance", keyBar: false, depth: 1 });
+    expect(browser.settingsSteppedOff()).toBe(false);
+    await browser.move(-1);
+    expect(moves).toEqual([[null, false]]);
+    expect(browser.settingsSteppedOff()).toBe(true);
+  });
+
+  it("does not open again on an entry it left, when a phone sheet goes onto that entry to take it", async () => {
+    const browser = await delayedHistory([{ "ovis:nav": true }]);
+    browser.recordSettings(browser.settingsLevels(false, "appearance", false));
+    const moves: Array<[string | null, boolean]> = [];
+    browser.onSettingsHistory((entry, own) => moves.push([entry?.page ?? null, own]));
+    await browser.move(-1);
+    browser.recordSettings([]);
+    expect(moves).toEqual([[null, false]]);
+    const answer = sheetStep.taking;
+    sheetStep.taking = () => true;
+    try { await browser.move(1); }
+    finally { sheetStep.taking = answer; }
+    expect(moves).toEqual([[null, false]]);
+    await browser.move(-1);
+    await browser.move(1);
+    expect(moves.at(-1)).toEqual(["appearance", false]);
+  });
+
+  it("lets go of its step back when a write on the same entry changes the Settings it holds", async () => {
+    const browser = await delayedHistory();
+    browser.recordSettings(browser.settingsLevels(false, "appearance", false));
+    const moves: boolean[] = [];
+    browser.onSettingsHistory((_entry, own) => moves.push(own));
+    browser.recordSettings([]);
+    const state = browser.history.state as Record<string, unknown>;
+    browser.history.replaceState({ ...state, "ovis:settings": { page: "terminal", keyBar: false, depth: 1 } });
+    await browser.land();
+    expect(moves).toEqual([false]);
   });
 
   it("does not consume Back after a timed-out close and reopening", async () => {

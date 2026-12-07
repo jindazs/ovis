@@ -2,17 +2,18 @@ import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Browser } from "playwright-core";
+import { appContext } from "./app-context.ts";
 import { sheetsSettled } from "./sheets-settled.ts";
+import { openLens } from "./header-lens.ts";
 
 type ViewportQA = Window & { viewportQA: { resize: (height: number) => void; pointer: (touch: boolean) => void } };
 
-/** Real DOM/focus lifecycle with controlled browser APIs; this does not emulate an iOS keyboard or status bar. */
 export async function checkMobileViewport(browser: Browser, origin: string, paneId: string): Promise<void> {
-  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, locale: "en-US" });
+  const context = await appContext(browser, { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   try {
     await context.addInitScript(() => {
-      // the walk starts in the input line, where a tapped grid raises no keyboard
-      if (localStorage.getItem("ovis:settings") === null) localStorage.setItem("ovis:settings", JSON.stringify({ terminalInputMode: "line" }));
+      // a Custom bar: it keeps the Input line switch both ways (Lean and Basic show it only while the line is on)
+      if (localStorage.getItem("ovis:settings") === null) localStorage.setItem("ovis:settings", JSON.stringify({ terminalInputMode: "line", keyBarItems: [{ type: "key", key: "Escape" }] }));
       const viewport = window.visualViewport!;
       let height = 795; // a standalone app's idle visual viewport can exclude its status bar
       Object.defineProperty(viewport, "height", { get: () => height });
@@ -32,7 +33,7 @@ export async function checkMobileViewport(browser: Browser, origin: string, pane
     page.on("pageerror", (error) => errors.push(error.message));
     await page.goto(`${origin}/?pane=${encodeURIComponent(paneId)}`);
     await page.locator(".conn-live").waitFor();
-    await page.getByTitle("Chat transcript (⌘⇧J)", { exact: true }).click();
+    await openLens(page, "chat");
     const composer = page.getByRole("textbox", { name: "Message", exact: true });
     await composer.waitFor();
     // read in one step: the transcript's first node is replaced as the conversation loads, and a node
@@ -44,7 +45,6 @@ export async function checkMobileViewport(browser: Browser, origin: string, pane
     const blur = () => page.evaluate(() => new Promise<void>((resolve) => {
       const active = document.activeElement;
       if (!(active instanceof HTMLElement) || active === document.body) { resolve(); return; }
-      // Registered after viewport.ts's handler: resolve after its deferred focusout sync.
       document.addEventListener("focusout", () => window.setTimeout(resolve, 0), { once: true });
       active.blur();
     }));
@@ -79,7 +79,6 @@ export async function checkMobileViewport(browser: Browser, origin: string, pane
     await shell(false, "", 844);
     await height(500);
     await shell(true, "500px", 500);
-    // The delayed focusout check must see the next text field, not clear the keyboard flag.
     await page.evaluate(() => {
       const next = document.createElement("input");
       next.id = "qa-next-field";
@@ -113,14 +112,13 @@ export async function checkMobileViewport(browser: Browser, origin: string, pane
     await height(795);
     await shell(false, "", 844);
     await height(500);
-    // Rotation without a keyboard uses the dynamic viewport even if visualViewport differs.
     await page.setViewportSize({ width: 844, height: 390 });
     await height(365);
     await shell(false, "", 390);
     await page.setViewportSize({ width: 390, height: 844 });
     await height(500);
 
-    await page.getByTitle("Live terminal (⌘⇧J)", { exact: true }).click();
+    await openLens(page, "terminal");
     const terminal = page.locator(".xterm-helper-textarea");
     await terminal.focus();
     await shell(false, "", 844);
@@ -134,8 +132,10 @@ export async function checkMobileViewport(browser: Browser, origin: string, pane
     }
     await direct.click();
     await shell(true, "500px", 500);
+    assert.equal(await page.evaluate(() => document.activeElement?.className), "terminal-input-text", "direct to line with the keyboard up hands the focus to the line");
     await height(795);
     await shell(false, "", 844);
+    await blur();
     await height(500);
     await shell(false, "", 844);
     await page.getByRole("textbox", { name: "Terminal input line", exact: true }).focus();
@@ -145,11 +145,10 @@ export async function checkMobileViewport(browser: Browser, origin: string, pane
     await height(795);
     await shell(false, "", 844);
 
-    await page.getByTitle("Chat transcript (⌘⇧J)", { exact: true }).click();
+    await openLens(page, "chat");
     await composer.focus();
     await height(500);
     await shell(true, "500px", 500);
-    // A hardware pointer cannot clear existing occlusion, but cannot start keyboard sizing.
     await page.evaluate(() => (window as ViewportQA).viewportQA.pointer(false));
     await shell(true, "500px", 500);
     await height(795);
@@ -166,7 +165,6 @@ export async function checkMobileViewport(browser: Browser, origin: string, pane
 
     // A sheet with a text field ends where the keyboard begins: an iPhone home screen app keeps
     // the layout viewport at full height, so a sheet on its bottom edge would sit under the keyboard.
-    // at phone width the palette's header button is gone: a hardware keyboard's shortcut opens it
     assert.equal(await page.locator(".app-header .palette-button").isVisible(), false, "a phone's header has no palette button");
     await page.keyboard.press("ControlOrMeta+Shift+K");
     await page.getByRole("dialog", { name: "Command palette", exact: true }).waitFor();
@@ -175,7 +173,6 @@ export async function checkMobileViewport(browser: Browser, origin: string, pane
     await height(500);
     await shell(true, "500px", 500);
     const sheet = async () => {
-      // where the palette comes to rest, not where it is while it rises
       await sheetsSettled(page);
       return page.evaluate(() => {
         const edges = (selector: string) => { const r = document.querySelector(selector)!.getBoundingClientRect(); return { top: Math.round(r.top), bottom: Math.round(r.bottom) }; };
@@ -201,7 +198,6 @@ export async function checkMobileViewport(browser: Browser, origin: string, pane
   } finally { await context.close(); }
 }
 
-// Reuse the existing disposable demo fixture when this helper is invoked as a script.
 if (import.meta.main) {
   if (process.env.HERDR_TEST_MODE === "unit") throw new Error("HERDR_TEST_MODE=unit cannot run mobile viewport checks");
   const runner = Bun.spawn([process.execPath, join(import.meta.dir, "keyboard-viewport-demo-regression.ts")], {

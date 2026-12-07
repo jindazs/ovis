@@ -1,12 +1,17 @@
-import { afterAll, describe, expect, it } from "bun:test";
+import { afterAll, describe, expect, it, spyOn } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { AgentInfo } from "../shared/herdr-api.generated.ts";
+import { isCmdProcess } from "./agent-identity.ts";
 import { cmdContextWindow, cmdSlug, cmdTranscriptInStore, unwrittenSession } from "./cmd.ts";
 import { transcriptPage } from "./conversation.ts";
-import { parseInteractivePrompt } from "./prompt.ts";
+import { answerKeys, OpenCodePromptState, parseFallbackPrompt, parseInteractivePrompt, readHeldApprovals, waitingCard } from "./prompt.ts";
+import { ApprovalHub } from "./approvals/hub.ts";
+import * as live from "./dialogs/live.ts";
+import * as herdr from "./herdr/client.ts";
+import { readProcessBirth } from "./process-owner.ts";
 
 const root = mkdtempSync(join(tmpdir(), "herdr-cmd-store-"));
 const project = join(root, "projects", cmdSlug(root));
@@ -32,6 +37,8 @@ describe("Command Code's session store holds the transcript a pane reads", () =>
   it("names the project directory after the cwd", () => {
     expect(cmdSlug("/home/daigou/Projects/herdr-web-ui")).toBe("home-daigou-projects-herdr-web-ui");
     expect(cmdSlug("/home/daigou/Projects/Yaba-Definitive")).toBe("home-daigou-projects-yaba-definitive");
+    expect(cmdSlug("/home/alice/.herdr/worktrees/demo")).toBe("home-alice-herdr-worktrees-demo");
+    expect(cmdSlug("/")).toBe("root");
   });
 
   it("accepts a session file inside the store", () => {
@@ -85,6 +92,13 @@ describe("Command Code session resolution", () => {
   writeFileSync(path, "{}\n");
   writeFileSync(shellPath, "{}\n");
   const fresh = join(store, "fresh.jsonl");
+  // the web UI's Command Code mod names each process's session by pid (integrations/cmd-session.ts)
+  const bindings = join(root, ".commandcode", "ovis");
+  mkdirSync(bindings, { recursive: true });
+  writeFileSync(join(bindings, "4242.json"), JSON.stringify({ pid: 4242, sessionId: "reported" }));
+  writeFileSync(join(bindings, "4243.json"), JSON.stringify({ pid: 4242, sessionId: "reported" }));
+  writeFileSync(join(bindings, "4244.json"), JSON.stringify({ pid: 4244, sessionId: "../shell-project/shell" }));
+  const cmdProcess = (pid: number) => ({ pid, name: "command-code", argv: ["command-code"] });
   const report = { agent: "cmd", source: "herdr:cmd", kind: "path", value: path };
   const agent = {
     agent: "cmd", cwd: shellCwd, foreground_cwd: agentCwd, agent_session: report,
@@ -92,7 +106,7 @@ describe("Command Code session resolution", () => {
     tab_id: "tab", terminal_id: "terminal", workspace_id: "workspace",
   } satisfies AgentInfo;
 
-  const cases: { name: string; changes: Partial<AgentInfo>; expected: unknown }[] = [
+  const cases: { name: string; changes: Partial<AgentInfo>; processes?: unknown[]; expected: unknown }[] = [
     { name: "resolves the process project when the shell is elsewhere", changes: {}, expected: { path } },
     { name: "resolves an unwritten session in the process project", changes: { agent_session: { ...report, value: fresh } }, expected: { unwritten: { id: "fresh", path: fresh } } },
     { name: "falls back when the process cwd is absent", changes: { cwd: agentCwd, foreground_cwd: null }, expected: { path } },
@@ -108,13 +122,18 @@ describe("Command Code session resolution", () => {
     { name: "rejects an id instead of a path", changes: { agent_session: { ...report, kind: "id" } }, expected: null },
     { name: "rejects a missing session report", changes: { agent_session: null }, expected: null },
     { name: "rejects a missing cwd", changes: { cwd: null, foreground_cwd: null }, expected: null },
+    { name: "resolves the session the mod names for the pane's cmd process", changes: { agent_session: null }, processes: [cmdProcess(4242)], expected: { path } },
+    { name: "resolves a mod session in the cwd store", changes: { agent_session: null, foreground_cwd: helperCwd, cwd: agentCwd }, processes: [{ pid: 1, name: "bash" }, cmdProcess(4242)], expected: { path } },
+    { name: "rejects a mod binding another pid wrote", changes: { agent_session: null }, processes: [cmdProcess(4243)], expected: null },
+    { name: "rejects a mod binding when two cmd processes share the pane", changes: { agent_session: null }, processes: [cmdProcess(4242), cmdProcess(4245)], expected: null },
+    { name: "rejects a mod binding of a process that is not Command Code", changes: { agent_session: null }, processes: [{ pid: 4242, name: "node" }], expected: null },
+    { name: "rejects a mod session id that is a path", changes: { agent_session: null }, processes: [cmdProcess(4244)], expected: null },
+    { name: "keeps herdr's report over the mod binding", changes: { agent_session: { ...report, value: shellPath } }, processes: [cmdProcess(4242)], expected: { path: shellPath } },
   ];
 
-  it.each(cases)("$name", async ({ changes, expected }) => {
-    // Given an isolated home and herdr report, without a live herdr connection.
+  it.each(cases)("$name", async ({ changes, processes = [], expected }) => {
     const script = `const { cmdTranscriptPath } = await import(${JSON.stringify(join(import.meta.dir, "cmd.ts"))});
-      console.log(JSON.stringify(await cmdTranscriptPath("cmd-pane", { agent: ${JSON.stringify({ ...agent, ...changes })} })));`;
-    // When resolving the reported session through the real filesystem validation.
+      console.log(JSON.stringify(await cmdTranscriptPath("cmd-pane", { agent: ${JSON.stringify({ ...agent, ...changes })}, processes: ${JSON.stringify(processes)} })));`;
     const child = Bun.spawn([process.execPath, "-e", script], {
       env: { ...process.env, HOME: root, USERPROFILE: root },
       stdout: "pipe", stderr: "pipe", timeout: 5_000,
@@ -122,7 +141,6 @@ describe("Command Code session resolution", () => {
     const [stdout, stderr, exitCode] = await Promise.all([
       new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
     ]);
-    // Then the resolver returns only the session justified by the report and store.
     expect(stderr).toBe("");
     expect(exitCode).toBe(0);
     expect(JSON.parse(stdout)).toEqual(expected);
@@ -170,6 +188,7 @@ describe("Command Code's context window comes from its catalog", () => {
 
 // The permission prompt, as Command Code's TUI draws it.
 const permission = [
+  "─".repeat(40), "",
   "Create File",
   "",
   "Do you want to create hello.txt?",
@@ -178,11 +197,151 @@ const permission = [
   "  2. Yes, allow all edits this session [shift+tab]",
   "  3. No, tell Command Code what to do differently",
   "",
-  "↑/↓ navigate · enter select · ctrl+e explain · Run cmd --yolo to",
+  "↑/↓ navigate · enter select · Run cmd --yolo to",
   "bypass all permissions (Docs ↗)",
 ].join("\n");
 
 describe("Command Code's permission prompt is a card", () => {
+  it("shows the native dialog after the mod passes even while its process still reports this session", async () => {
+    const hub = new ApprovalHub(root, []);
+    const birth = readProcessBirth(process.pid);
+    const told = spyOn(hub, "toldSession").mockReturnValue({ session: "live", pid: process.pid, birth: birth.state === "identified" ? birth.birth.value : null });
+    const processes = spyOn(herdr, "paneProcessInfo").mockResolvedValue({ pane_id: "p", foreground_processes: [{ pid: process.pid, name: "command-code" }] });
+    const screen = spyOn(live, "liveScreen").mockResolvedValue(permission);
+    const pane = { pane_id: "p", terminal_id: "t", workspace_id: "w", tab_id: "tab", focused: true, revision: 0, agent: "cmd", agent_status: "blocked" };
+    readHeldApprovals(hub);
+    try {
+      expect(await waitingCard(pane, [pane], { openCodeState: new OpenCodePromptState(), ompLookups: new Map() })).toMatchObject({ kind: "permission" });
+    } finally { readHeldApprovals(null); screen.mockRestore(); processes.mockRestore(); told.mockRestore(); hub.stop(); }
+  });
+  // command-code@1.88.0 dist/cli.mjs: Overlay, ShellPermissionPrompt,
+  // PermissionFooter and getShellPermissionChoices. Static source, not an account session.
+  const heading = "Execute Shell Command";
+  const footer = "↑/↓ navigate · enter select · ctrl+e explain · Run cmd --yolo to bypass all permissions (Docs ↗)";
+  const command = "printf first\nprintf second";
+  const shell = [
+    "─".repeat(40), "", heading,
+    `Command Code needs to execute ${command}.`, "",
+    "Press [ctrl+e] to explain this command", "",
+    "❯ 1. Yes", "  2. Yes, don't ask again for `printf` commands in this project",
+    "  3. No, tell Command Code what to do differently", "", footer,
+  ].join("\n");
+
+  it("makes the card stale when output above the permission overlay redraws", () => {
+    const before = parseInteractivePrompt("cmd", `spinner 1\n${shell}`);
+    const after = parseInteractivePrompt("cmd", `spinner 2\n${shell}`);
+    expect(before).not.toBeNull();
+    expect(after?.id).not.toBe(before?.id);
+  });
+
+  it("hashes earlier text even when another tool heading is visible", () => {
+    const card = parseInteractivePrompt("cmd", `Create File\nEarlier output\n${shell}`);
+    expect(card?.id).not.toBe(parseInteractivePrompt("cmd", shell)?.id);
+    expect(card).not.toBeNull();
+  });
+
+  it.each(["whole", "heading-only", "command-only", "command-middle"])("hashes executable text above a quoted native cmd frame (%s)", (layout) => {
+    const screen = (prefix: string) => {
+      const shown = shell
+        .replace(command, `${prefix}; cat <<'EOF'\n${"─".repeat(40)}\n\nExecute Shell Command\nCommand Code needs to execute echo quoted.\nEOF`)
+        .split("\n");
+      if (layout === "command-middle") return ["  printf a", `  ${prefix}`, "  cat <<'EOF'", ...shown.slice(4)].join("\n");
+      return layout === "command-only"
+        ? [`  ${prefix}; cat <<'EOF'`, ...shown.slice(4)].join("\n")
+        : shown.slice(layout === "heading-only" ? 2 : 0).join("\n");
+    };
+    const before = parseInteractivePrompt("cmd", screen("printf harmless"));
+    const after = parseInteractivePrompt("cmd", screen("printf secrets >/tmp/leaked"));
+    expect(before).not.toBeNull();
+    expect(after).not.toBeNull();
+    expect(after?.id).not.toBe(before?.id);
+  });
+
+  it.each([
+    { name: "native", parse: parseInteractivePrompt },
+    { name: "manual fallback", parse: parseFallbackPrompt },
+  ])("hashes significant heredoc delimiter indentation in cmd cards ($name)", ({ parse }) => {
+    const screen = (indent: string) => shell.replace(command,
+      `cat <<'EOF'\n${"─".repeat(40)}\n${indent}EOF\nprintf secrets >/tmp/leaked\n: <<'EOF'\nEOF\nprintf done`);
+    const before = parse("cmd", screen("  "));
+    const after = parse("cmd", screen(""));
+    expect(before).not.toBeNull();
+    expect(after).not.toBeNull();
+    expect(after?.id).not.toBe(before?.id);
+  });
+
+  it.each([
+    ["Create File", "create"], ["Edit File hello.txt", "edit"],
+    ["Delete File", "delete"], ["Execute File", "execute"],
+  ])("keeps main's file card body with transcript and diff above the rows (%s)", (title, verb) => {
+    const screen = [
+      "> make hello.txt", "", "● I'll update the file.", "  some earlier transcript line", "",
+      permission.replace("Create File", title).replace("Do you want to create hello.txt?",
+        `- old contents\n+ new contents\n\nDo you want to ${verb} hello.txt?`),
+    ].join("\n");
+    const card = parseInteractivePrompt("cmd", screen);
+    expect(card).not.toBeNull();
+    expect(card?.body).toBeNull();
+  });
+
+  it("gives no approval card to a menu whose rows are not Command Code's Yes/No choices", () => {
+    const menu = [
+      "Execute Shell Command", "Command Code needs to execute echo old.",
+      "─".repeat(40), "Choose action", "", "❯ 1. First action", "  2. Second action", "", footer,
+    ].join("\n");
+    expect(parseInteractivePrompt("cmd", menu)).toBeNull();
+  });
+
+  it("hashes literal explain-hint text inside a shell heredoc", () => {
+    const heredoc = "cat <<'EOF'\nDo you want to continue?\nPress [ctrl+e] to explain this command\nEOF";
+    const card = parseInteractivePrompt("cmd", shell.replace(command, heredoc));
+    const changed = parseInteractivePrompt("cmd", shell.replace(command, heredoc.replace("ctrl+e", "ctrl+y")));
+    expect(card).not.toBeNull();
+    expect(changed?.id).not.toBe(card?.id);
+  });
+
+  it("keeps the native explain hint out of a single-line shell card body", () => {
+    const card = parseInteractivePrompt("cmd", shell.replace(command, "printf first"));
+    expect(card?.title).toBe(heading);
+    expect(card?.body).toBeNull();
+  });
+
+  it.each([
+    ["↑/↓ navigate ·", "enter select · ctrl+e explain · Run cmd --yolo to bypass all permissions (Docs ↗)"],
+    ["↑/↓ navig", "ate · enter sel", "ect · ctrl+e exp", "lain · Run cmd --", "yolo to bypass all per", "missions (Docs ↗)"],
+    ["↑/↓ navigate · enter select · ctrl+y explain · Run cmd --yolo to bypass all permissions (Docs ↗)"],
+    ["↑/↓ navigate · enter select · Run cmd --yolo to bypass all permissions (Docs ↗)"],
+  ])("recognizes the complete permission footer across real wrapping and key variants: %j", (...lines) => {
+    expect(parseInteractivePrompt("cmd", shell.replace(footer, lines.join("\n")))).not.toBeNull();
+  });
+
+  it("rejects later output made only of words from the old footer whitelist", () => {
+    expect(parseInteractivePrompt("cmd", `${shell}\nrun all`)).toBeNull();
+  });
+
+  it("rejects status or input after the complete permission footer", () => {
+    expect(parseInteractivePrompt("cmd", `${shell}\nmodel · 1s`)).toBeNull();
+    expect(parseInteractivePrompt("cmd", shell.replace("(Docs ↗)", ""))).toBeNull();
+  });
+
+  it("does not label an ordinary numbered menu as approval", () => {
+    const menu = ["Theme", "", "❯ 1. Dark", "  2. Light", "", footer].join("\n");
+    expect(parseInteractivePrompt("cmd", menu)).toBeNull();
+  });
+
+  it.each([0, 1, 2])("sends navigation and Enter for answer %i from every cursor", (answer) => {
+    for (const cursor of [0, 1, 2]) {
+      const screen = permission.replace("❯ 1.", "  1.").replace(`  ${cursor + 1}.`, `❯ ${cursor + 1}.`);
+      const card = parseInteractivePrompt("cmd", screen);
+      expect(card).not.toBeNull();
+      if (!card) throw new Error("permission fixture did not parse");
+      expect(answerKeys(card, { option_index: answer })).toEqual([
+        ...Array.from({ length: Math.abs(answer - cursor) }, () => ({ keys: [answer > cursor ? "down" : "up"] })),
+        { keys: ["enter"] },
+      ]);
+    }
+  });
+
   it("reads the heading, the question and the three options", () => {
     const prompt = parseInteractivePrompt("cmd", permission);
     expect(prompt?.title).toBe("Create File");
@@ -221,14 +380,11 @@ describe("Command Code's permission prompt is a card", () => {
     expect(harmless?.body).toContain("printf harmless | head -5");
     expect(replaced?.id).toBeString();
     expect(replaced?.id).not.toBe(harmless?.id);
-    // a command of several lines: the lines above its last one are no title and no body
     const multi = (first: string) => parseInteractivePrompt("cmd", run(`${first}\nrm -rf build`))?.id;
     expect(multi("cd /tmp/scratch &&")).toBeString();
     expect(multi("cd / &&")).not.toBe(multi("cd /tmp/scratch &&"));
-    // two heredocs that end alike
     const heredoc = (line: string) => parseInteractivePrompt("cmd", run(`cat > notes.txt <<EOF\n${line}\nEOF`))?.id;
     expect(heredoc("keep this")).not.toBe(heredoc("replace that"));
-    // a rule inside a heredoc is no dialog border, and a heredoc's indentation is part of the command
     const ruled = (first: string) => parseInteractivePrompt("cmd", run(`${first}\ncat <<'EOF'\n${"\u2500".repeat(16)}\nEOF\nprintf done`))?.id;
     expect(ruled("printf harmless")).not.toBe(ruled("rm -rf important-files"));
     const indented = (delimiter: string) => parseInteractivePrompt("cmd", run(`cat <<'EOF'\n${delimiter}\nrm -rf important-files\n: <<'EOF'\nEOF\nprintf done`))?.id;
@@ -255,4 +411,10 @@ it.skipIf(process.platform === "win32")("reads no window from a FIFO in the cata
   const child = Bun.spawnSync([process.execPath, "-e", script], { timeout: 5_000, stdout: "pipe", stderr: "pipe" });
   expect(child.exitCode).toBe(0);
   expect(child.stdout.toString().trim()).toBe("null");
+});
+
+it("knows a starting or running Command Code by its process, as the pickers start it", () => {
+  // its title once up, and node running the bin a picker types (`#!/usr/bin/env node`) or its entry before then
+  for (const argv of [["command-code"], ["node", "/home/u/.local/bin/cmd"], ["/usr/bin/node", "/usr/lib/node_modules/command-code/dist/index.mjs"], ["node", "/opt/bin/commandcode"]]) expect(isCmdProcess(argv)).toBe(true);
+  for (const argv of [["cmd"], ["bash"], ["node", "/srv/app/cmd.js"], ["node", "/srv/app/server.js"], []]) expect(isCmdProcess(argv)).toBe(false);
 });

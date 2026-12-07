@@ -1,21 +1,11 @@
-/**
- * Key-bar key mappings, kept free of DOM and xterm so they can be unit-tested.
- * PaneTerminal feeds the result to term.input(), which takes the same
- * onData -> socket path as typed keys. The keyboard's own keys xterm.js encodes
- * differently from a terminal are below them.
- */
-
-/** Keys a soft keyboard has no room for; ctrl-* are chords, pipe/tilde/slash the characters, the rest DOM key names. */
 export type KeyBarKey =
   | "Escape" | "Tab" | "Enter" | "BackTab" | "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight"
   | "Home" | "End" | "PageUp" | "PageDown" | "Backspace" | "Delete" | "Insert"
   | "ctrl-c" | "ctrl-d" | "ctrl-z" | "pipe" | "tilde" | "slash";
 
-/** The key bar's optional keys, as Settings lists them; a pair is one choice. Esc, Tab, Ctrl, the arrows and ^C are always there. */
 export type KeyBarExtra = "alt" | "shift-tab" | "home-end" | "page-up-down" | "ctrl-d" | "ctrl-z" | "pipe" | "tilde" | "slash";
 export const KEY_BAR_EXTRAS: readonly KeyBarExtra[] = ["alt", "shift-tab", "home-end", "page-up-down", "ctrl-d", "ctrl-z", "pipe", "tilde", "slash"];
 
-/** The chosen optional keys: known ones only, each once, in KEY_BAR_EXTRAS order; anything but a list keeps the default. */
 export function sanitizeKeyBarExtras(value: unknown, fallback: readonly KeyBarExtra[]): KeyBarExtra[] {
   if (!Array.isArray(value)) return [...fallback];
   return KEY_BAR_EXTRAS.filter((extra) => value.includes(extra));
@@ -26,6 +16,24 @@ export const NO_STICKY_MODIFIERS: StickyModifiers = { ctrl: false, alt: false, s
 
 export function hasModifiers(modifiers: StickyModifiers): boolean {
   return modifiers.ctrl || modifiers.alt || modifiers.shift;
+}
+
+export interface ModifierLatch { held: StickyModifiers; locked: StickyModifiers }
+export const NO_MODIFIER_LATCH: ModifierLatch = { held: NO_STICKY_MODIFIERS, locked: NO_STICKY_MODIFIERS };
+
+export function stepModifier(latch: ModifierLatch, modifier: keyof StickyModifiers): ModifierLatch {
+  const held = latch.held[modifier];
+  const locked = latch.locked[modifier];
+  return {
+    held: { ...latch.held, [modifier]: !locked },
+    locked: { ...latch.locked, [modifier]: held && !locked },
+  };
+}
+
+export function releaseLatched(latch: ModifierLatch): ModifierLatch {
+  const { held, locked } = latch;
+  if (held.ctrl === locked.ctrl && held.alt === locked.alt && held.shift === locked.shift) return latch;
+  return { held: { ctrl: held.ctrl && locked.ctrl, alt: held.alt && locked.alt, shift: held.shift && locked.shift }, locked };
 }
 
 /** Ctrl+C/V remain native clipboard shortcuts on non-Latin layouts; Latin layouts keep their typed letter. */
@@ -80,9 +88,7 @@ export function navigationSequence(key: string, modifiers: StickyModifiers): str
   }
 }
 
-/** Soft keyboards often emit input events without a DOM keydown. Only individual
- * committed characters are keys; a multi-character composition is text.
- */
+/** Soft keyboards often emit input events without a DOM keydown. */
 export function keyFromData(data: string): string | null {
   const fixed: Record<string, string> = { "\r": "Enter", "\t": "Tab", "\x7f": "Backspace", "\x1b": "Escape" };
   if (Object.hasOwn(fixed, data)) return fixed[data]!;
@@ -91,22 +97,20 @@ export function keyFromData(data: string): string | null {
   return [...data].length === 1 && data.codePointAt(0)! >= 0x20 ? data : null;
 }
 
-/** A single printable UTF-16 character. */
 export function isPrintable(data: string): boolean {
   if (data.length !== 1) return false;
   const code = data.charCodeAt(0);
   return code >= 0x20 && code !== 0x7f;
 }
 
-/** The control code for A-Z and @ [ \ ] ^ _ (Ctrl+C = 0x03, Ctrl+[ = ESC, ...), null otherwise. */
 export function controlCode(ch: string): string | null {
   if (!/^[A-Za-z@[\\\]^_]$/.test(ch)) return null;
   return String.fromCharCode(ch.toUpperCase().charCodeAt(0) & 0x1f);
 }
 
 /**
- * What a key-bar tap feeds xterm. Arrows follow DECCKM like a real keyboard: SS3
- * while a full-screen program has application cursor keys on, CSI otherwise.
+ * Arrows follow DECCKM like a real keyboard: SS3 while a full-screen program has application
+ * cursor keys on, CSI otherwise.
  */
 export function keySequence(key: KeyBarKey, applicationCursorKeys: boolean): string {
   const cursor = (final: "A" | "B" | "C" | "D" | "H" | "F"): string => (applicationCursorKeys ? "\u001bO" : "\u001b[") + final;
@@ -157,10 +161,8 @@ export function keySequence(key: KeyBarKey, applicationCursorKeys: boolean): str
 }
 
 /**
- * One keystroke under the key bar's one-shot Alt, as xterm sends it with metaSendsEscape: ESC
- * before a single character (Alt+b, Alt+Backspace, Alt+Enter), and the Alt modifier in a cursor
- * or editing key's sequence (Alt+Left is CSI 1;3D, Alt+PageUp CSI 5;3~). Null for anything else,
- * such as a paste or a report the terminal answers with, which the armed Alt lets through as it is.
+ * One keystroke under Alt as xterm sends it with metaSendsEscape: ESC before a single character,
+ * and the Alt modifier in a cursor or editing key's sequence (Alt+Left is CSI 1;3D, Alt+PageUp CSI 5;3~).
  */
 export function altSequence(data: string): string | null {
   if ([...data].length === 1) return "\u001b" + data;
@@ -173,7 +175,7 @@ export function altSequence(data: string): string | null {
 
 /**
  * xterm's modifyOtherKeys level after CSI > 4 ; Pv m, or CSI > 4 n, which turns it off. Other
- * resources leave it as it was. xterm.js 5.5 ignores the request and types Ctrl+Enter as a plain
+ * resources leave it as it was. xterm.js (5.5 and 6.0) ignores the request and types Ctrl+Enter as a plain
  * CR, the same as Enter, so PaneTerminal keeps the level here and sends that key itself.
  * herdr passes the pane program's request on to the attached client, and again on every
  * attach; Claude Code asks for level 2.
@@ -188,6 +190,22 @@ export function modifyOtherKeysLevel(level: number, final: "m" | "n", params: Re
   return final === "m" && typeof value === "number" ? value : 0;
 }
 
+/**
+ * Alt with a character key under modifyOtherKeys level 2, as xterm and Ghostty encode it (#4898):
+ * CSI 27 ; modifier ; code point ~, Alt+K as CSI 27;3;107~ and Alt+Shift+K as CSI 27;4;75~. `typed` is
+ * what the input layer made of the key, ESC before the character. null keeps it: below level 2,
+ * for a control character (Alt+Enter, Ctrl+Alt+K) and for any key that is not a character, such as
+ * macOS Option+Left/Right, typed as ESC b / ESC f as Ghostty sends them. A dead key (Alt+N on a Mac
+ * with Option as Meta) is the letter the input layer typed.
+ */
+export function altOtherKeySequence(event: Pick<KeyboardEvent, "key" | "shiftKey">, typed: string, modifyOtherKeys: number): string | null {
+  const characterKey = event.key === "Dead" || [...event.key].length === 1;
+  const character = characterKey && modifyOtherKeys >= 2 && typed.startsWith("\u001b") ? [...typed.slice(1)] : [];
+  const code = character.length === 1 ? character[0]!.codePointAt(0)! : 0;
+  if (code < 0x20 || code === 0x7f) return null;
+  return `\u001b[27;${event.shiftKey ? 4 : 3};${code}~`;
+}
+
 /** Ctrl+Enter under modifyOtherKeys, as xterm encodes it; null keeps xterm.js's own CR. */
 export function ctrlEnterSequence(modifyOtherKeys: number): string | null {
   return modifyOtherKeys > 0 ? "\u001b[27;5;13~" : null;
@@ -198,7 +216,6 @@ export function ctrlEnterSequence(modifyOtherKeys: number): string | null {
  * modes (server/mirror.ts), so the browser never learns that the program asked for
  * modifyOtherKeys; herdr holds the pty and encodes `ctrl+enter` in the program's own mode:
  * CSI 27;5;13~ after `CSI > 4;2 m` (Claude Code's "send now"), CR otherwise (herdr 0.9.3).
- * null: the attached pane's own sequence, from ctrlEnterSequence.
  */
 export function mirroredCtrlEnterKey(mirrored: boolean, modifyOtherKeys: number): string | null {
   return mirrored && modifyOtherKeys === 0 ? "ctrl+enter" : null;
