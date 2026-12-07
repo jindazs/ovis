@@ -43,11 +43,15 @@ export function assistantRevision(turns: readonly ConversationTurn[]): string {
   const turn = turns[index];
   return turn ? `${index}:${turn.ts ?? ""}:${turnText(turn)}` : "";
 }
-export function detectApproval(turns: readonly ConversationTurn[], agentStatus: string | null | undefined): boolean {
-  if (!["idle", "done", "blocked"].includes(agentStatus ?? "")) return false;
+export const APPROVAL_MARKER = "【承認依頼】";
+export function detectApproval(turns: readonly ConversationTurn[], agentStatus: string | null | undefined): string | null {
+  if (!["idle", "done", "blocked"].includes(agentStatus ?? "")) return null;
   const latest = turns.at(-1);
-  if (!latest || latest.role !== "assistant") return false;
-  return /承認|許可|よろしいですか|進めてよい|進めますか|OKですか|いいですか|approve|approval|proceed\?|go ahead|shall I|should I|OK to/i.test(turnText(latest).slice(-400));
+  if (!latest || latest.role !== "assistant") return null;
+  const markerLine = turnText(latest).split("\n").map((line) => line.replace(/^[ \t]*/, "")).reverse().find((line) => line.startsWith(APPROVAL_MARKER));
+  if (markerLine === undefined) return null;
+  const body = markerLine.slice(APPROVAL_MARKER.length).trim().replace(/[\s？?。.!！]+$/, "");
+  return body ? (body.length > 200 ? `${body.slice(0, 200)}…` : body) : null;
 }
 export function chosenDispatcher(info: DispatcherInfo | null | undefined, remembered: string | null): string | null {
   if (!info) return null;

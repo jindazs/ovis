@@ -53,3 +53,17 @@ This record is append-only. Add dated entries for later decisions; preserve earl
   heuristic for showing buttons only: the dispatcher must be idle, done or blocked and its latest
   answer's last 400 characters must ask for approval (Japanese and English wordings). The buttons
   send fixed text that the user can see; nothing is sent without a press.
+
+## 2026-12-07 — Chat approval buttons need an explicit marker
+
+The word heuristic showed approval buttons for “承認待ちの要約も消しました”, which is a
+summary update rather than an approval request. This decision supersedes the heuristic sentence
+in the earlier “Two-pane Home with the dispatcher chat” entry.
+
+Home chat now requires an explicit `【承認依頼】` marker at the start of a line, allowing only
+spaces or tabs before it. The last marker line in the latest assistant answer supplies the
+request, and the dispatcher must be idle, done or blocked. The request is trimmed, stripped of
+trailing question marks, periods and exclamation marks, and limited to 200 characters plus an
+ellipsis when cut. Empty requests show no buttons. Approve/Hold send localized text including
+the request and disappear for that answer after a successful send; a new marked answer can
+show them again. Dashboard card approval state and actions are unchanged.

@@ -80,7 +80,7 @@ export function useHomeChat(socket: HomeSocket | null, paneId: string | null, li
     return () => { live = false; abort.abort(); off?.(); window.clearInterval(timer); };
   }, [paneId, lifetime, socket, visible]);
   const revision = assistantRevision(turns);
-  const approval = detectApproval(turns, agentStatus) && dismissed !== revision;
+  const approval = dismissed === revision ? null : detectApproval(turns, agentStatus);
   const send = useCallback(async (provided?: string): Promise<boolean> => {
     const text = provided ?? draft;
     if (!socket || !paneId || lock.current || !text.trim()) return false;

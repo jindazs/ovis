@@ -87,17 +87,29 @@ describe("Home dispatcher and approval", () => {
     expect(chosenDispatcher({ ...info, state: "detected", pane_id: "found" }, "fake:p1")).toBe("found");
     expect(chosenDispatcher({ ...info, state: "missing" }, "fake:p1")).toBeNull();
   });
-  it("detects only a final assistant approval request while stopped", () => {
-    for (const text of ["承認をお願いします", "許可してください", "よろしいですか", "進めてよいですか", "進めますか", "OKですか", "いいですか", "Please approve", "Need approval", "Proceed?", "Go ahead", "Shall I continue?", "Should I continue?", "OK to proceed"]) {
-      for (const status of ["idle", "done", "blocked"]) expect(detectApproval([turn(text)], status)).toBe(true);
-      expect(detectApproval([turn(text)], "working")).toBe(false);
-    }
-    expect(detectApproval([turn("approve"), turn("Now do it", "user")], "idle")).toBe(false);
-    expect(detectApproval([turn("approve" + "x".repeat(401))], "idle")).toBe(false);
-    expect(detectApproval([turn("Done")], "idle")).toBe(false);
-    expect(detectApproval([], "idle")).toBe(false);
-    expect(detectApproval([turn("approve")], "unknown")).toBe(false);
-    expect(detectApproval([{ role: "assistant", ts: null, parts: [{ kind: "thinking", text: "approve" }] }], "idle")).toBe(false);
+  it("returns the explicit request only while the latest assistant is stopped", () => {
+    for (const status of ["idle", "done", "blocked"]) expect(detectApproval([turn("Summary\n【承認依頼】 Merge this？")], status)).toBe("Merge this");
+    for (const status of ["working", "unknown", null, undefined]) expect(detectApproval([turn("【承認依頼】 Merge this")], status)).toBeNull();
+    expect(detectApproval([turn("【承認依頼】 Merge"), turn("Now do it", "user")], "idle")).toBeNull();
+    expect(detectApproval([turn("【承認依頼】 Merge"), turn("Done")], "idle")).toBeNull();
+    expect(detectApproval([], "idle")).toBeNull();
+    expect(detectApproval([{ role: "assistant", ts: null, parts: [{ kind: "thinking", text: "【承認依頼】 Merge" }] }], "idle")).toBeNull();
+  });
+  it("trims request punctuation and cuts only bodies longer than 200 characters", () => {
+    expect(detectApproval([turn("【承認依頼】Merge this ？")], "idle")).toBe("Merge this");
+    expect(detectApproval([turn("【承認依頼】Merge ? !")], "idle")).toBe("Merge");
+    expect(detectApproval([turn("【承認依頼】 \t Merge this？?。.!！ \t")], "idle")).toBe("Merge this");
+    expect(detectApproval([turn("【承認依頼】Merge?")], "idle")).toBe("Merge");
+    expect(detectApproval([turn("【承認依頼】" + "あ".repeat(200))], "idle")).toBe("あ".repeat(200));
+    expect(detectApproval([turn("【承認依頼】" + "あ".repeat(201) + "？")], "idle")).toBe("あ".repeat(200) + "…");
+  });
+  it("uses the last marker line and accepts only spaces and tabs before it", () => {
+    expect(detectApproval([turn("【承認依頼】 First\n \t【承認依頼】 Last？\nOther text")], "idle")).toBe("Last");
+    expect(detectApproval([turn("【承認依頼】 First\n【承認依頼】")], "idle")).toBeNull();
+    for (const text of ["次は【承認依頼】を付けます", "\u00a0【承認依頼】 Merge", "【承認依頼】", "【承認依頼】 \t", "【承認依頼】？?!。！."]) expect(detectApproval([turn(text)], "idle")).toBeNull();
+  });
+  it("ignores approval words and questions without a marker", () => {
+    for (const text of ["承認待ち", "承認しました", "承認待ちの要約も消しました", "よろしいですか？", "Shall I proceed?"]) expect(detectApproval([turn(text)], "idle")).toBeNull();
   });
   it("tracks assistant changes without marking user-only changes as unread", () => {
     expect(assistantRevision([])).toBe("");

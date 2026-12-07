@@ -19,6 +19,7 @@ export function HomeChat({ dispatcher, paneId, chat, inputRef, onChoose }: HomeC
   useEffect(() => { follows.current = true; }, [paneId]);
   useEffect(() => { const element = transcript.current; if (element && follows.current) element.scrollTop = element.scrollHeight; }, [chat.turns, paneId]);
   const candidate = dispatcher?.candidates.find((item) => item.pane_id === paneId);
+  const request = chat.approval;
   const state = dispatcher?.state ?? "none";
   const status = knownStatus(candidate?.agent_status ?? "unknown");
   return <section className="home-chat" aria-label={t("Dispatcher chat")}>
@@ -33,7 +34,7 @@ export function HomeChat({ dispatcher, paneId, chat, inputRef, onChoose }: HomeC
     </div>
     {chat.error && <p className="home-chat-notice" role="alert">{chat.error}</p>}
     {chat.sent && <p className="home-chat-notice" role="status">{t("Message queued")}</p>}
-    {chat.approval && <div className="home-approval-actions"><button type="button" className="btn" disabled={!chat.ready || chat.sending} onClick={() => void chat.send(t("I approve"))}>{t("Approve")}</button><button type="button" className="btn" disabled={!chat.ready || chat.sending} onClick={() => void chat.send(t("Please hold"))}>{t("Hold")}</button></div>}
+    {request && <div className="home-approval-actions"><p className="home-approval-request">{request}</p><button type="button" className="btn" disabled={!chat.ready || chat.sending} onClick={() => void chat.send(t("I approve ({request})", { request }))}>{t("Approve")}</button><button type="button" className="btn" disabled={!chat.ready || chat.sending} onClick={() => void chat.send(t("Please hold ({request})", { request }))}>{t("Hold")}</button></div>}
     <form className="home-composer" onSubmit={(event) => { event.preventDefault(); void chat.send(); }}>
       <label className="visually-hidden" htmlFor="home-message">{t("Message dispatcher")}</label>
       <textarea id="home-message" ref={inputRef} value={chat.draft} maxLength={MAX_COMPOSER_CHARS} disabled={!paneId || chat.sending} onChange={(event) => chat.setDraft(event.target.value)} placeholder={t("Message dispatcher")} rows={3} />

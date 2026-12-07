@@ -147,6 +147,15 @@ Both use the same authentication as the rest of `/api/kanban`.
 
 ## Home
 
+The dispatcher requests chat approval by ending its message with a line starting with
+`【承認依頼】` followed by the request (optional leading spaces or tabs are accepted).
+Approve/Hold buttons appear only for a marker in the latest answer when the dispatcher is
+idle, done or blocked. The request is trimmed, trailing `？?。.!！` punctuation is removed,
+and it is cut to 200 characters with `…` appended when cut; an empty request shows no buttons.
+A press sends `I approve (request)` or `Please hold (request)`, localized to the UI language,
+using that request text. The buttons disappear for that answer after a successful press and
+return for a new answer with a marker.
+
 Home's Project column shows the project name. Status shows the current request, open cards,
 and recent closed cards in that order. Each recent line includes its title and close date.
 

@@ -30,6 +30,7 @@
 .home-mark-done .home-state { color: var(--notice); }
 .home-card > small { display: block; color: var(--text-dim); }
 .home-approval-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); padding: var(--space-2) 0; }
+.home-approval-request { flex-basis: 100%; margin: 0; font-size: var(--fs-sm); color: var(--text); overflow-wrap: anywhere; }
 .home-approval-actions svg, .home-composer svg { width: 16px; height: 16px; }
 .home-idle { margin-top: var(--space-3); }
 .home-idle > summary { cursor: pointer; padding: var(--space-2); color: var(--text-dim); }

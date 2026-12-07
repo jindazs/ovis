@@ -102,21 +102,21 @@ describe("Home chat through a mocked socket", () => {
 
   it("tracks unread assistant changes while hidden and suppresses approval after sending", async () => {
     const page = setup(), socket = fakeSocket();
-    const read = spyOn(api, "fetchPaneConversation").mockResolvedValue(conversation("Please approve"));
+    const read = spyOn(api, "fetchPaneConversation").mockResolvedValue(conversation("【承認依頼】 Merge this"));
     let chat!: ReturnType<typeof useHomeChat>;
     function Harness({ shown }: { shown: boolean }) { chat = useHomeChat(socket, "fake-unread:p1", "epoch", shown, "idle"); return null; }
     await page.render(createElement(Harness, { shown: false }));
-    expect(chat.unread).toBe(false); expect(chat.approval).toBe(true);
-    read.mockResolvedValue(conversation("Please approve this change"));
+    expect(chat.unread).toBe(false); expect(chat.approval).toBe("Merge this");
+    read.mockResolvedValue(conversation("【承認依頼】 Merge this change"));
     await act(async () => { socket.event({ type: "conversation-changed", pane_id: "fake-unread:p1", signature: "new" }); });
     expect(chat.unread).toBe(true);
     await page.render(createElement(Harness, { shown: true }));
     expect(chat.unread).toBe(false);
-    await act(async () => { await chat.send("I approve"); });
-    expect(chat.approval).toBe(false);
-    read.mockResolvedValue(conversation("Shall I continue?"));
+    await act(async () => { await chat.send("I approve (Merge this change)"); });
+    expect(chat.approval).toBeNull();
+    read.mockResolvedValue(conversation("【承認依頼】 Continue?"));
     await act(async () => { socket.event({ type: "conversation-changed", pane_id: "fake-unread:p1", signature: "next" }); });
-    expect(chat.approval).toBe(true);
+    expect(chat.approval).toBe("Continue");
   });
 });
 
@@ -129,6 +129,32 @@ describe("Home screen", () => {
     return page;
   }
   const dashboard = (dispatcher = info): KanbanDashboard => ({ dispatcher, entries: [], projects: [], config_error: null, client_local: false, generated_at: 0 });
+  it("shows explicit chat requests, submits their body and dismisses that answer", async () => {
+    const page = screen(dashboard()), socket = fakeSocket();
+    const request = "RawPrep のカード 6af8bb06 をマージしてよいですか";
+    const read = spyOn(api, "fetchPaneConversation").mockResolvedValue(conversation(`Ready\n【承認依頼】${request}？`));
+    await page.render(createElement(SettingsProvider, { children: createElement(HomeScreen, { socket, snapshot: null, onBoard() {}, onOpenPane() {} }) }));
+    expect(page.one(".home-chat .home-approval-request").textContent).toBe(request);
+    expect([...page.container.querySelectorAll(".home-chat .home-approval-actions button")].map((item) => item.textContent)).toEqual(["Approve", "Hold"]);
+    await act(async () => { page.one<HTMLButtonElement>(".home-chat .home-approval-actions button:first-of-type").click(); });
+    expect(socket.submit.mock.calls.at(-1)?.slice(0, 2)).toEqual(["fake-home:p1", `I approve (${request})`]);
+    expect(page.container.querySelector(".home-chat .home-approval-actions")).toBeNull();
+    await act(async () => { socket.event({ type: "conversation-changed", pane_id: "fake-home:p1", signature: "same" }); });
+    expect(page.container.querySelector(".home-chat .home-approval-actions")).toBeNull();
+    read.mockResolvedValue(conversation("【承認依頼】 Next request?"));
+    await act(async () => { socket.event({ type: "conversation-changed", pane_id: "fake-home:p1", signature: "next" }); });
+    expect(page.one(".home-chat .home-approval-request").textContent).toBe("Next request");
+    await act(async () => { page.one<HTMLButtonElement>(".home-chat .home-approval-actions button:last-child").click(); });
+    expect(socket.submit.mock.calls.at(-1)?.slice(0, 2)).toEqual(["fake-home:p1", "Please hold (Next request)"]);
+    expect(page.container.querySelector(".home-chat .home-approval-actions")).toBeNull();
+  });
+  it("shows no chat approval actions for an ordinary approval summary", async () => {
+    const page = screen(dashboard()), socket = fakeSocket();
+    spyOn(api, "fetchPaneConversation").mockResolvedValue(conversation("承認待ちの要約も消しました"));
+    await page.render(createElement(SettingsProvider, { children: createElement(HomeScreen, { socket, snapshot: null, onBoard() {}, onOpenPane() {} }) }));
+    expect(page.one(".home-chat .home-transcript").textContent).toContain("承認待ちの要約も消しました");
+    expect(page.container.querySelector(".home-chat .home-approval-actions")).toBeNull();
+  });
   it("requires a current ambiguous candidate, remembers it, and tolerates denied storage", async () => {
     const data = dashboard({ ...info, state: "ambiguous", pane_id: null });
     const page = screen(data), socket = fakeSocket();
