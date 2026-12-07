@@ -94,7 +94,6 @@ export const CHAT_JA: Record<string, string> = {
   "The PC isn't responding": "PC が応答しません",
   "Couldn't load the conversation": "会話を読み込めませんでした",
   "Couldn't load the terminal output": "ターミナル出力を読み込めませんでした",
-  "Jump to latest": "最新に移動",
   "Open image": "画像を開く",
   "Pictures from this work": "この作業で得た画像",
   "All {count} pictures": "{count} 枚の画像をすべて表示",

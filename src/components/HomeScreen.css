@@ -42,6 +42,9 @@
 .home-usage .home-usage-warning { color: var(--notice); }
 .home-usage .home-usage-danger { color: var(--status-blocked); }
 .home-chat { height: 100%; display: flex; flex-direction: column; min-height: 0; padding: var(--space-3); }
+.home-transcript-container { position: relative; display: flex; flex: 1; min-height: 0; }
+.home-jump-latest { position: absolute; bottom: var(--space-2); left: 50%; transform: translateX(-50%); background: var(--bg-panel); }
+.home-jump-latest svg { width: 16px; height: 16px; }
 .home-transcript { flex: 1; min-height: 0; overflow: auto; overflow-wrap: anywhere; }
 .home-turn { padding: var(--space-2); margin: var(--space-2) 0; }
 .home-turn.is-user { background: var(--bubble-bg); border: var(--hairline) solid var(--bubble-edge); border-radius: var(--radius-md); }

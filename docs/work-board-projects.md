@@ -147,6 +147,12 @@ Both use the same authentication as the rest of `/api/kanban`.
 
 ## Home
 
+Dispatcher chat opens at the newest message on first show, when opening the Chat tab on narrow
+screens, after reload, and when returning to the app. It follows new output while you are at the
+bottom. Scrolling up stops following and shows Jump to latest; pressing it returns to the bottom
+and resumes following. Height changes from history or images keep the chat at the bottom while
+following.
+
 Dispatcher chat accepts pasted, dropped or picked PNG, JPEG, GIF, WebP and HEIC/HEIF images.
 Use Attach images to choose photos or files (up to 100 per add, 32 MB per file). Thumbnails
 show upload progress; remove a failed image before sending. Send queues image mentions in

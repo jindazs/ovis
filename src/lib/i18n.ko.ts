@@ -33,6 +33,7 @@ import { MEMORY_KO } from "./i18n/memory.ko.ts";
  * braces keep their English names.
  */
 const BASE: Record<string, string> = {
+  "Jump to latest": "최신 메시지로 이동",
   "Only the first {count} of {total} files were taken.": "파일 {total}개 중 앞의 {count}개만 가져왔습니다.",
   "Uploading": "올리는 중",
   "Remove {file}": "{file} 제거",

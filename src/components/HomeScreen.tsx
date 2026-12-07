@@ -50,7 +50,7 @@ function HomeContent({ socket, snapshot, onOpenPane, onBoard }: HomeScreenProps)
       onPointerDown={(event) => { event.currentTarget.setPointerCapture(event.pointerId); }}
       onPointerMove={(event) => { if (!event.currentTarget.hasPointerCapture(event.pointerId)) return; const rect = host.current!.getBoundingClientRect(); if (rect.width > 0) resize((event.clientX - rect.left) / rect.width); }}
       onPointerUp={(event) => event.currentTarget.releasePointerCapture(event.pointerId)} />}
-    <div className="home-chat-pane" hidden={!split && tab !== "chat"}><HomeChat dispatcher={dashboard?.dispatcher ?? null} paneId={paneId} chat={chat} inputRef={inputRef}
+    <div className="home-chat-pane" hidden={!split && tab !== "chat"}><HomeChat shown={split || tab === "chat"} dispatcher={dashboard?.dispatcher ?? null} paneId={paneId} chat={chat} inputRef={inputRef}
       onChoose={(id) => { setChoice(id); save(CHOICE_KEY, id); }} /></div>
     {!split && <nav className="home-switcher" aria-label={t("Home panes")}><button type="button" aria-pressed={tab === "dashboard"} onClick={() => setTab("dashboard")}>{t("Dashboard")}</button><button type="button" aria-pressed={tab === "chat"} onClick={() => setTab("chat")}>{t("Chat")}{chat.unread && <span className="home-unread" role="img" aria-label={t("Unread dispatcher message")} />}</button></nav>}
   </div>;

@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
-import { Paperclip, Send, X } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { ArrowDown, Paperclip, Send, X } from "lucide-react";
 import type { DispatcherInfo } from "../../shared/kanban.ts";
 import { MAX_COMPOSER_CHARS } from "../lib/compose.ts";
 import type { useHomeChat } from "../lib/useHomeChat.ts";
@@ -10,17 +10,52 @@ import { useT } from "../lib/i18n.ts";
 import { Markdown } from "./Markdown.tsx";
 
 export interface HomeChatProps {
-  dispatcher: DispatcherInfo | null; paneId: string | null; chat: ReturnType<typeof useHomeChat>;
+  shown: boolean; dispatcher: DispatcherInfo | null; paneId: string | null; chat: ReturnType<typeof useHomeChat>;
   inputRef: RefObject<HTMLTextAreaElement | null>; onChoose(pane: string): void;
 }
-export function HomeChat({ dispatcher, paneId, chat, inputRef, onChoose }: HomeChatProps) {
+export function HomeChat({ shown, dispatcher, paneId, chat, inputRef, onChoose }: HomeChatProps) {
   const t = useT();
   const files = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
   const transcript = useRef<HTMLDivElement>(null);
   const follows = useRef(true);
-  useEffect(() => { follows.current = true; }, [paneId]);
-  useEffect(() => { const element = transcript.current; if (element && follows.current) element.scrollTop = element.scrollHeight; }, [chat.turns, paneId]);
+  const content = useRef<HTMLDivElement>(null);
+  const [away, setAway] = useState(false);
+  const programmatic = useRef<number | null>(null);
+  const toBottom = useCallback(() => {
+    const element = transcript.current;
+    if (!shown || !element || element.clientHeight === 0) return;
+    element.scrollTop = element.scrollHeight;
+    // Read back the clamped position so only our resulting scroll event is ignored.
+    programmatic.current = element.scrollTop;
+  }, [shown]);
+  useLayoutEffect(() => {
+    follows.current = true;
+    setAway(false);
+    programmatic.current = null;
+    if (!shown) return;
+    toBottom();
+    const frame = window.requestAnimationFrame(() => { if (follows.current) toBottom(); });
+    return () => window.cancelAnimationFrame(frame);
+  }, [shown, paneId, toBottom]);
+  useLayoutEffect(() => { if (follows.current) toBottom(); }, [chat.turns, toBottom]);
+  useEffect(() => {
+    const resume = () => { if (follows.current) toBottom(); };
+    const visible = () => { if (document.visibilityState === "visible") resume(); };
+    document.addEventListener("visibilitychange", visible);
+    window.addEventListener("pageshow", resume);
+    return () => {
+      document.removeEventListener("visibilitychange", visible);
+      window.removeEventListener("pageshow", resume);
+    };
+  }, [toBottom]);
+  useEffect(() => {
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => { if (follows.current) toBottom(); });
+    if (transcript.current) observer.observe(transcript.current);
+    if (content.current) observer.observe(content.current);
+    return () => observer.disconnect();
+  }, [toBottom]);
   const candidate = dispatcher?.candidates.find((item) => item.pane_id === paneId);
   const request = chat.approval;
   const state = dispatcher?.state ?? "none";
@@ -32,8 +67,21 @@ export function HomeChat({ dispatcher, paneId, chat, inputRef, onChoose }: HomeC
     {state === "ambiguous" && <label className="home-dispatcher-choice">{t("Choose a dispatcher")}<select value={paneId ?? ""} onChange={(event) => onChoose(event.target.value)}><option value="">{t("Choose a dispatcher")}</option>{dispatcher?.candidates.map((item) => <option key={item.pane_id} value={item.pane_id}>{item.label ?? item.pane_id} · {item.pane_id}</option>)}</select></label>}
     {state === "none" && <p className="home-chat-notice">{dispatcher?.root ? t("No Claude running in {root} was found. Set dispatcher in projects.json to choose one.", { root: dispatcher.root }) : t("No dispatcher found. Set dispatcher in projects.json to choose one.")}</p>}
     {state === "missing" && <p className="home-chat-notice">{t("The configured dispatcher is missing. Open it or update projects.json.")}</p>}
-    <div ref={transcript} className="home-transcript" onScroll={(event) => { const element = event.currentTarget; follows.current = element.scrollHeight - element.scrollTop - element.clientHeight < 48; }} role="log" aria-label={t("Dispatcher conversation")}>
-      {chat.turns.map((turn, index) => <article key={`${index}:${turn.ts}`} className={`home-turn is-${turn.role}`}><span className="home-turn-role">{turn.role === "user" ? t("You") : t("Dispatcher")}</span><Markdown>{turnText(turn)}</Markdown></article>)}
+    <div className="home-transcript-container">
+      <div ref={transcript} className="home-transcript" onLoadCapture={() => { if (follows.current) toBottom(); }} onScroll={(event) => {
+        const element = event.currentTarget;
+        if (!shown || element.clientHeight === 0) return;
+        const ownScroll = programmatic.current === element.scrollTop;
+        programmatic.current = null;
+        if (ownScroll) return;
+        follows.current = element.scrollHeight - element.scrollTop - element.clientHeight < 48;
+        setAway(!follows.current);
+      }} role="log" aria-label={t("Dispatcher conversation")}>
+        <div ref={content}>
+          {chat.turns.map((turn, index) => <article key={`${index}:${turn.ts}`} className={`home-turn is-${turn.role}`}><span className="home-turn-role">{turn.role === "user" ? t("You") : t("Dispatcher")}</span><Markdown>{turnText(turn)}</Markdown></article>)}
+        </div>
+      </div>
+      {away && chat.turns.length > 0 && <button type="button" className="btn home-jump-latest" aria-label={t("Jump to latest")} onClick={() => { follows.current = true; setAway(false); toBottom(); }}><ArrowDown aria-hidden="true" />{t("Jump to latest")}</button>}
     </div>
     {chat.error && <p className="home-chat-notice" role="alert">{chat.error}</p>}
     {chat.sent && <p className="home-chat-notice" role="status">{t("Message queued")}</p>}

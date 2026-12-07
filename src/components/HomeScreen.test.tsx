@@ -50,7 +50,7 @@ describe("Home chat through a mocked socket", () => {
   it("attaches without resizing, queues a composer payload, and releases the lease on unmount", async () => {
     const page = setup(), socket = fakeSocket();
     let chat!: ReturnType<typeof useHomeChat>;
-    function Harness() { chat = useHomeChat(socket, "fake-send:p1", "epoch", true, "idle"); return createElement(HomeChat, { dispatcher: info, paneId: "fake-send:p1", chat, inputRef: useRef(null), onChoose() {} }); }
+    function Harness() { chat = useHomeChat(socket, "fake-send:p1", "epoch", true, "idle"); return createElement(HomeChat, { shown: true, dispatcher: info, paneId: "fake-send:p1", chat, inputRef: useRef(null), onChoose() {} }); }
     await page.render(createElement(SettingsProvider, { children: createElement(Harness) }));
     expect(socket.attach).toHaveBeenCalledWith("fake-send:p1", 80, 24, true);
     expect(socket.watchConversation).toHaveBeenCalledWith("fake-send:p1", true);
@@ -69,7 +69,7 @@ describe("Home chat through a mocked socket", () => {
     const page = setup(), socket = fakeSocket();
     socket.submit.mockImplementation(async () => ({ ok: false, code: "refused", message: "fixture" }));
     let chat!: ReturnType<typeof useHomeChat>;
-    function Harness() { chat = useHomeChat(socket, "fake-refused:p1", "epoch", true, "idle"); return createElement(HomeChat, { dispatcher: info, paneId: "fake-refused:p1", chat, inputRef: useRef(null), onChoose() {} }); }
+    function Harness() { chat = useHomeChat(socket, "fake-refused:p1", "epoch", true, "idle"); return createElement(HomeChat, { shown: true, dispatcher: info, paneId: "fake-refused:p1", chat, inputRef: useRef(null), onChoose() {} }); }
     const view = () => createElement(SettingsProvider, { children: createElement(Harness) });
     await page.render(view());
     await page.type(page.one("textarea"), "keep this");
@@ -265,7 +265,7 @@ describe("Home image attachments", () => {
     const page = setup(), socket = fakeSocket();
     const upload = spyOn(api, "uploadPaneImage").mockImplementation(async (_pane, file) => `/fake/${(file as File).name}`);
     let chat!: ReturnType<typeof useHomeChat>;
-    function Harness({ pane }: { pane: string }) { chat = useHomeChat(socket, pane, "epoch", true, "idle"); return createElement(HomeChat, { dispatcher: info, paneId: pane, chat, inputRef: useRef(null), onChoose() {} }); }
+    function Harness({ pane }: { pane: string }) { chat = useHomeChat(socket, pane, "epoch", true, "idle"); return createElement(HomeChat, { shown: true, dispatcher: info, paneId: pane, chat, inputRef: useRef(null), onChoose() {} }); }
     const view = (pane: string) => createElement(SettingsProvider, { children: createElement(Harness, { pane }) });
     await page.render(view(pane));
     return { page, socket, upload, chat: () => chat, view };

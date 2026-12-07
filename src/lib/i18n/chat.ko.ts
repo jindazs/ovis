@@ -94,7 +94,6 @@ export const CHAT_KO: Record<string, string> = {
   "The PC isn't responding": "PC가 응답하지 않습니다",
   "Couldn't load the conversation": "대화를 불러오지 못했습니다",
   "Couldn't load the terminal output": "터미널 출력을 불러오지 못했습니다",
-  "Jump to latest": "최신 메시지로 이동",
   "Open image": "이미지 열기",
   "Pictures from this work": "이 작업에서 나온 이미지",
   "All {count} pictures": "이미지 {count}개 모두 보기",
