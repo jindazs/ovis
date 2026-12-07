@@ -3,6 +3,13 @@
  * Register and fixed terms follow ../i18n.zh.ts; a key another feature also uses goes there.
  */
 export const KANBAN_ZH: Record<string, string> = {
+  "Usage": "用量",
+  "expires unknown": "到期时间未知",
+  "expires {date}": "到期时间 {date}",
+  "Reset credits: {n} available · {expiry}": "重置次数：{n} 次可用 · {expiry}",
+  "Reset credits: none": "重置次数：无",
+  "Reset credits: unknown": "重置次数：未知",
+
   "Parking lot": "停车场",
   "In progress": "进行中",
   "Closed": "已关闭",

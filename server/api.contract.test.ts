@@ -400,6 +400,38 @@ describe("native tool call id and state on GET /api/pane/conversation", () => {
 });
 
 describe("usage API", () => {
+  it("returns Codex reset credits without exposing its token", async () => {
+    const usageState = mkdtempSync(join(tmpdir(), "herdr-codex-contract-"));
+    const token = "codex-contract-secret";
+    mkdirSync(join(usageState, ".codex"));
+    writeFileSync(join(usageState, ".codex", "auth.json"), JSON.stringify({ tokens: { access_token: token, account_id: "account" } }));
+    const urls: string[] = [];
+    const usage = new UsageService({
+      home: usageState, env: {}, platform: "linux", now: () => Date.parse("2026-10-06T00:00:00Z"),
+      keychain: async () => ({ status: "missing" }), run: async () => null,
+      fetch: async (url, init) => {
+        urls.push(url);
+        expect(new Headers(init.headers).get("authorization")).toBe(`Bearer ${token}`);
+        return Response.json(url.endsWith("/usage") ? {
+          rate_limit_reset_credits: { available_count: "1" }, rate_limit: { primary_window: { used_percent: 12 } },
+        } : { credits: [{ reset_type: "weekly", title: "Referral", status: "available", expires_at: "2026-11-01T00:00:00Z" }] });
+      },
+    }, USAGE_PROVIDERS.filter((provider) => provider.id === "codex"));
+    const app = createServer({ port: 0, stateDir: usageState, usage });
+    try {
+      const response = await fetch(`http://localhost:${app.port}/api/usage`);
+      expect(response.status).toBe(200);
+      const body = await response.text();
+      expect(body).not.toContain(token);
+      expect(body).not.toContain(usageState);
+      expect((JSON.parse(body) as UsageReport).providers).toMatchObject([{
+        id: "codex", problem: null, windows: [{ used_percent: 12 }],
+        resets: { available: 1, credits: [{ type: "weekly", title: "Referral", status: "available", expires_at: "2026-11-01T00:00:00.000Z" }] },
+      }]);
+      expect(urls).toEqual(["https://chatgpt.com/backend-api/wham/usage", "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"]);
+    } finally { app.stop(); rmSync(usageState, { recursive: true, force: true }); }
+  });
+
   it("returns OpenCode Go windows without exposing its credential", async () => {
     const usageState = mkdtempSync(join(tmpdir(), "herdr-opencode-contract-"));
     const token = "oc_sk_contract_only";

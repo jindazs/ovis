@@ -1,9 +1,11 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { KanbanCard, KanbanDashboardEntry, KanbanProjectStatus } from "../../shared/kanban.ts";
+import * as usageLib from "../lib/usage.ts";
+import type { ProviderUsage } from "../../shared/protocol.ts";
 import type { SessionSnapshot } from "../../shared/protocol.ts";
-import { SettingsProvider } from "../lib/settings.ts";
+import { SettingsProvider, type Settings } from "../lib/settings.ts";
 import { KanbanDashboard } from "./KanbanDashboard.tsx";
 
 const entry = (patch: Partial<KanbanDashboardEntry> = {}): KanbanDashboardEntry => ({
@@ -13,9 +15,9 @@ const entry = (patch: Partial<KanbanDashboardEntry> = {}): KanbanDashboardEntry 
   git: { commits: 3, dirty: true, last_commit_subject: "Build dashboard", last_commit_at: 1000 },
   started_at: 0, elapsed_ms: 45 * 60_000, updated_at: 0, ...patch,
 });
-const render = (entries: KanbanDashboardEntry[], snapshot: SessionSnapshot | null = { panes: [{ pane_id: "p" }] } as SessionSnapshot, projects: KanbanProjectStatus[] = [], view: string | null = "work") => {
+const render = (entries: KanbanDashboardEntry[], snapshot: SessionSnapshot | null = { panes: [{ pane_id: "p" }] } as SessionSnapshot, projects: KanbanProjectStatus[] = [], view: string | null = "work", settings?: Partial<Settings>) => {
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
-  Object.defineProperty(globalThis, "window", { configurable: true, value: { localStorage: { getItem: (key: string) => key === "ovis:kanban-dashboard-view" ? view : null } } });
+  Object.defineProperty(globalThis, "window", { configurable: true, value: { localStorage: { getItem: (key: string) => key === "ovis:kanban-dashboard-view" ? view : key === "ovis:settings" && settings ? JSON.stringify(settings) : null } } });
   const saved = Object.getOwnPropertyDescriptor(navigator, "languages");
   Object.defineProperty(navigator, "languages", { configurable: true, value: ["en"] });
   try { return renderToStaticMarkup(createElement(SettingsProvider, { children: createElement(KanbanDashboard, { dashboard: { entries, generated_at: Date.now(), projects, client_local: false, config_error: null }, error: null, projects: [], snapshot, onOpenPane: () => {} }) })); }
@@ -137,4 +139,38 @@ it("shows open-card badges and panel accents only in Projects, keeping Work unch
   const closed = render([entry({ state: "closed" })], null, [project], "projects");
   expect(closed).toContain("No projects with open cards");
   expect(closed).toContain('class="kanban-idle-projects" open=""');
+});
+
+it("shows Codex reset counts, none and unknown, but Claude always unknown in both views", () => {
+  const account: ProviderUsage = { id: "codex", key: "codex", account: "me@example.com", plan: null, windows: [{ kind: "session", scope: null, used_percent: 12, resets_at: null, starts_at: null }], problem: null, checked_at: null };
+  const spy = spyOn(usageLib, "useUsage");
+  try {
+    for (const view of ["work", "projects"]) {
+      for (const resets of [undefined, null, { available: 0, credits: [] }, { available: 2, credits: [] }, { available: 2, credits: [{ type: "weekly", title: "Referral", status: "available", expires_at: "2026-12-10T00:00:00.000Z" }] }]) {
+        spy.mockReturnValue({ report: { providers: [{ ...account, resets }, { ...account, id: "claude", key: "claude", resets }] }, loading: false, refresh() {} });
+        const html = render([], null, [], view, { showUsage: true });
+        expect(html).toContain('aria-label="Usage"');
+        expect(html).toContain("Codex · me@example.com");
+        expect(html).toContain("Claude · me@example.com");
+        expect(html).toContain("Reset credits: unknown");
+        expect(html).toContain("Session · 12%");
+        if (resets?.available === 0) expect(html).toContain("Reset credits: none");
+        else if (resets?.available === 2) {
+          const expiry = resets.credits[0]?.expires_at;
+          expect(html).toContain(`Reset credits: 2 available · expires ${expiry ? new Date(expiry).toLocaleString() : "unknown"}`);
+          if (expiry) expect(html).toContain(`Referral · weekly · expires ${new Date(expiry).toLocaleString()}`);
+        } else expect(html.match(/Reset credits: unknown/g)).toHaveLength(2);
+      }
+    }
+    spy.mockReturnValue({ report: { providers: [account, { ...account, id: "claude", key: "claude" }] }, loading: false, refresh() {} });
+    expect(render([], null, [], "projects", { showUsage: false })).not.toContain('aria-label="Usage"');
+    expect(render([], null, [], "projects", { showUsage: true, usageHidden: ["codex", "claude"] })).not.toContain('aria-label="Usage"');
+    const ordered = render([], null, [], "projects", { showUsage: true, usageOrder: ["claude", "codex"] });
+    expect(ordered.indexOf("Claude ·")).toBeLessThan(ordered.indexOf("Codex ·"));
+    const hidden = render([], null, [], "projects", { showUsage: true, usageHidden: ["codex"] });
+    expect(hidden).toContain("Claude ·");
+    expect(hidden).not.toContain("Codex ·");
+    spy.mockReturnValue({ report: { providers: [{ ...account, id: "cursor" }] }, loading: false, refresh() {} });
+    expect(render([], null, [], "projects", { showUsage: true })).not.toContain('aria-label="Usage"');
+  } finally { spy.mockRestore(); }
 });

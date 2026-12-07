@@ -392,3 +392,5 @@ li.kanban-active-row + li.kanban-active-row, li.kanban-idle-row + li.kanban-idle
 
 .kanban-active-projects > .kanban-column-title { display: block; }
 .kanban-active-rows { min-width: 0; }
+
+.kanban-usage-account { display: grid; gap: var(--space-1); padding: var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-md); font-size: var(--fs-sm); overflow-wrap: anywhere; }

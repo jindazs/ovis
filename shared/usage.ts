@@ -22,6 +22,19 @@ export interface UsageWindow {
  */
 export type UsageProblem = "expired" | "rate_limited" | "failed" | "locked";
 
+export interface UsageResetCredit {
+  readonly type: string | null;
+  readonly title: string | null;
+  readonly status: string | null;
+  /** ISO 8601 */
+  readonly expires_at: string | null;
+}
+
+export interface UsageResets {
+  readonly available: number | null;
+  readonly credits: readonly UsageResetCredit[];
+}
+
 export interface ProviderUsage {
   readonly id: UsageProviderId;
   /**
@@ -36,6 +49,8 @@ export interface ProviderUsage {
   readonly plan: string | null;
   /** the last numbers read; kept through a later failure, which `problem` then names */
   readonly windows: readonly UsageWindow[];
+  /** Codex only: absent/null means unknown; available 0 means none. */
+  readonly resets?: UsageResets | null;
   readonly problem: UsageProblem | null;
   /** ISO 8601 time `windows` were read; null when they never were */
   readonly checked_at: string | null;

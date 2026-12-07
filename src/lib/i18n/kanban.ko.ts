@@ -3,6 +3,13 @@
  * Register and fixed terms follow ../i18n.ko.ts; a key another feature also uses goes there.
  */
 export const KANBAN_KO: Record<string, string> = {
+  "Usage": "사용량",
+  "expires unknown": "만료일 알 수 없음",
+  "expires {date}": "만료 {date}",
+  "Reset credits: {n} available · {expiry}": "리셋권: {n}개 사용 가능 · {expiry}",
+  "Reset credits: none": "리셋권: 없음",
+  "Reset credits: unknown": "리셋권: 알 수 없음",
+
   "Parking lot": "보관함",
   "In progress": "진행 중",
   "Closed": "닫힘",

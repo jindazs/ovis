@@ -44,6 +44,20 @@ export function statusWindows(usage: ProviderUsage): UsageWindow[] {
     .filter((window): window is UsageWindow => window !== undefined);
 }
 
+/** Used, consumed, redeemed or expired credits cannot supply the next expiry; other statuses stay eligible. */
+export function resetCreditsSummary(usage: ProviderUsage): { state: "unknown" } | { state: "none" } | { state: "some"; count: number; earliest: string | null } {
+  const resets = usage.id === "codex" ? usage.resets : null;
+  const count = resets?.available;
+  if (count == null || !Number.isSafeInteger(count) || count < 0) return { state: "unknown" };
+  if (count === 0) return { state: "none" };
+  const expiries = (resets?.credits ?? [])
+    .filter((credit) => !/^(used|consumed|redeemed|expired)$/i.test(credit.status?.trim() ?? ""))
+    .map((credit) => credit.expires_at)
+    .filter((expiry): expiry is string => expiry !== null && Number.isFinite(Date.parse(expiry)))
+    .sort((a, b) => Date.parse(a) - Date.parse(b));
+  return { state: "some", count, earliest: expiries[0] ?? null };
+}
+
 /** The limit closest to running out: what a chip shows when the plan has no limit of the chosen kind. */
 export function tightestWindow(usage: ProviderUsage): UsageWindow | null {
   return usage.windows.reduce<UsageWindow | null>((tightest, window) => tightest === null || window.used_percent > tightest.used_percent ? window : tightest, null);

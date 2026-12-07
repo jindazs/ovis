@@ -3,6 +3,13 @@
  * Register and fixed terms follow ../i18n.ja.ts; a key another feature also uses goes there.
  */
 export const KANBAN_JA: Record<string, string> = {
+  "Usage": "使用量",
+  "expires unknown": "期限 不明",
+  "expires {date}": "期限 {date}",
+  "Reset credits: {n} available · {expiry}": "リセット権: あり({n}回) · {expiry}",
+  "Reset credits: none": "リセット権: なし",
+  "Reset credits: unknown": "リセット権: 不明",
+
   "Parking lot": "パーキングロット",
   "In progress": "作業中",
   "Closed": "クローズ済み",

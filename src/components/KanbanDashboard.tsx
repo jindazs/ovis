@@ -6,6 +6,8 @@ import type { SessionSnapshot } from "../../shared/protocol.ts";
 import { useT } from "../lib/i18n.ts";
 import { agentLabel } from "../lib/kanban.ts";
 import { DASHBOARD_GROUPS, entryProject, filterByOrigin, formatElapsed, groupEntries, progressSummary, titleWithoutProject, splitProjects, serviceTally, projectOpenLink, projectSummary, type ActiveProject, type ActiveRow, type DashboardGroup } from "../lib/kanbanDashboard.ts";
+import { useSettings } from "../lib/settings.ts";
+import { formatPercent, formatResetIn, orderProviders, resetCreditsSummary, statusWindows, usageName, useUsage, windowLabel } from "../lib/usage.ts";
 
 const GROUP_LABEL: Record<DashboardGroup, string> = {
   attention: "Needs attention",
@@ -58,6 +60,7 @@ export function KanbanDashboard({ dashboard, error, snapshot, projects, onOpenPa
   const groups = groupEntries(filtered.entries, now);
   return (
     <div className="kanban-dashboard">
+      <DashboardUsage />
       <div className="kanban-tabs kanban-view-switch">
         {(["projects", "work"] as const).map((value) => <button key={value} type="button" className={`kanban-tab${view === value ? " is-selected" : ""}`} aria-pressed={view === value} onClick={() => {
           setView(value);
@@ -103,6 +106,34 @@ export function KanbanDashboard({ dashboard, error, snapshot, projects, onOpenPa
       </>}
     </div>
   );
+}
+
+/** Codex's usage overview, kept read-only beside the dashboard's work states. */
+function DashboardUsage() {
+  const t = useT();
+  const { settings } = useSettings();
+  const { report } = useUsage(settings.showUsage);
+  const shown = orderProviders(report?.providers ?? [], settings.usageOrder)
+    .filter((usage) => (usage.id === "claude" || usage.id === "codex") && !settings.usageHidden.includes(usage.key));
+  if (!settings.showUsage || shown.length === 0) return null;
+  return <section className="kanban-usage" aria-label={t("Usage")}>
+    <h3 className="kanban-column-title">{t("Usage")}</h3>
+    <div className="kanban-project-grid">{shown.map((usage) => {
+      const summary = resetCreditsSummary(usage);
+      const expiry = (value: string | null) => value === null ? t("expires unknown") : t("expires {date}", { date: new Date(value).toLocaleString() });
+      const title = usage.id === "codex" ? usage.resets?.credits.map((credit) => `${[credit.title, credit.type].filter(Boolean).join(" · ")} · ${expiry(credit.expires_at)}`).join("\n") : undefined;
+      return <div key={usage.key} className="kanban-usage-account">
+        <strong>{usageName(usage)}</strong>
+        {statusWindows(usage).map((window) => {
+          const reset = formatResetIn(window.resets_at, Date.now());
+          return <div key={window.kind} className="kanban-card-meta">{windowLabel(window)} · {formatPercent(window.used_percent)}{reset && ` · ${t("Resets in {time}", { time: reset })}`}</div>;
+        })}
+        <div title={title}>{summary.state === "some"
+          ? t("Reset credits: {n} available · {expiry}", { n: summary.count, expiry: expiry(summary.earliest) })
+          : summary.state === "none" ? t("Reset credits: none") : t("Reset credits: unknown")}</div>
+      </div>;
+    })}</div>
+  </section>;
 }
 
 type RowProps = Pick<Props, "projects" | "snapshot" | "onOpenPane">;

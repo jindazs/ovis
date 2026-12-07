@@ -52,6 +52,7 @@ function write(path: string, value: unknown) {
   writeFileSync(path, typeof value === "string" ? value : JSON.stringify(value));
 }
 
+const CODEX_RESETS = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
 const CODEX_USAGE = "https://chatgpt.com/backend-api/wham/usage";
 
 function signInCodex(exp = NOW / 1000 + HOUR / 1000, dir = ".codex", user = "user-1", email = "me@example.com") {
@@ -99,7 +100,7 @@ describe("providers", () => {
     replies.set(CODEX_USAGE, codexReply());
     const report = await new UsageService(context(), only("codex")).report();
     expect(report.providers).toEqual([{
-      id: "codex", key: "codex:user-1__acct-1", account: "me@example.com", plan: "pro", problem: null, checked_at: new Date(NOW).toISOString(),
+      id: "codex", key: "codex:user-1__acct-1", account: "me@example.com", plan: "pro", resets: null, problem: null, checked_at: new Date(NOW).toISOString(),
       windows: [
         { kind: "session", scope: null, used_percent: 12, resets_at: new Date(NOW + HOUR).toISOString(), starts_at: new Date(NOW - 4 * HOUR).toISOString() },
         { kind: "week", scope: null, used_percent: 77, resets_at: new Date(NOW + 2 * HOUR).toISOString(), starts_at: new Date(NOW + 2 * HOUR - 7 * 24 * HOUR).toISOString() },
@@ -108,6 +109,66 @@ describe("providers", () => {
     const headers = requests[0]!.init.headers as Record<string, string>;
     expect(headers["authorization"]).toStartWith("Bearer ");
     expect(headers["chatgpt-account-id"]).toBe("acct-1");
+  });
+
+  it("reads banked Codex resets with the usage headers and preserves them on later failures", async () => {
+    signInCodex();
+    replies.set(CODEX_USAGE, { body: { ...codexReply().body as object, rate_limit_reset_credits: { available_count: "2" } } });
+    replies.set(CODEX_RESETS, { body: { available_count: 99, credits: [
+      { reset_type: "weekly", title: "Referral", status: "available", expires_at: "2026-10-10T00:00:00Z" },
+      { reset_type: "weekly", expires_at: null },
+    ] } });
+    const service = new UsageService(context(), only("codex"));
+    const first = (await service.report()).providers[0]!;
+    expect(first.resets).toEqual({ available: 2, credits: [
+      { type: "weekly", title: "Referral", status: "available", expires_at: "2026-10-10T00:00:00.000Z" },
+      { type: "weekly", title: null, status: null, expires_at: null },
+    ] });
+    expect(requests.map((request) => request.url)).toEqual([CODEX_USAGE, CODEX_RESETS]);
+    expect(requests[1]!.init.headers).toEqual(requests[0]!.init.headers);
+    expect(first.windows).toHaveLength(2);
+    now += FRESH_MS;
+    replies.set(CODEX_USAGE, { status: 401 });
+    expect((await service.report()).providers[0]).toEqual({ ...first, problem: "expired" });
+  });
+
+  it.each([undefined, null, {}, { available_count: "x" }, { available_count: {} }, { available_count: -1 }, { available_count: 1.5 }, { available_count: null }])("leaves malformed or missing reset counts unknown: %j", async (field) => {
+    signInCodex();
+    replies.set(CODEX_USAGE, { body: { ...codexReply().body as object, rate_limit_reset_credits: field } });
+    const [usage] = (await new UsageService(context(), only("codex")).report()).providers;
+    expect(usage!.resets).toBeNull();
+    expect(usage!.windows).toHaveLength(2);
+    expect(requests.map((request) => request.url)).toEqual([CODEX_USAGE]);
+  });
+
+  it("does not fetch reset details when none are available", async () => {
+    signInCodex();
+    replies.set(CODEX_USAGE, { body: { ...codexReply().body as object, rate_limit_reset_credits: { available_count: 0 } } });
+    expect((await new UsageService(context(), only("codex")).report()).providers[0]!.resets).toEqual({ available: 0, credits: [] });
+    expect(requests.map((request) => request.url)).toEqual([CODEX_USAGE]);
+  });
+
+  it.each(["500", "429", "401", "timeout", "json", "shape", "expiry"])("keeps counts and windows after reset detail failure: %s", async (failure) => {
+    signInCodex();
+    replies.set(CODEX_USAGE, { body: { ...codexReply().body as object, rate_limit_reset_credits: { available_count: 1 } } });
+    const ctx = context();
+    const service = new UsageService({ ...ctx, fetch: async (url, init) => {
+      if (url !== CODEX_RESETS) return ctx.fetch(url, init);
+      requests.push({ url, init });
+      if (failure === "timeout") throw new DOMException("Timed out", "TimeoutError");
+      if (failure === "json") return new Response("{");
+      if (failure === "shape") return Response.json({ credits: {} });
+      if (failure === "expiry") return Response.json({ credits: [{ expires_at: 1e100 }] });
+      return new Response("", { status: Number(failure), headers: { "retry-after": "3600" } });
+    } }, only("codex"));
+    for (let pass = 0; pass < 2; pass++) {
+      const [usage] = (await service.report(true)).providers;
+      expect(usage!.resets).toEqual({ available: 1, credits: [] });
+      expect(usage!.problem).toBeNull();
+      expect(usage!.windows).toHaveLength(2);
+      now += MIN_REFRESH_MS;
+    }
+    expect(requests.filter((request) => request.url === CODEX_USAGE)).toHaveLength(2);
   });
 
   it("prefers the Claude keychain item on macOS and reads the scoped weekly limits", async () => {
@@ -122,6 +183,8 @@ describe("providers", () => {
     const [usage] = (await new UsageService(context("darwin"), only("claude")).report()).providers;
     expect((requests[0]!.init.headers as Record<string, string>)["authorization"]).toBe("Bearer k");
     expect(usage!.plan).toBe("max");
+    expect(usage).not.toHaveProperty("resets");
+    expect(requests).toHaveLength(1);
     expect(usage!.windows).toEqual([
       { kind: "session", scope: null, used_percent: 42, resets_at: "2026-09-29T14:00:00.000Z", starts_at: "2026-09-29T09:00:00.000Z" },
       { kind: "week", scope: null, used_percent: 63.4, resets_at: "2026-10-03T00:00:00.000Z", starts_at: "2026-09-26T00:00:00.000Z" },

@@ -20,7 +20,7 @@ it("switches to Work, remembers the choice, and tolerates unavailable storage", 
       addEventListener() {}, removeEventListener() {},
       matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
     },
-    document: { documentElement: { dataset: {}, style: { setProperty() {}, removeProperty() {} } }, querySelector: () => null },
+    document: { addEventListener() {}, removeEventListener() {}, documentElement: { dataset: {}, style: { setProperty() {}, removeProperty() {} } }, querySelector: () => null },
     getComputedStyle: () => ({ getPropertyValue: () => "" }),
   };
   let renderer: ReactTestRenderer | undefined;

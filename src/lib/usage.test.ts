@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { ProviderUsage, UsageWindow } from "../../shared/protocol.ts";
-import { composerUsage, formatPercent, formatResetIn, glanceWindow, meterPercent, meterText, moveInOrder, orderProviders, providerForAgent, statusWindows, tightestWindow, usageName, windowLabel } from "./usage.ts";
+import { composerUsage, formatPercent, formatResetIn, glanceWindow, meterPercent, meterText, moveInOrder, orderProviders, providerForAgent, resetCreditsSummary, statusWindows, tightestWindow, usageName, windowLabel } from "./usage.ts";
 
 const NOW = Date.parse("2026-09-29T12:00:00Z");
 const window = (used_percent: number, kind: UsageWindow["kind"] = "week", scope: string | null = null): UsageWindow => ({ kind, scope, used_percent, resets_at: null, starts_at: null });
@@ -88,5 +88,28 @@ describe("usage meters", () => {
     expect(windowLabel(window(1, "week", "Sonnet"))).toBe("Weekly · Sonnet");
     expect(windowLabel(window(1, "month", "Premium"))).toBe("Monthly · Premium");
     expect(windowLabel(window(1, "month", "Cursor models"))).toBe("Monthly · Cursor models");
+  });
+});
+
+
+describe("reset credits", () => {
+  const codex = provider("codex", []);
+  it("keeps missing and null counts unknown and zero distinct", () => {
+    expect(resetCreditsSummary(codex)).toEqual({ state: "unknown" });
+    expect(resetCreditsSummary({ ...codex, resets: null })).toEqual({ state: "unknown" });
+    expect(resetCreditsSummary({ ...codex, resets: { available: null, credits: [] } })).toEqual({ state: "unknown" });
+    expect(resetCreditsSummary({ ...codex, resets: { available: 0, credits: [] } })).toEqual({ state: "none" });
+    expect(resetCreditsSummary({ ...codex, resets: { available: 2, credits: [] } })).toEqual({ state: "some", count: 2, earliest: null });
+  });
+  it("takes the soonest eligible expiry without changing the reported count", () => {
+    const credits = [
+      { type: null, title: null, status: null, expires_at: null },
+      { type: "weekly", title: "Referral", status: "available", expires_at: "2026-12-10T00:00:00Z" },
+      ...["used", "expired", "CONSUMED", "redeemed"].map((status) => ({ type: null, title: null, status, expires_at: "2026-01-01T00:00:00Z" })),
+      { type: null, title: null, status: "new-status", expires_at: "2026-12-09T01:00:00+02:00" },
+    ];
+    const resets = { available: 7, credits };
+    expect(resetCreditsSummary({ ...codex, resets })).toEqual({ state: "some", count: 7, earliest: "2026-12-09T01:00:00+02:00" });
+    expect(resetCreditsSummary({ ...provider("claude", []), resets })).toEqual({ state: "unknown" });
   });
 });

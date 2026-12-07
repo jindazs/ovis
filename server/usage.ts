@@ -21,7 +21,7 @@ import { closeSync, mkdtempSync, openSync, readdirSync, readSync, rmSync, writeF
 import { open, type FileHandle } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ProviderUsage, UsageProblem, UsageProviderId, UsageReport, UsageWindow } from "../shared/protocol.ts";
+import type { ProviderUsage, UsageProblem, UsageProviderId, UsageReport, UsageResets, UsageWindow } from "../shared/protocol.ts";
 import { jsonResponse } from "./http.ts";
 import { opencodeDatabasePath } from "./opencode.ts";
 
@@ -82,6 +82,7 @@ type Found = { source: string } & (SignIn | { locked: true; account?: Account | 
 interface Reading {
   plan: string | null;
   windows: UsageWindow[];
+  resets?: UsageResets | null;
   /** whose numbers these are, when the answer says and the sign-in did not */
   account?: Account | null;
 }
@@ -356,6 +357,28 @@ function codexWindow(value: unknown, now: number): UsageWindow | null {
   return { kind: kindOf(seconds, "session"), scope: null, used_percent: percent(used), resets_at: resetsAt, starts_at: startOf(resetsAt, seconds) };
 }
 
+function codexHeaders(signIn: SignIn): Record<string, string> {
+  return {
+    authorization: `Bearer ${signIn.token}`, accept: "application/json", "user-agent": USER_AGENT,
+    ...(signIn.chatgptAccount ? { "chatgpt-account-id": signIn.chatgptAccount } : {}),
+  };
+}
+
+async function codexResets(ctx: UsageContext, body: Json, headers: Record<string, string>): Promise<UsageResets | null> {
+  const count = number(record(body["rate_limit_reset_credits"])["available_count"]);
+  if (count === null || !Number.isSafeInteger(count) || count < 0) return null;
+  if (count === 0) return { available: 0, credits: [] };
+  try {
+    const details = await requestJson(ctx, "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits", { headers });
+    const credits = details["credits"];
+    if (!Array.isArray(credits)) return { available: count, credits: [] };
+    return { available: count, credits: credits.map((value) => {
+      const credit = record(value);
+      return { type: text(credit["reset_type"]), title: text(credit["title"]), status: text(credit["status"]), expires_at: isoTime(credit["expires_at"]) };
+    }) };
+  } catch { return { available: count, credits: [] }; }
+}
+
 const codex: UsageProvider = {
   id: "codex",
   async signIns(ctx) {
@@ -369,17 +392,13 @@ const codex: UsageProvider = {
     return found.length ? found : keychainFound(await fromKeychain(ctx, "Codex Auth", [undefined], codexSignIn), "keychain");
   },
   async read(ctx, signIn) {
-    const body = await requestJson(ctx, "https://chatgpt.com/backend-api/wham/usage", {
-      headers: {
-        authorization: `Bearer ${signIn.token}`, accept: "application/json", "user-agent": USER_AGENT,
-        ...(signIn.chatgptAccount ? { "chatgpt-account-id": signIn.chatgptAccount } : {}),
-      },
-    });
+    const headers = codexHeaders(signIn);
+    const body = await requestJson(ctx, "https://chatgpt.com/backend-api/wham/usage", { headers });
     const limits = record(body["rate_limit"]);
     const now = ctx.now();
     const windows = [codexWindow(limits["primary_window"], now), codexWindow(limits["secondary_window"], now)]
       .filter((window): window is UsageWindow => window !== null);
-    return { plan: text(body["plan_type"]), windows };
+    return { plan: text(body["plan_type"]), windows, resets: await codexResets(ctx, body, headers) };
   },
 };
 
@@ -1010,7 +1029,7 @@ export class UsageService {
     const kept = previous !== null && (!found.account || previous.key === identity(null).key) ? previous : null;
     const keep = (problem: UsageProblem, plan: string | null, wait: number) => settle({
       id: provider.id, ...(kept ? { key: kept.key, account: kept.account } : identity(null)),
-      plan: kept?.plan ?? plan, windows: kept?.windows ?? [], problem, checked_at: kept?.checked_at ?? null,
+      plan: kept?.plan ?? plan, windows: kept?.windows ?? [], ...(kept?.resets !== undefined ? { resets: kept.resets } : {}), problem, checked_at: kept?.checked_at ?? null,
     }, wait);
     if ("locked" in found) return keep("locked", null, FRESH_MS);
     const signIn: SignIn = found;
@@ -1024,7 +1043,7 @@ export class UsageService {
       const reading = await provider.read(this.ctx, signIn);
       if (reading === null) return settle(null, FRESH_MS);
       return settle({
-        id: provider.id, ...identity(reading.account), plan: reading.plan ?? signIn.plan ?? null, windows: reading.windows, problem: null, checked_at: new Date(now).toISOString(),
+        id: provider.id, ...identity(reading.account), plan: reading.plan ?? signIn.plan ?? null, windows: reading.windows, ...(reading.resets !== undefined ? { resets: reading.resets } : {}), problem: null, checked_at: new Date(now).toISOString(),
       }, FRESH_MS);
     } catch (error) {
       if (error instanceof UsageHttpError && (error.status === 401 || error.status === 403)) return keep("expired", signIn.plan ?? null, RETRY_MS);

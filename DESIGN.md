@@ -2992,3 +2992,5 @@ Tailscale HTTPS proxy for a loopback ui_url, then local-only. A remote browser g
 button when the URL only works on this PC. Nothing is newly exposed: dev servers may have no auth,
 Tailscale Serve is the user's decision, and all discovery is read-only. Ovis never executes a
 service command or adds a proxy.
+
+The dashboard's read-only Usage section follows [Codex's usage overview](https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan), keeping plan windows beside [banked reset](https://help.openai.com/en/articles/20001498) counts and expiry. It respects account order and visibility in both dashboard views; Claude reset credits remain unknown. No reset redemption action is exposed.
