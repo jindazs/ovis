@@ -6,6 +6,7 @@ import * as api from "../lib/api.ts";
 import * as usage from "../lib/usage.ts";
 import { openPage, type Page } from "../lib/page.fixture.ts";
 import { SettingsProvider } from "../lib/settings.ts";
+import { MAX_COMPOSER_CHARS } from "../lib/compose.ts";
 import { useHomeChat, type HomeSocket } from "../lib/useHomeChat.ts";
 import { HomeChat } from "./HomeChat.tsx";
 import { HomeScreen } from "./HomeScreen.tsx";
@@ -134,10 +135,15 @@ describe("Home screen", () => {
     const request = "RawPrep のカード 6af8bb06 をマージしてよいですか";
     const read = spyOn(api, "fetchPaneConversation").mockResolvedValue(conversation(`Ready\n【承認依頼】${request}？`));
     await page.render(createElement(SettingsProvider, { children: createElement(HomeScreen, { socket, snapshot: null, onBoard() {}, onOpenPane() {} }) }));
+    spyOn(api, "uploadPaneImage").mockResolvedValue("/fake/approval.png");
+    const paste = new page.window.Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(paste, "clipboardData", { value: { files: [new File(["fixture"], "approval.png", { type: "image/png" })] } });
+    await act(async () => { page.one("textarea").dispatchEvent(paste as unknown as Event); });
     expect(page.one(".home-chat .home-approval-request").textContent).toBe(request);
     expect([...page.container.querySelectorAll(".home-chat .home-approval-actions button")].map((item) => item.textContent)).toEqual(["Approve", "Hold"]);
     await act(async () => { page.one<HTMLButtonElement>(".home-chat .home-approval-actions button:first-of-type").click(); });
     expect(socket.submit.mock.calls.at(-1)?.slice(0, 2)).toEqual(["fake-home:p1", `I approve (${request})`]);
+    expect(page.container.querySelectorAll(".home-attachment")).toHaveLength(1);
     expect(page.container.querySelector(".home-chat .home-approval-actions")).toBeNull();
     await act(async () => { socket.event({ type: "conversation-changed", pane_id: "fake-home:p1", signature: "same" }); });
     expect(page.container.querySelector(".home-chat .home-approval-actions")).toBeNull();
@@ -146,6 +152,8 @@ describe("Home screen", () => {
     expect(page.one(".home-chat .home-approval-request").textContent).toBe("Next request");
     await act(async () => { page.one<HTMLButtonElement>(".home-chat .home-approval-actions button:last-child").click(); });
     expect(socket.submit.mock.calls.at(-1)?.slice(0, 2)).toEqual(["fake-home:p1", "Please hold (Next request)"]);
+    expect(page.container.querySelectorAll(".home-attachment")).toHaveLength(1);
+    await act(async () => { page.one<HTMLButtonElement>('[aria-label="Remove approval.png"]').click(); });
     expect(page.container.querySelector(".home-chat .home-approval-actions")).toBeNull();
   });
   it("shows no chat approval actions for an ordinary approval summary", async () => {
@@ -223,5 +231,130 @@ describe("Home screen", () => {
     await act(async () => { divider.dispatchEvent(new page.window.KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }) as unknown as Event); });
     expect(divider.getAttribute("aria-valuenow")).toBe("68");
     expect(Number(page.window.localStorage.getItem("ovis.home.split"))).toBeCloseTo(0.68);
+  });
+});
+
+describe("Home image attachments", () => {
+  const image = (name = "shot.png") => new File(["fixture"], name, { type: "image/png" });
+  async function mount(pane: string) {
+    const page = setup(), socket = fakeSocket();
+    const upload = spyOn(api, "uploadPaneImage").mockImplementation(async (_pane, file) => `/fake/${(file as File).name}`);
+    let chat!: ReturnType<typeof useHomeChat>;
+    function Harness({ pane }: { pane: string }) { chat = useHomeChat(socket, pane, "epoch", true, "idle"); return createElement(HomeChat, { dispatcher: info, paneId: pane, chat, inputRef: useRef(null), onChoose() {} }); }
+    const view = (pane: string) => createElement(SettingsProvider, { children: createElement(Harness, { pane }) });
+    await page.render(view(pane));
+    return { page, socket, upload, chat: () => chat, view };
+  }
+  async function filesEvent(page: Page, selector: string, type: string, files: File[]) {
+    const event = new page.window.Event(type, { bubbles: true, cancelable: true });
+    if (type === "change") Object.defineProperty(page.one(selector), "files", { configurable: true, value: files });
+    else Object.defineProperty(event, type === "paste" ? "clipboardData" : "dataTransfer", { value: { files } });
+    await act(async () => { page.one(selector).dispatchEvent(event as unknown as Event); });
+    return event;
+  }
+  for (const [type, selector] of [["paste", "textarea"], ["drop", "form"], ["change", 'input[type="file"]']] as const) {
+    it(`attaches an image by ${type} and sends it only on press`, async () => {
+      const { page, socket, upload, chat } = await mount(`fake-image-${type}:p1`);
+      const input = page.one<HTMLInputElement>('input[type="file"]');
+      expect(input.accept).toBe("image/*"); expect(input.hasAttribute("capture")).toBe(false); expect(input.multiple).toBe(true);
+      const pick = spyOn(input, "click");
+      await act(async () => { page.one<HTMLButtonElement>('[aria-label="Attach images"]').click(); });
+      expect(pick).toHaveBeenCalledTimes(1);
+      const file = image();
+      const event = await filesEvent(page, selector, type, [file]);
+      if (type !== "change") expect(event.defaultPrevented).toBe(true);
+      expect(input.value).toBe("");
+      expect(upload).toHaveBeenCalledWith(`fake-image-${type}:p1`, file);
+      expect(page.one(".home-attachment img").getAttribute("alt")).toBe("shot.png");
+      expect(page.one<HTMLTextAreaElement>("textarea").value).toBe("");
+      expect(socket.submit).not.toHaveBeenCalled();
+      await act(async () => { await chat().send(); });
+      expect(socket.submit.mock.calls[0]?.[1]).toBe("@/fake/shot.png ");
+      expect(chat().attachments).toHaveLength(0);
+    });
+  }
+  it("keeps text paste unchanged, rejects non-images and revokes removed previews", async () => {
+    const { page, upload, chat } = await mount("fake-image-remove:p1");
+    expect((await filesEvent(page, "textarea", "paste", [])).defaultPrevented).toBe(false);
+    await filesEvent(page, "form", "drop", [new File(["text"], "notes.txt", { type: "text/plain" })]);
+    expect(upload).not.toHaveBeenCalled();
+    expect(page.container.textContent).toContain("Only images can be attached.");
+    expect((await filesEvent(page, "textarea", "paste", [new File(["text"], "notes.txt", { type: "text/plain" })])).defaultPrevented).toBe(false);
+    await act(async () => { page.one("form").dispatchEvent(new page.window.Event("dragover", { bubbles: true, cancelable: true }) as unknown as Event); });
+    expect(page.one("form").classList.contains("is-dropping")).toBe(true);
+    await filesEvent(page, "form", "drop", [image()]);
+    expect(page.one("form").classList.contains("is-dropping")).toBe(false);
+    const url = chat().attachments[0]!.url;
+    const revoke = spyOn(URL, "revokeObjectURL");
+    await act(async () => { page.one<HTMLButtonElement>('[aria-label="Remove shot.png"]').click(); });
+    expect(chat().attachments).toHaveLength(0); expect(revoke).toHaveBeenCalledWith(url);
+    expect(page.one<HTMLButtonElement>('button[type="submit"]').disabled).toBe(true);
+  });
+  it("keeps failed uploads visible without retrying and blocks Send", async () => {
+    const { page, upload, chat, socket } = await mount("fake-image-fail:p1");
+    upload.mockRejectedValue(new Error("fixture"));
+    await filesEvent(page, "textarea", "paste", [image()]);
+    expect(page.one(".home-attachment.is-failed").textContent).toContain("Image upload failed");
+    await page.type(page.one("textarea"), "keep text");
+    expect(page.one<HTMLButtonElement>('button[type="submit"]').disabled).toBe(true);
+    await act(async () => { expect(await chat().send()).toBe(false); });
+    expect(chat().draft).toBe("keep text"); expect(chat().attachments).toHaveLength(1);
+    expect(socket.submit).not.toHaveBeenCalled(); expect(upload).toHaveBeenCalledTimes(1);
+    await act(async () => { chat().removeImage(chat().attachments[0]!.id); chat().setDraft(""); });
+  });
+  it("orders mentions by addition, keeps a refused draft and leaves images out of provided actions", async () => {
+    const { page, upload, chat, socket } = await mount("fake-image-body:p1");
+    let first!: (path: string) => void;
+    upload.mockImplementationOnce(() => new Promise((resolve) => { first = resolve; }));
+    await filesEvent(page, "form", "drop", [image("first.png"), image("second.png")]);
+    expect(chat().attachments.map((item) => item.state)).toEqual(["uploading", "ready"]);
+    expect(page.one<HTMLButtonElement>('button[type="submit"]').disabled).toBe(true);
+    await act(async () => { first("/fake/first.png"); });
+    await page.type(page.one("textarea"), "look here");
+    socket.submit.mockImplementationOnce(async () => ({ ok: false, code: "refused", message: "fixture" }));
+    await act(async () => { await chat().send(); });
+    expect(socket.submit.mock.calls[0]?.[1]).toBe("@/fake/first.png @/fake/second.png look here");
+    expect(chat().draft).toBe("look here"); expect(chat().attachments).toHaveLength(2);
+    for (const provided of ["I approve (request)", "Please hold (request)", "[Project] Approve task"]) {
+      await act(async () => { await chat().send(provided); });
+      expect(socket.submit.mock.calls.at(-1)?.[1]).toBe(provided);
+      expect(chat().attachments).toHaveLength(2); expect(chat().draft).toBe("look here");
+    }
+    await act(async () => { await chat().send(); });
+    expect(chat().attachments).toHaveLength(0); expect(chat().draft).toBe("");
+  });
+  it("uploads to the original pane after switching and survives leaving Home", async () => {
+    const { page, upload, chat, view, socket } = await mount("fake-image-switch:p1");
+    let finish!: (path: string) => void;
+    upload.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    await filesEvent(page, "form", "drop", [image()]);
+    await page.render(view("fake-image-switch:p2"));
+    expect(chat().attachments).toHaveLength(0);
+    await page.render(null);
+    await act(async () => { finish("/fake/shot.png"); });
+    await page.render(view("fake-image-switch:p1"));
+    expect(upload.mock.calls[0]?.[0]).toBe("fake-image-switch:p1");
+    expect(chat().attachments[0]?.state).toBe("ready"); expect(socket.submit).not.toHaveBeenCalled();
+    await act(async () => { chat().removeImage(chat().attachments[0]!.id); });
+  });
+  it("keeps images and text when the combined message is too long or disconnected", async () => {
+    const { page, chat, socket } = await mount("fake-image-limit:p1");
+    await filesEvent(page, "form", "drop", [image()]);
+    await act(async () => { chat().setDraft("a".repeat(MAX_COMPOSER_CHARS)); });
+    await act(async () => { expect(await chat().send()).toBe(false); });
+    expect(chat().draft).toHaveLength(MAX_COMPOSER_CHARS); expect(chat().attachments).toHaveLength(1);
+    await act(async () => { chat().setDraft("keep"); socket.disconnect(); });
+    await act(async () => { expect(await chat().send()).toBe(false); });
+    expect(chat().draft).toBe("keep"); expect(chat().attachments).toHaveLength(1);
+    expect(socket.submit).not.toHaveBeenCalled();
+    await act(async () => { chat().removeImage(chat().attachments[0]!.id); chat().setDraft(""); });
+  });
+  it("shows the readable over-size error", async () => {
+    const { page, upload, chat } = await mount("fake-image-size:p1");
+    const error = new api.AttachmentTooLargeError("shot.png", 33 * 1024 * 1024);
+    upload.mockRejectedValue(error);
+    await filesEvent(page, "form", "drop", [image()]);
+    expect(page.one(".home-attachment.is-failed").textContent).toContain(error.message);
+    await act(async () => { chat().removeImage(chat().attachments[0]!.id); });
   });
 });

@@ -37,6 +37,9 @@ import { MEMORY_ZH } from "./i18n/memory.zh.ts";
  * Placeholders in braces keep their English names.
  */
 const BASE: Record<string, string> = {
+  "Only the first {count} of {total} files were taken.": "{total} 个文件中只取了前 {count} 个。",
+  "Uploading": "正在上传",
+  "Remove {file}": "移除 {file}",
   "Workspaces": "工作区顺序",
   "Send": "发送",
   "You": "你",

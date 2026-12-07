@@ -35,6 +35,9 @@ import { MEMORY_JA } from "./i18n/memory.ja.ts";
  * in English. Placeholders in braces keep their English names.
  */
 const BASE: Record<string, string> = {
+  "Only the first {count} of {total} files were taken.": "{total} 個のファイルのうち先頭の {count} 個だけを受け取りました。",
+  "Uploading": "アップロード中",
+  "Remove {file}": "{file} を削除",
   "Workspaces": "ワークスペース順",
   "Send": "送信",
   "You": "あなた",

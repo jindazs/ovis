@@ -3,6 +3,10 @@
  * Register and fixed terms follow ../i18n.ja.ts; a key another feature also uses goes there.
  */
 export const KANBAN_JA: Record<string, string> = {
+  "Attach images": "画像を添付",
+  "Drop images here": "ここに画像をドロップ",
+  "Only images can be attached.": "添付できるのは画像のみです。",
+  "Image upload failed": "画像のアップロードに失敗しました",
   "Awaiting approval|home": "承認待ち",
   "Stopped|home": "止まっている",
   "Ready for review|home": "レビュー待ち",

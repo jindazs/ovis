@@ -3,6 +3,10 @@
  * Register and fixed terms follow ../i18n.zh.ts; a key another feature also uses goes there.
  */
 export const KANBAN_ZH: Record<string, string> = {
+  "Attach images": "附加图片",
+  "Drop images here": "将图片拖放到此处",
+  "Only images can be attached.": "只能附加图片。",
+  "Image upload failed": "图片上传失败",
   "Awaiting approval|home": "等待批准",
   "Stopped|home": "已停止",
   "Ready for review|home": "等待审查",

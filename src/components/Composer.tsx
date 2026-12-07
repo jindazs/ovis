@@ -65,6 +65,7 @@ import {
 } from "../lib/compose.ts";
 import { composerLabelDraw } from "../lib/composerLabelFit.ts";
 import { composerFull, formatChars, pasteOverflow } from "../lib/composerLength.ts";
+import { ATTACH_LIMIT, UPLOADS_AT_ONCE } from "../lib/composerAttachments.ts";
 import { normalizeComposerImageFile } from "../lib/composerImageMime.ts";
 import { ImageLabels, imageLabel, labelsUpload, type BoxEdit } from "../lib/imageLabels.ts";
 import { paneStatus } from "../lib/status.ts";
@@ -120,8 +121,6 @@ export interface ComposerProps {
   onUploadImage: (file: File) => Promise<string>;
 }
 
-const UPLOADS_AT_ONCE = 3;
-const ATTACH_LIMIT = 100;
 const PREVIEW_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/svg+xml"] as const;
 const SLASH_USAGE_KEY = "ovis:slash-usage";
 const COMMIT_WAIT_MS = 300;

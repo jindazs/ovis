@@ -3,6 +3,10 @@
  * Register and fixed terms follow ../i18n.ko.ts; a key another feature also uses goes there.
  */
 export const KANBAN_KO: Record<string, string> = {
+  "Attach images": "이미지 첨부",
+  "Drop images here": "여기에 이미지 놓기",
+  "Only images can be attached.": "이미지만 첨부할 수 있습니다.",
+  "Image upload failed": "이미지 업로드 실패",
   "Awaiting approval|home": "승인 대기",
   "Stopped|home": "멈춰 있음",
   "Ready for review|home": "리뷰 대기",

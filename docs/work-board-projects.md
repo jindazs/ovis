@@ -147,6 +147,13 @@ Both use the same authentication as the rest of `/api/kanban`.
 
 ## Home
 
+Dispatcher chat accepts pasted, dropped or picked PNG, JPEG, GIF, WebP and HEIC/HEIF images.
+Use Attach images to choose photos or files (up to 100 per add, 32 MB per file). Thumbnails
+show upload progress; remove a failed image before sending. Send queues image mentions in
+attachment order followed by your text, and images can be sent alone. Draft text and images
+stay with each dispatcher when you switch or leave Home, and remain after a failed send.
+Nothing sends automatically. Approve/Hold sends only its approval message and keeps attachments.
+
 The dispatcher requests chat approval by ending its message with a line starting with
 `【承認依頼】` followed by the request (optional leading spaces or tabs are accepted).
 Approve/Hold buttons appear only for a marker in the latest answer when the dispatcher is
