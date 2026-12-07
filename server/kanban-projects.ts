@@ -1,7 +1,7 @@
 /** Project configuration and main-checkout status, read only by the dashboard. */
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { KanbanCard, KanbanDashboardEntry, KanbanProjectRequest, KanbanProjectGit, KanbanProjectStatus } from "../shared/kanban.ts";
 import type { SessionSnapshot } from "../shared/protocol.ts";
 import type { KanbanDeps } from "./kanban.ts";
@@ -25,12 +25,16 @@ export interface ProjectsConfig {
   dispatcher: DispatcherConfig | null; projectsRoot: string | null;
 }
 
-/** Resolve files outside the pure selector; a symlinked projects.json identifies its real projects root. */
+/** Prefer the written dispatch_config path, then one projects.json link, then its real location;
+ * canonicalize only the derived projects root so it matches pane cwds without following dispatch-directory links. */
 export function dispatcherProjectsRoot(stateDir?: string, dispatchConfig?: string): string | null {
+  if (dispatchConfig !== undefined) return projectKey(dirname(dirname(resolve(expand(dispatchConfig)))));
   if (stateDir) {
-    try { return dirname(dirname(realpathSync(join(stateDir, "projects.json")))); } catch { /* use dispatch_config below */ }
+    const path = join(stateDir, "projects.json");
+    try { return projectKey(dirname(dirname(resolve(stateDir, readlinkSync(path))))); } catch { /* not a readable symlink */ }
+    try { return projectKey(dirname(dirname(realpathSync(path)))); } catch { /* no projects root available */ }
   }
-  return dispatchConfig ? dirname(dirname(expand(dispatchConfig))) : null;
+  return null;
 }
 
 export function readProjectConfig(stateDir?: string): ProjectsConfig {

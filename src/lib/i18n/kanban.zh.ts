@@ -20,6 +20,7 @@ export const KANBAN_ZH: Record<string, string> = {
   "Dispatcher chat": "调度员聊天",
   "Choose a dispatcher": "选择调度员",
   "No dispatcher found. Set dispatcher in projects.json to choose one.": "未找到调度员。请在 projects.json 中设置 dispatcher。",
+  "No Claude running in {root} was found. Set dispatcher in projects.json to choose one.": "未找到在 {root} 中运行的 Claude。请在 projects.json 中设置 dispatcher。",
   "The configured dispatcher is missing. Open it or update projects.json.": "配置的调度员不存在。请启动它或更新 projects.json。",
   "Dispatcher conversation": "调度员对话",
   "Dispatcher": "调度员",

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { join, relative } from "node:path";
 import type { KanbanDashboard, KanbanDashboardEntry } from "../shared/kanban.ts";
 import type { SessionSnapshot } from "../shared/protocol.ts";
 import { handleKanbanRequest, KanbanStore, runGit, type KanbanDeps } from "./kanban.ts";
@@ -159,17 +159,58 @@ describe("dispatcher configuration and dashboard wiring", () => {
     expect(readProjectConfig(state)).toMatchObject({ dispatcher: {}, config_error: null });
   });
 
-  it("uses real projects.json location before dispatch_config, and falls back when absent", () => {
-    const root = temp(), state = temp(), dispatch = join(root, "dispatch");
-    mkdirSync(dispatch);
-    const target = join(dispatch, "ovis-projects.json");
-    writeFileSync(target, JSON.stringify({ dispatch_config: join(root, "other", "config.json") }));
-    symlinkSync(target, join(state, "projects.json"));
+  it("preserves the production projects root through a symlinked dispatch directory and detects its Claude pane", async () => {
+    const root = temp(), state = join(root, "state"), projects = join(root, "projects"), dispatch = join(root, "real", "dispatch");
+    for (const dir of [state, projects, dispatch]) mkdirSync(dir, { recursive: true });
+    symlinkSync(dispatch, join(projects, "dispatch"), "dir");
+    const target = join(projects, "dispatch", "ovis-projects.json");
+    writeFileSync(target, "{}");
+    symlinkSync(relative(state, target), join(state, "projects.json"));
+    for (const stateDir of [state, state + "/"]) {
+      expect(dispatcherProjectsRoot(stateDir)).toBe(realpathSync(projects));
+      expect(readProjectConfig(stateDir).projectsRoot).toBe(realpathSync(projects));
+    }
+    const panes = [{ pane_id: "fake-production:p1", workspace_id: "fake-production", agent: "claude", agent_status: "idle", cwd: projects }];
+    const deps = { sessionSnapshot: async () => ({ workspaces: [], panes }), now: () => 100 } as unknown as KanbanDeps;
+    const path = "/api/kanban/dashboard";
+    const response = (await handleKanbanRequest(new Request(`http://localhost${path}`), path, new KanbanStore(state), deps, { timeout() {} }, { stateDir: state, services }))!;
+    expect(response.status).toBe(200);
+    expect((await response.json() as KanbanDashboard).dispatcher).toMatchObject({ state: "detected", pane_id: "fake-production:p1", root: realpathSync(projects), source: "auto" });
+  });
+
+  it("prefers the written dispatch_config path before following directory or file links", () => {
+    const root = temp(), state = temp(), projects = join(root, "projects"), dispatch = join(root, "real", "dispatch");
+    mkdirSync(projects); mkdirSync(dispatch, { recursive: true });
+    symlinkSync(dispatch, join(projects, "dispatch"), "dir");
+    const config = join(projects, "dispatch", "config.json");
+    writeFileSync(join(dispatch, "actual.json"), '{"projects":{}}');
+    symlinkSync("actual.json", config);
+    writeFileSync(join(state, "projects.json"), JSON.stringify({ dispatch_config: config }));
+    for (const dispatchConfig of [config, config + "/", relative(process.cwd(), config)]) {
+      expect(dispatcherProjectsRoot(state + "/", dispatchConfig)).toBe(realpathSync(projects));
+      expect(dispatcherProjectsRoot(undefined, dispatchConfig)).toBe(realpathSync(projects));
+    }
+    expect(readProjectConfig(state).projectsRoot).toBe(realpathSync(projects));
+    const alias = join(root, "projects-alias");
+    symlinkSync(projects, alias, "dir");
+    expect(dispatcherProjectsRoot(state, join(alias, "dispatch", "config.json"))).toBe(realpathSync(projects));
+    // Explicit config also wins over a symlinked projects.json in a different root.
+    const linkedState = temp();
+    symlinkSync(join(state, "projects.json"), join(linkedState, "projects.json"));
+    expect(readProjectConfig(linkedState).projectsRoot).toBe(realpathSync(projects));
+  });
+
+  it("uses the real location of a regular projects.json and returns null when absent", () => {
+    const root = temp(), state = join(root, "state"), alias = join(root, "state-alias");
+    mkdirSync(state); symlinkSync(state, alias, "dir");
+    writeFileSync(join(state, "projects.json"), "{}");
+    expect(dispatcherProjectsRoot(state)).toBe(realpathSync(root));
+    expect(dispatcherProjectsRoot(alias + "/")).toBe(realpathSync(root));
     expect(readProjectConfig(state).projectsRoot).toBe(realpathSync(root));
-    expect(dispatcherProjectsRoot(state, "/fake/other/config.json")).toBe(realpathSync(root));
-    expect(dispatcherProjectsRoot(undefined, join(dispatch, "missing.json"))).toBe(root);
     expect(dispatcherProjectsRoot(temp())).toBeNull();
     expect(dispatcherProjectsRoot()).toBeNull();
+    expect(dispatcherProjectsRoot(undefined, join(root, "missing", "config.json"))).toBe(realpathSync(root));
+    expect(dispatcherProjectsRoot(undefined, "~/dispatch/config.json/")).toBe(realpathSync(homedir()));
   });
 
   it("returns dispatcher selection through GET using only fake panes and temporary paths", async () => {

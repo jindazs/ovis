@@ -20,6 +20,7 @@ export const KANBAN_KO: Record<string, string> = {
   "Dispatcher chat": "디스패처 채팅",
   "Choose a dispatcher": "디스패처 선택",
   "No dispatcher found. Set dispatcher in projects.json to choose one.": "디스패처를 찾을 수 없습니다. projects.json의 dispatcher에서 지정하세요.",
+  "No Claude running in {root} was found. Set dispatcher in projects.json to choose one.": "{root}에서 실행 중인 Claude를 찾을 수 없습니다. projects.json의 dispatcher에서 지정하세요.",
   "The configured dispatcher is missing. Open it or update projects.json.": "설정한 디스패처가 없습니다. 실행하거나 projects.json을 업데이트하세요.",
   "Dispatcher conversation": "디스패처 대화",
   "Dispatcher": "디스패처",

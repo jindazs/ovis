@@ -20,6 +20,7 @@ export const KANBAN_JA: Record<string, string> = {
   "Dispatcher chat": "ディスパッチャーチャット",
   "Choose a dispatcher": "ディスパッチャーを選択",
   "No dispatcher found. Set dispatcher in projects.json to choose one.": "ディスパッチャーが見つかりません。projects.json の dispatcher で指定してください。",
+  "No Claude running in {root} was found. Set dispatcher in projects.json to choose one.": "{root} で動く Claude が見つかりません。projects.json の dispatcher で指定してください。",
   "The configured dispatcher is missing. Open it or update projects.json.": "指定したディスパッチャーがありません。起動するか projects.json を更新してください。",
   "Dispatcher conversation": "ディスパッチャーとの会話",
   "Dispatcher": "ディスパッチャー",

@@ -26,7 +26,7 @@ export function HomeChat({ dispatcher, paneId, chat, inputRef, onChoose }: HomeC
       {candidate && <span>{candidate.label ?? candidate.pane_id} · {t(STATUS_WORD[status])}</span>}
     </header>
     {state === "ambiguous" && <label className="home-dispatcher-choice">{t("Choose a dispatcher")}<select value={paneId ?? ""} onChange={(event) => onChoose(event.target.value)}><option value="">{t("Choose a dispatcher")}</option>{dispatcher?.candidates.map((item) => <option key={item.pane_id} value={item.pane_id}>{item.label ?? item.pane_id} · {item.pane_id}</option>)}</select></label>}
-    {state === "none" && <p className="home-chat-notice">{t("No dispatcher found. Set dispatcher in projects.json to choose one.")}</p>}
+    {state === "none" && <p className="home-chat-notice">{dispatcher?.root ? t("No Claude running in {root} was found. Set dispatcher in projects.json to choose one.", { root: dispatcher.root }) : t("No dispatcher found. Set dispatcher in projects.json to choose one.")}</p>}
     {state === "missing" && <p className="home-chat-notice">{t("The configured dispatcher is missing. Open it or update projects.json.")}</p>}
     <div ref={transcript} className="home-transcript" onScroll={(event) => { const element = event.currentTarget; follows.current = element.scrollHeight - element.scrollTop - element.clientHeight < 48; }} role="log" aria-label={t("Dispatcher conversation")}>
       {chat.turns.map((turn, index) => <article key={`${index}:${turn.ts}`} className={`home-turn is-${turn.role}`}><span className="home-turn-role">{turn.role === "user" ? t("You") : t("Dispatcher")}</span><Markdown>{turnText(turn)}</Markdown></article>)}
