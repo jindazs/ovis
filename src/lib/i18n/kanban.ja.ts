@@ -3,10 +3,14 @@
  * Register and fixed terms follow ../i18n.ja.ts; a key another feature also uses goes there.
  */
 export const KANBAN_JA: Record<string, string> = {
+  "Awaiting approval|home": "承認待ち",
+  "Stopped|home": "止まっている",
+  "Ready for review|home": "レビュー待ち",
+  "Working|home": "作業中",
+  "Waiting to close|home": "閉じ待ち",
   "Resize dashboard and chat": "ダッシュボードとチャットの幅を変更",
   "Home panes": "ホームの表示",
   "Unread dispatcher message": "ディスパッチャーの未読メッセージ",
-  "Awaiting approval": "承認待ち",
   "Status": "状態",
   "[{project}] Approve {title}": "[{project}] {title} を承認",
   "[{project}] Hold {title}": "[{project}] {title} は保留",

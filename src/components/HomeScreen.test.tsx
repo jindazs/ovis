@@ -167,6 +167,24 @@ describe("Home screen", () => {
     await act(async () => { page.one<HTMLButtonElement>(".home-approval-actions button:first-child").click(); });
     expect(socket.submit.mock.calls.at(-1)?.slice(0, 2)).toEqual(["fake-home:p1", "[Project] Approve Ship Home"]);
   });
+  it("renders the five Japanese Home state labels with their own context", async () => {
+    const data = dashboard();
+    const states = ["review", "stuck", "review", "working", "done"] as const;
+    data.entries = states.map((state, index) => ({
+      card: { id: `label-${index}`, title: `Task ${index}`, column: state === "done" ? "done" : "active", awaiting_approval: index === 0 },
+      state, updated_at: 0,
+    })) as KanbanDashboardEntry[];
+    data.projects = [{ key: "P", name: "Project", card_ids: data.entries.map(({ card }) => card.id), request: null, recent_closed: [],
+      summary: null, repo_root: "/fake/project", missing: false, testflight: false, workspace_id: null,
+      counts: { working: 1, review: 2, limit: 0, attention: 1 }, representative_card_id: null, git: null, services: [],
+    }];
+    const page = screen(data);
+    page.window.localStorage.setItem("ovis:settings", JSON.stringify({ language: "ja" }));
+    await page.render(createElement(SettingsProvider, { children: createElement(HomeScreen, { socket: fakeSocket(), snapshot: null, onBoard() {}, onOpenPane() {} }) }));
+    expect([...page.container.querySelectorAll(".home-state")].map((element) => element.textContent)).toEqual([
+      "承認待ち", "止まっている", "レビュー待ち", "作業中", "閉じ待ち",
+    ]);
+  });
   it("clamps and remembers keyboard divider movement", async () => {
     const page = screen(dashboard()), socket = fakeSocket();
     page.window.localStorage.setItem("ovis.home.split", "0.99");

@@ -15,7 +15,7 @@ export function HomeDashboard({ dashboard, error, sending, canSend, onProject, o
   const rows = dashboard ? buildHomeRows(dashboard) : [];
   const active = rows.filter((row) => row.tier < 5);
   const idle = rows.filter((row) => row.tier === 5);
-  const label = (mark: HomeMark) => mark === "approval" ? t("Awaiting approval") : mark === "stopped" ? t("Stopped") : mark === "review" ? t("Ready for review") : mark === "working" ? t("Working") : t("Waiting to close");
+  const label = (mark: HomeMark) => mark === "approval" ? t("Awaiting approval|home") : mark === "stopped" ? t("Stopped|home") : mark === "review" ? t("Ready for review|home") : mark === "working" ? t("Working|home") : t("Waiting to close|home");
   const icons = { approval: ShieldCheck, stopped: OctagonAlert, review: CircleCheck, working: Circle, done: CirclePause };
   const table = (projects: HomeRow[]) => <table className="home-projects"><thead><tr><th scope="col">{t("Project")}</th><th scope="col">{t("Status")}</th></tr></thead><tbody>{projects.map(({ project, cards }) => <tr key={project.key}>
     <th scope="row"><button type="button" className="home-project-name" onClick={() => onProject(project.name)}>{project.name}</button>

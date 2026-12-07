@@ -3,10 +3,14 @@
  * Register and fixed terms follow ../i18n.zh.ts; a key another feature also uses goes there.
  */
 export const KANBAN_ZH: Record<string, string> = {
+  "Awaiting approval|home": "等待批准",
+  "Stopped|home": "已停止",
+  "Ready for review|home": "等待审查",
+  "Working|home": "工作中",
+  "Waiting to close|home": "等待关闭",
   "Resize dashboard and chat": "调整仪表盘和聊天宽度",
   "Home panes": "主页视图",
   "Unread dispatcher message": "未读调度员消息",
-  "Awaiting approval": "等待批准",
   "Status": "状态",
   "[{project}] Approve {title}": "[{project}] 批准 {title}",
   "[{project}] Hold {title}": "[{project}] 暂缓 {title}",

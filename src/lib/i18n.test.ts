@@ -251,6 +251,20 @@ describe("translate", () => {
     }
   });
 
+  it("gives Home its exact Japanese state labels while preserving shared state labels", () => {
+    const home = [
+      ["Awaiting approval", "承認待ち"], ["Stopped", "止まっている"],
+      ["Ready for review", "レビュー待ち"], ["Working", "作業中"], ["Waiting to close", "閉じ待ち"],
+    ] as const;
+    for (const [english, japanese] of home) {
+      expect(translate("ja", `${english}|home`)).toBe(japanese);
+      expect(translate("en", `${english}|home`)).toBe(english);
+    }
+    for (const [key, unchanged] of [["Stopped", "停止中"], ["Ready for review", "レビュー待ち"], ["Working", "実行中"], ["Waiting to close", "クローズ待ち"]] as const) {
+      expect(translate("ja", key)).toBe(unchanged);
+    }
+  });
+
   it("looks a key with a |context up as it is, and shows English or a missing entry as the part before the |", () => {
     expect(translate("en", "Off|pc state")).toBe("Off");
     expect(translate("ko", "Off|pc state")).toBe(KO["Off|pc state"]!);

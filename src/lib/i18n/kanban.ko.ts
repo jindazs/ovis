@@ -3,10 +3,14 @@
  * Register and fixed terms follow ../i18n.ko.ts; a key another feature also uses goes there.
  */
 export const KANBAN_KO: Record<string, string> = {
+  "Awaiting approval|home": "승인 대기",
+  "Stopped|home": "멈춰 있음",
+  "Ready for review|home": "리뷰 대기",
+  "Working|home": "작업 중",
+  "Waiting to close|home": "닫기 대기",
   "Resize dashboard and chat": "대시보드와 채팅 너비 조절",
   "Home panes": "홈 보기",
   "Unread dispatcher message": "읽지 않은 디스패처 메시지",
-  "Awaiting approval": "승인 대기",
   "Status": "상태",
   "[{project}] Approve {title}": "[{project}] {title} 승인",
   "[{project}] Hold {title}": "[{project}] {title} 보류",
