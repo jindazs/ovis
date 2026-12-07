@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { KanbanDashboardEntry } from "../shared/kanban.ts";
+import type { KanbanDashboard, KanbanDashboardEntry } from "../shared/kanban.ts";
 import type { SessionSnapshot } from "../shared/protocol.ts";
 import { handleKanbanRequest, KanbanStore, runGit, type KanbanDeps } from "./kanban.ts";
-import { projectDashboard, projectGit, readProjectConfig } from "./kanban-projects.ts";
+import { dispatcherProjectsRoot, projectDashboard, projectGit, readProjectConfig } from "./kanban-projects.ts";
 import type { ServiceDeps } from "./kanban-services.ts";
 
 const roots: string[] = [];
@@ -50,12 +50,12 @@ describe("project configuration", () => {
     const state = temp();
     for (const summary of [null, 42, true, [], {}]) {
       writeFileSync(join(state, "projects.json"), JSON.stringify({ projects: { app: { path: state, summary } } }));
-      expect(readProjectConfig(state)).toEqual({ projects: {}, config_error: "Could not parse projects.json" });
+      expect(readProjectConfig(state)).toMatchObject({ projects: {}, config_error: "Could not parse projects.json" });
     }
   });
   it("tolerates missing, malformed and unreadable dispatch config without a 500", () => {
     const state = temp();
-    expect(readProjectConfig(state)).toEqual({ projects: {}, config_error: null });
+    expect(readProjectConfig(state)).toMatchObject({ projects: {}, config_error: null });
     for (const text of ["{", "null", "[]", '{"projects":[]}', '{"dispatch_config":1}', '{"projects":{"app":{"path":1}}}', '{"projects":{"app":{"services":[]}}}']) {
       writeFileSync(join(state, "projects.json"), text);
       expect(readProjectConfig(state).config_error).toBeString();
@@ -139,4 +139,68 @@ it("keeps the board route free of project reads and returns dashboard options wi
   expect(local.projects[0].services[0].open).toEqual({ href: "http://127.0.0.1:5173/", via: "local" });
   writeFileSync(join(state, "projects.json"), "{");
   expect((await (await request("/api/kanban/dashboard")).json()).config_error).toBeString();
+});
+
+
+describe("dispatcher configuration and dashboard wiring", () => {
+  it("keeps valid projects when dispatcher or any dispatcher field has invalid types", () => {
+    const state = temp();
+    const write = (dispatcher: unknown) => writeFileSync(join(state, "projects.json"), JSON.stringify({ projects: { App: { path: state } }, dispatcher }));
+    for (const dispatcher of [null, 1, "pane", [], { pane_id: 1 }, { workspace_id: null }, { cwd: [] }, { pane_id: "fake:p1", cwd: false }]) {
+      write(dispatcher);
+      const config = readProjectConfig(state);
+      expect(config.projects.App?.path).toBe(state);
+      expect(config.dispatcher).toBeNull();
+      expect(config.config_error).toContain("dispatcher");
+    }
+    write({ pane_id: "fake:p1", workspace_id: "fake", cwd: state });
+    expect(readProjectConfig(state)).toMatchObject({ dispatcher: { pane_id: "fake:p1", workspace_id: "fake", cwd: realpathSync(state) }, config_error: null });
+    write({});
+    expect(readProjectConfig(state)).toMatchObject({ dispatcher: {}, config_error: null });
+  });
+
+  it("uses real projects.json location before dispatch_config, and falls back when absent", () => {
+    const root = temp(), state = temp(), dispatch = join(root, "dispatch");
+    mkdirSync(dispatch);
+    const target = join(dispatch, "ovis-projects.json");
+    writeFileSync(target, JSON.stringify({ dispatch_config: join(root, "other", "config.json") }));
+    symlinkSync(target, join(state, "projects.json"));
+    expect(readProjectConfig(state).projectsRoot).toBe(realpathSync(root));
+    expect(dispatcherProjectsRoot(state, "/fake/other/config.json")).toBe(realpathSync(root));
+    expect(dispatcherProjectsRoot(undefined, join(dispatch, "missing.json"))).toBe(root);
+    expect(dispatcherProjectsRoot(temp())).toBeNull();
+    expect(dispatcherProjectsRoot()).toBeNull();
+  });
+
+  it("returns dispatcher selection through GET using only fake panes and temporary paths", async () => {
+    const root = temp(), state = temp(), dispatch = join(root, "dispatch"), alias = join(root, "alias");
+    mkdirSync(dispatch);
+    symlinkSync(root, alias, "dir");
+    const target = join(dispatch, "ovis-projects.json");
+    writeFileSync(target, "{}");
+    symlinkSync(target, join(state, "projects.json"));
+    const panes = [{ pane_id: "fake-dispatch:p1", workspace_id: "fake-dispatch", agent: "claude", agent_status: "idle", cwd: alias, label: "Fake dispatcher" }];
+    const store = new KanbanStore(state);
+    const deps = { sessionSnapshot: async () => ({ workspaces: [], panes }), now: () => 100 } as unknown as KanbanDeps;
+    const read = async () => {
+      const path = "/api/kanban/dashboard";
+      const response = (await handleKanbanRequest(new Request(`http://localhost${path}`), path, store, deps, { timeout() {} }, { stateDir: state, services }))!;
+      expect(response.status).toBe(200);
+      return await response.json() as KanbanDashboard;
+    };
+    expect((await read()).dispatcher).toMatchObject({ state: "detected", pane_id: "fake-dispatch:p1", root: realpathSync(root), source: "auto" });
+    writeFileSync(target, JSON.stringify({ dispatcher: { pane_id: "fake-missing" } }));
+    expect((await read()).dispatcher).toMatchObject({ state: "missing", source: "config", pane_id: null });
+    writeFileSync(target, JSON.stringify({ dispatcher: { workspace_id: "fake-dispatch" } }));
+    expect((await read()).dispatcher).toMatchObject({ state: "configured", pane_id: "fake-dispatch:p1" });
+    writeFileSync(target, JSON.stringify({ dispatcher: { cwd: alias } }));
+    expect((await read()).dispatcher).toMatchObject({ state: "configured", root: realpathSync(root) });
+    writeFileSync(target, JSON.stringify({ dispatcher: { pane_id: false }, projects: { App: { path: "/fake/missing-project" } } }));
+    const invalid = await read();
+    expect(invalid.config_error).toContain("dispatcher");
+    expect(invalid.projects[0]?.name).toBe("App");
+    writeFileSync(target, "{}");
+    panes[0]!.cwd = join(root, "missing-cwd");
+    expect((await read()).dispatcher.state).toBe("none");
+  });
 });

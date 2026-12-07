@@ -92,7 +92,6 @@ export const SETTINGS_KO: Record<string, string> = {
   "Context left on agent rows": "에이전트 행에 남은 컨텍스트",
   "Agents order": "에이전트 정렬",
   "Waiting first": "응답 필요 먼저",
-  "Workspaces": "워크스페이스순",
   "Activity": "활동순",
   "Agent logos": "에이전트 로고",
   "Color": "색상",

@@ -802,3 +802,13 @@ it("Back from the shown list onto an entry that names only an absolute file befo
   expect(writes).toEqual([`replaceState 0 ${P1}&file=%2Ftmp%2Fnotes.txt`]);
   expect(addresses()).toEqual([`${P1}&file=%2Ftmp%2Fnotes.txt`, ""]);
 });
+
+
+it("keeps Home's address empty despite the restored pane until Home is left", async () => {
+  place.home = true;
+  await mount([""]);
+  expect(window.location.search).toBe("");
+  expect(addresses()).toEqual([""]);
+  await act(async () => { place.home = false; draw(); });
+  expect(window.location.search).toContain(`pane=${place.paneId}`);
+});

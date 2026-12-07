@@ -1,15 +1,16 @@
 /** Project configuration and main-checkout status, read only by the dashboard. */
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
-import type { KanbanCard, KanbanDashboardEntry, KanbanProjectGit, KanbanProjectStatus } from "../shared/kanban.ts";
+import { basename, dirname, join } from "node:path";
+import type { KanbanCard, KanbanDashboardEntry, KanbanProjectRequest, KanbanProjectGit, KanbanProjectStatus } from "../shared/kanban.ts";
 import type { SessionSnapshot } from "../shared/protocol.ts";
 import type { KanbanDeps } from "./kanban.ts";
+import type { DispatcherConfig } from "./dispatcher.ts";
 import { mapCards } from "./kanban-concurrency.ts";
 import { below, checkServices, httpUrl, serviceDeps, type ServiceConfig, type ServiceDeps } from "./kanban-services.ts";
 
 interface ProjectConfig { path: string; summary?: string; base_branch?: string; testflight?: boolean; services?: ServiceConfig[] }
-export interface ProjectOptions { stateDir?: string; local?: boolean; services?: ServiceDeps }
+export interface ProjectOptions { requests?: Record<string, KanbanProjectRequest>; stateDir?: string; local?: boolean; services?: ServiceDeps }
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 const expand = (path: string) => path === "~" ? homedir() : path.startsWith("~/") ? join(homedir(), path.slice(2)) : path;
 export const projectKey = (path: string): string => { try { return realpathSync(path); } catch { return path; } };
@@ -19,13 +20,37 @@ const normalizeSummary = (summary: string): string | undefined => {
   return points.length > 120 ? points.slice(0, 119).join("") + "…" : points.join("") || undefined;
 };
 
-export function readProjectConfig(stateDir?: string): { projects: Record<string, ProjectConfig>; config_error: string | null } {
-  if (!stateDir || !existsSync(join(stateDir, "projects.json"))) return { projects: {}, config_error: null };
+export interface ProjectsConfig {
+  projects: Record<string, ProjectConfig>; config_error: string | null;
+  dispatcher: DispatcherConfig | null; projectsRoot: string | null;
+}
+
+/** Resolve files outside the pure selector; a symlinked projects.json identifies its real projects root. */
+export function dispatcherProjectsRoot(stateDir?: string, dispatchConfig?: string): string | null {
+  if (stateDir) {
+    try { return dirname(dirname(realpathSync(join(stateDir, "projects.json")))); } catch { /* use dispatch_config below */ }
+  }
+  return dispatchConfig ? dirname(dirname(expand(dispatchConfig))) : null;
+}
+
+export function readProjectConfig(stateDir?: string): ProjectsConfig {
+  const empty: ProjectsConfig = { projects: {}, config_error: null, dispatcher: null, projectsRoot: dispatcherProjectsRoot(stateDir) };
+  if (!stateDir || !existsSync(join(stateDir, "projects.json"))) return empty;
   try {
     const config: unknown = JSON.parse(readFileSync(join(stateDir, "projects.json"), "utf8"));
     if (!object(config) || (config.projects !== undefined && !object(config.projects)) || (config.dispatch_config !== undefined && typeof config.dispatch_config !== "string")) throw new Error("Invalid projects.json object");
     const projects: Record<string, ProjectConfig> = Object.create(null);
     let config_error: string | null = null;
+    let dispatcher: DispatcherConfig | null = null;
+    const rawDispatcher = config.dispatcher;
+    if (rawDispatcher !== undefined) {
+      if (!object(rawDispatcher) || ["pane_id", "workspace_id", "cwd"].some((key) => rawDispatcher[key] !== undefined && typeof rawDispatcher[key] !== "string")) config_error = "Invalid dispatcher configuration";
+      else dispatcher = {
+        ...(typeof rawDispatcher.pane_id === "string" ? { pane_id: rawDispatcher.pane_id } : {}),
+        ...(typeof rawDispatcher.workspace_id === "string" ? { workspace_id: rawDispatcher.workspace_id } : {}),
+        ...(typeof rawDispatcher.cwd === "string" ? { cwd: projectKey(expand(rawDispatcher.cwd)) } : {}),
+      };
+    }
     if (typeof config.dispatch_config === "string") {
       try {
         const dispatch: unknown = JSON.parse(readFileSync(expand(config.dispatch_config), "utf8"));
@@ -33,7 +58,7 @@ export function readProjectConfig(stateDir?: string): { projects: Record<string,
         for (const [name, value] of Object.entries(dispatch.projects)) {
           if (object(value) && typeof value.path === "string") projects[name] = { path: expand(value.path), testflight: value.testflight === true };
         }
-      } catch { config_error = "Could not read dispatch_config"; }
+      } catch { config_error = [config_error, "Could not read dispatch_config"].filter(Boolean).join("; "); }
     }
     for (const [name, value] of Object.entries(config.projects ?? {})) {
       if (!object(value) || (value.path !== undefined && typeof value.path !== "string")
@@ -56,8 +81,8 @@ export function readProjectConfig(stateDir?: string): { projects: Record<string,
       }) : previous?.services;
       projects[name] = { ...previous, path, ...(typeof value.summary === "string" ? { summary: normalizeSummary(value.summary) } : {}), ...(typeof value.testflight === "boolean" ? { testflight: value.testflight } : {}), ...(typeof value.base_branch === "string" ? { base_branch: value.base_branch } : {}), services };
     }
-    return { projects, config_error };
-  } catch { return { projects: {}, config_error: "Could not parse projects.json" }; }
+    return { projects, config_error, dispatcher, projectsRoot: dispatcherProjectsRoot(stateDir, typeof config.dispatch_config === "string" ? config.dispatch_config : undefined) };
+  } catch { return { ...empty, config_error: "Could not parse projects.json" }; }
 }
 
 export async function projectGit(root: string, base: string | undefined, deps: Pick<KanbanDeps, "git">): Promise<KanbanProjectGit> {
@@ -74,13 +99,12 @@ export async function projectGit(root: string, base: string | undefined, deps: P
     last_merge_at: at && Number.isFinite(Number(at)) ? Number(at) * 1000 : null, last_merge_subject: at ? subject.join("\x1f") : null };
 }
 
-export async function projectDashboard(cards: KanbanCard[], entries: KanbanDashboardEntry[], workspaces: SessionSnapshot["workspaces"], deps: KanbanDeps, options: ProjectOptions) {
-  const config = readProjectConfig(options.stateDir);
+export async function projectDashboard(cards: KanbanCard[], entries: KanbanDashboardEntry[], workspaces: SessionSnapshot["workspaces"], deps: KanbanDeps, options: ProjectOptions, config = readProjectConfig(options.stateDir)) {
   const projects = new Map<string, KanbanProjectStatus>();
   const add = (path: string, name: string, workspace: string | null = null, override = false) => {
     const key = projectKey(path);
     let project = projects.get(key);
-    if (!project) { project = { key, name, summary: null, repo_root: key, missing: !existsSync(path), testflight: false, workspace_id: workspace, counts: { working: 0, review: 0, limit: 0, attention: 0 }, representative_card_id: null, card_ids: [], git: null, services: [] }; projects.set(key, project); }
+    if (!project) { project = { key, name, summary: null, request: null, recent_closed: [], repo_root: key, missing: !existsSync(path), testflight: false, workspace_id: workspace, counts: { working: 0, review: 0, limit: 0, attention: 0 }, representative_card_id: null, card_ids: [], git: null, services: [] }; projects.set(key, project); }
     if (override) project.name = name;
     if (workspace) project.workspace_id = workspace;
     return project;
@@ -96,6 +120,9 @@ export async function projectDashboard(cards: KanbanCard[], entries: KanbanDashb
   await mapCards([...projects.values()], async (project) => {
     const workspaceIds = new Set(workspaces.filter((workspace) => workspace.worktree && !workspace.worktree.is_linked_worktree && projectKey(workspace.worktree.repo_root) === project.key).map((workspace) => workspace.workspace_id));
     const own = entries.filter(({ card }) => (card.repo_root && projectKey(card.repo_root) === project.key) || (card.source_workspace_id && workspaceIds.has(card.source_workspace_id)));
+    project.request = options.requests?.[project.name] ?? options.requests?.[project.key] ?? null;
+    project.recent_closed = own.flatMap(({ card }) => card.column === "closed" && card.closed_at !== null ? [{ id: card.id, title: card.title, closed_at: card.closed_at }] : [])
+      .sort((a, b) => b.closed_at - a.closed_at).slice(0, 2);
     project.card_ids = own.map(({ card }) => card.id);
     for (const entry of own) {
       if (entry.state === "needs_input" || entry.state === "stuck") project.counts.attention++;

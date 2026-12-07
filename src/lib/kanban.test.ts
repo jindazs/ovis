@@ -3,7 +3,7 @@ import type { KanbanCard } from "../../shared/kanban.ts";
 import { cardAttention, cardProject, cardPrompt, needsUser, projectWorkspaces, suggestCardBranch } from "./kanban.ts";
 
 const card = (patch: Partial<KanbanCard> = {}): KanbanCard => ({
-  id: "0123456789abcdef", origin: null, started_at: null, title: "Add dark mode", note: "", column: "active", created_at: 0, updated_at: 0, source_workspace_id: "w1",
+  id: "0123456789abcdef", awaiting_approval: false, approval_prompt: null, origin: null, started_at: null, title: "Add dark mode", note: "", column: "active", created_at: 0, updated_at: 0, source_workspace_id: "w1",
   repo_root: "/r", base_branch: "main", branch: "kanban/x", worktree_path: "/r-x", workspace_id: "w2", pane_id: "p2", agent: "claude", closed_at: null, merge_commit: null, branch_head: null, closed_outside: false, images: [],
   implementer_agent: null, implementer_pane_id: null, fallback_agent: null, auto_continue: false, launch_args: {}, limit: null, continued: null,
   ...patch,

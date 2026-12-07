@@ -251,7 +251,6 @@ export const CHAT_KO: Record<string, string> = {
   "Search messages and answers…": "메시지와 답변 검색…",
   "Search in {pane}…": "{pane}의 대화 검색…",
   "Matching messages": "일치하는 메시지",
-  "You": "나",
   "Type at least {n} characters.": "{n}자 이상 입력하세요.",
   "Finds a word in what you wrote and in the answers, earlier messages included.": "내가 쓴 메시지와 답변에서 단어를 찾습니다. 이전 메시지도 포함합니다.",
   "This PC's bridge cannot search conversations yet. Update it to search here.": "이 PC의 브리지는 아직 대화를 검색할 수 없습니다. 여기서 검색하려면 브리지를 업데이트하세요.",

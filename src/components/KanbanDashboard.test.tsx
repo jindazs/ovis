@@ -20,7 +20,7 @@ const render = (entries: KanbanDashboardEntry[], snapshot: SessionSnapshot | nul
   Object.defineProperty(globalThis, "window", { configurable: true, value: { localStorage: { getItem: (key: string) => key === "ovis:kanban-dashboard-view" ? view : key === "ovis:settings" && settings ? JSON.stringify(settings) : null } } });
   const saved = Object.getOwnPropertyDescriptor(navigator, "languages");
   Object.defineProperty(navigator, "languages", { configurable: true, value: ["en"] });
-  try { return renderToStaticMarkup(createElement(SettingsProvider, { children: createElement(KanbanDashboard, { dashboard: { entries, generated_at: Date.now(), projects, client_local: false, config_error: null }, error: null, projects: [], snapshot, onOpenPane: () => {} }) })); }
+  try { return renderToStaticMarkup(createElement(SettingsProvider, { children: createElement(KanbanDashboard, { dashboard: { dispatcher: { state: "none", pane_id: null, workspace_id: null, root: null, candidates: [], source: "auto" }, entries, generated_at: Date.now(), projects, client_local: false, config_error: null }, error: null, projects: [], snapshot, onOpenPane: () => {} }) })); }
   finally {
     if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow);
     else Reflect.deleteProperty(globalThis, "window");
@@ -64,7 +64,7 @@ describe("KanbanDashboard", () => {
 
 it("defaults to active project rows with facts, details and safe Open actions", () => {
   const project: KanbanProjectStatus = {
-    key: "/project", name: "Project", summary: "Project context", repo_root: "/project", missing: false, testflight: true, workspace_id: "w",
+    request: null, recent_closed: [], key: "/project", name: "Project", summary: "Project context", repo_root: "/project", missing: false, testflight: true, workspace_id: "w",
     counts: { working: 2, review: 1, limit: 3, attention: 1 }, representative_card_id: "c", card_ids: ["c"],
     git: { branch: "main", dirty: true, upstream: "origin/main", ahead: 2, base_branch: "main", last_merge_at: 1000, last_merge_subject: "Merge project work" },
     services: [

@@ -1,0 +1,77 @@
+import { describe, expect, it } from "bun:test";
+import type { DispatcherInfo, KanbanDashboard, KanbanDashboardEntry, KanbanProjectStatus } from "../../shared/kanban.ts";
+import type { ConversationTurn } from "../../shared/protocol.ts";
+import { assistantRevision, buildHomeRows, chosenDispatcher, clampSplit, detectApproval, homeLayout, homeMark, sortHomeRows, startsAtHome } from "./home.ts";
+const entry = (state: KanbanDashboardEntry["state"], awaiting = false, column: KanbanDashboardEntry["card"]["column"] = "active"): KanbanDashboardEntry => ({ state, updated_at: 0, card: { id: state, title: state, column, awaiting_approval: awaiting } } as KanbanDashboardEntry);
+const turn = (text: string, role: "assistant" | "user" = "assistant"): ConversationTurn => ({ role, ts: null, parts: [{ kind: "text", text }] });
+const project = (name: string, ids: string[]): KanbanProjectStatus => ({ name, key: name, card_ids: ids, request: null, recent_closed: [] } as unknown as KanbanProjectStatus);
+describe("Home projection", () => {
+  it("preserves deep-link entry and switches layout at 900px", () => {
+    expect(startsAtHome("")).toBe(true);
+    for (const query of ["?ws=w1", "?pane=p", "?view=terminal", "?view=chat", "?settings=usage", "?new=workspace", "?machine=other", "?sidebar=shown", "?file=/tmp/file"]) expect(startsAtHome(query)).toBe(false);
+    expect([390, 820, 899, 900, 1280].map(homeLayout)).toEqual(["tabs", "tabs", "tabs", "split", "split"]);
+    expect([-1, 0.3, 0.5, 0.7, 2, NaN, Infinity].map(clampSplit)).toEqual([0.3, 0.3, 0.5, 0.7, 0.7, 0.5, 0.5]);
+  });
+  it("gives approval priority in every listed open column and omits parking and closed", () => {
+    expect(homeMark(entry("stuck", true))).toBe("approval");
+    expect(homeMark(entry("done", true, "done"))).toBe("approval");
+    expect(homeMark(entry("parking", true, "parking"))).toBeNull();
+    expect(homeMark(entry("closed", true, "closed"))).toBeNull();
+    expect(["stuck", "needs_input", "review", "working", "limit", "done"].map((state) => homeMark(entry(state as KanbanDashboardEntry["state"])))).toEqual(["stopped", "stopped", "review", "working", "working", "done"]);
+  });
+  it("builds rows by server membership, sorts priorities, and keeps request/recent facts", () => {
+    const entries = [entry("working"), entry("review"), entry("needs_input"), entry("done", false, "done"), entry("approval" as "review", true), entry("parking", false, "parking")];
+    const projects = [project("Working", ["working"]), project("Review", ["review"]), project("Stopped", ["needs_input"]), project("Idle", ["done", "parking"]), project("Approval", ["approval"]), project("Empty", [])];
+    projects[0]!.request = { summary: "Current request", updated_at: 10 };
+    projects[0]!.recent_closed = [{ id: "closed", title: "Shipped", closed_at: 20 }];
+    const rows = buildHomeRows({ entries, projects } as KanbanDashboard);
+    expect(rows.map((row) => row.project.name)).toEqual(["Approval", "Stopped", "Review", "Working", "Idle", "Empty"]);
+    expect(rows.map((row) => row.tier)).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(rows[4]!.cards.map((card) => card.mark)).toEqual(["done"]);
+    expect(rows[3]!.project).toBe(projects[0]!);
+    expect(sortHomeRows([...rows].reverse())).toEqual(rows);
+    expect(rows[0]!.project.name).toBe("Approval");
+  });
+  it("orders projects within a tier by latest activity, then name, without hiding done-only work", () => {
+    const entries = ["Alpha", "Zulu", "Recent", "Requested", "Done"].map((name) => ({ ...entry(name === "Done" ? "done" : "working", false, name === "Done" ? "done" : "active"), card: { ...entry("working").card, id: name, column: name === "Done" ? "done" as const : "active" as const }, updated_at: name === "Recent" ? 20 : 10 }));
+    const projects = entries.map(({ card }) => project(card.id, [card.id]));
+    projects[3]!.request = { summary: "Latest project request", updated_at: 30 };
+    projects.push(project("Quiet", []));
+    const rows = buildHomeRows({ entries, projects } as KanbanDashboard);
+    expect(rows.map((row) => row.project.name)).toEqual(["Requested", "Recent", "Alpha", "Zulu", "Done", "Quiet"]);
+    expect(rows.map((row) => row.tier)).toEqual([3, 3, 3, 3, 4, 5]);
+    expect(rows[4]!.cards[0]!.mark).toBe("done");
+    expect(rows.filter((row) => row.tier === 5).map((row) => row.project.name)).toEqual(["Quiet"]);
+  });
+  it("sorts a project's cards by priority then recency", () => {
+    const entries = [entry("working"), entry("review"), { ...entry("review"), updated_at: 2, card: { ...entry("review").card, id: "new" } }, entry("needs_input")];
+    const rows = buildHomeRows({ entries, projects: [project("P", ["working", "review", "new", "needs_input"])] } as KanbanDashboard);
+    expect(rows[0]!.cards.map(({ entry }) => entry.card.id)).toEqual(["needs_input", "new", "review", "working"]);
+  });
+});
+describe("Home dispatcher and approval", () => {
+  it("honours only remembered ambiguous candidates and otherwise uses server selection", () => {
+    const info = { state: "ambiguous", pane_id: null, candidates: [{ pane_id: "fake:p1" }] } as DispatcherInfo;
+    expect(chosenDispatcher(info, "fake:p1")).toBe("fake:p1");
+    expect(chosenDispatcher(info, "gone")).toBeNull();
+    expect(chosenDispatcher({ ...info, state: "detected", pane_id: "found" }, "fake:p1")).toBe("found");
+    expect(chosenDispatcher({ ...info, state: "missing" }, "fake:p1")).toBeNull();
+  });
+  it("detects only a final assistant approval request while stopped", () => {
+    for (const text of ["承認をお願いします", "許可してください", "よろしいですか", "進めてよいですか", "進めますか", "OKですか", "いいですか", "Please approve", "Need approval", "Proceed?", "Go ahead", "Shall I continue?", "Should I continue?", "OK to proceed"]) {
+      for (const status of ["idle", "done", "blocked"]) expect(detectApproval([turn(text)], status)).toBe(true);
+      expect(detectApproval([turn(text)], "working")).toBe(false);
+    }
+    expect(detectApproval([turn("approve"), turn("Now do it", "user")], "idle")).toBe(false);
+    expect(detectApproval([turn("approve" + "x".repeat(401))], "idle")).toBe(false);
+    expect(detectApproval([turn("Done")], "idle")).toBe(false);
+    expect(detectApproval([], "idle")).toBe(false);
+    expect(detectApproval([turn("approve")], "unknown")).toBe(false);
+    expect(detectApproval([{ role: "assistant", ts: null, parts: [{ kind: "thinking", text: "approve" }] }], "idle")).toBe(false);
+  });
+  it("tracks assistant changes without marking user-only changes as unread", () => {
+    expect(assistantRevision([])).toBe("");
+    expect(assistantRevision([turn("a")])).not.toBe(assistantRevision([turn("ab")]));
+    expect(assistantRevision([turn("a")])).toBe(assistantRevision([turn("a"), turn("user", "user")]));
+  });
+});

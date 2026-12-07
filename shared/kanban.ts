@@ -7,7 +7,8 @@
  *  GET  /api/kanban                                                         -> KanbanBoard
  *  GET  /api/kanban/dashboard                                               -> KanbanDashboard
  *  POST /api/kanban/cards  { title, note?, source_workspace_id?, origin? }  -> { card }
- *  POST /api/kanban/update { id, title?, note?, source_workspace_id?, column? } -> { card }
+ *  POST /api/kanban/update { id, title?, note?, source_workspace_id?, column?, awaiting_approval?, approval_prompt? } -> { card }
+ *  PUT  /api/kanban/projects/:project/request { summary }                     -> { project, request }
  *  POST /api/kanban/delete { id }                                           -> { ok }
  *  POST /api/kanban/start  { id, source_workspace_id, branch, agent?, first_message?, first_message_connection?, implementer?, fallback?, auto_continue? } -> KanbanStarted
  *  POST /api/kanban/close  { id }                                           -> { card }
@@ -38,6 +39,9 @@ export const MAX_CARD_TITLE_CHARS = 200;
 export const MAX_CARD_NOTE_CHARS = 10_000;
 export const MAX_CARD_IMAGES = 10;
 export const MAX_CARD_ORIGIN_CHARS = 64;
+export const MAX_APPROVAL_PROMPT_CHARS = 200;
+export const MAX_REQUEST_SUMMARY_CHARS = 300;
+export const MAX_PROJECT_REQUESTS = 100;
 export const MAX_PROGRESS_BYTES = 16 * 1024;
 
 /** One image of a card: its file name in the board's image folder, which is also its id in the routes. */
@@ -84,6 +88,9 @@ export interface KanbanCard {
   column: KanbanColumn;
   /** who requested the card; null for page-created cards and old cards */
   origin: string | null;
+  /** Defaults to false/null when loading cards written before approval tracking. */
+  awaiting_approval: boolean;
+  approval_prompt: string | null;
   /** when its worktree was started; null for old cards and parked ideas */
   started_at: number | null;
   created_at: number;
@@ -184,7 +191,21 @@ export interface KanbanServiceStatus {
   error: string | null;
 }
 
+/** The dispatcher’s current request for a project; updated_at is epoch ms. */
+export interface KanbanProjectRequest { summary: string; updated_at: number }
+
+export interface DispatcherInfo {
+  state: "configured" | "detected" | "none" | "ambiguous" | "missing";
+  pane_id: string | null;
+  workspace_id: string | null;
+  root: string | null;
+  candidates: { pane_id: string; workspace_id: string; label: string | null; agent_status: string | null }[];
+  source: "config" | "auto";
+}
+
 export interface KanbanProjectStatus {
+  request: KanbanProjectRequest | null;
+  recent_closed: { id: string; title: string; closed_at: number }[];
   key: string; name: string; summary: string | null; repo_root: string; missing: boolean; testflight: boolean;
   workspace_id: string | null; counts: { working: number; review: number; limit: number; attention: number };
   representative_card_id: string | null;
@@ -193,6 +214,7 @@ export interface KanbanProjectStatus {
 }
 
 export interface KanbanDashboard {
+  dispatcher: DispatcherInfo;
   entries: KanbanDashboardEntry[]; generated_at: number; projects: KanbanProjectStatus[];
   client_local: boolean; config_error: string | null;
 }

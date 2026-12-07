@@ -251,7 +251,6 @@ export const CHAT_JA: Record<string, string> = {
   "Search messages and answers…": "メッセージと回答を検索…",
   "Search in {pane}…": "{pane} の会話を検索…",
   "Matching messages": "一致するメッセージ",
-  "You": "あなた",
   "Type at least {n} characters.": "{n} 文字以上入力してください。",
   "Finds a word in what you wrote and in the answers, earlier messages included.": "自分のメッセージと回答から語を探します。以前のメッセージも含みます。",
   "This PC's bridge cannot search conversations yet. Update it to search here.": "この PC のブリッジはまだ会話を検索できません。ここで検索するにはブリッジを更新してください。",

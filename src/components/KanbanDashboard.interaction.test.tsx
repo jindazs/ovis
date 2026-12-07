@@ -27,7 +27,7 @@ it("switches to Work, remembers the choice, and tolerates unavailable storage", 
   try {
     for (const [name, value] of Object.entries(globals)) Object.defineProperty(globalThis, name, { configurable: true, value });
     const view = () => createElement(SettingsProvider, { children: createElement(KanbanDashboard, {
-      dashboard: { entries: [], projects: [], client_local: false, config_error: null, generated_at: 0 }, error: null, snapshot: null, projects: [], onOpenPane() {},
+      dashboard: { dispatcher: { state: "none", pane_id: null, workspace_id: null, root: null, candidates: [], source: "auto" }, entries: [], projects: [], client_local: false, config_error: null, generated_at: 0 }, error: null, snapshot: null, projects: [], onOpenPane() {},
     }) });
     const mount = async () => { await act(async () => { renderer = create(view()); }); };
     await mount();

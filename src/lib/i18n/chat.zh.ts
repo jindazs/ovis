@@ -251,7 +251,6 @@ export const CHAT_ZH: Record<string, string> = {
   "Search messages and answers…": "搜索消息和回答…",
   "Search in {pane}…": "搜索 {pane} 的对话…",
   "Matching messages": "匹配的消息",
-  "You": "你",
   "Type at least {n} characters.": "请至少输入 {n} 个字符。",
   "Finds a word in what you wrote and in the answers, earlier messages included.": "在你写的消息和回答中查找词语，包括更早的消息。",
   "This PC's bridge cannot search conversations yet. Update it to search here.": "这台 PC 的桥接尚不能搜索对话。更新桥接后即可在此搜索。",

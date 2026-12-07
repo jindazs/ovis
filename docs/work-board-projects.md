@@ -97,3 +97,50 @@ policy. A health URL alone does not create an Open URL.
 Ovis never starts services, exposes ports or creates proxies. Development servers often have no
 authentication; configuring Tailscale Serve remains the user's decision. These extra reads happen
 only while polling `GET /api/kanban/dashboard`; the board's `GET /api/kanban` remains lightweight.
+
+
+## Dispatcher identification
+
+`GET /api/kanban/dashboard` includes `dispatcher`: its state, selected pane and workspace IDs,
+projects root, candidates (pane and workspace IDs, label and agent status), and source (`config`
+or `auto`). To choose explicitly, add this optional top-level field to `projects.json`:
+
+```json
+{
+  "dispatcher": {
+    "pane_id": "wExample:p1",
+    "workspace_id": "wExample",
+    "cwd": "~/projects"
+  }
+}
+```
+
+All three fields are optional strings. `pane_id` takes precedence. Otherwise `workspace_id`
+selects that workspace's Claude pane, preferring its original root pane (`<workspace>:p1`) when
+several Claude panes exist. If the root is gone, the first surviving Claude pane in numeric pane-ID
+order is used. An explicit pane or workspace that cannot be found returns `missing`; a selected
+configured pane returns `configured`. Invalid dispatcher types set `config_error` while preserving
+valid project definitions.
+
+Without a pane or workspace selection, Ovis looks for Claude panes whose `cwd` (or `foreground_cwd`
+when cwd is unavailable) resolves to the projects root. `dispatcher.cwd` overrides that root.
+Otherwise the root is the grandparent directory of the real `projects.json` file, following
+symlinks; if that file cannot be resolved, the grandparent of `dispatch_config` is used when
+available. For example, a link to `~/projects/kanban-dispatch/ovis-projects.json` selects
+`~/projects`. No inferred root or no automatic match returns `none`; one automatic match returns
+`detected`; multiple matches return `ambiguous` with all candidates and no selection. A cwd override
+uses source `config`, returning `configured`, `missing` or `ambiguous` by the same match count.
+Discovery reads the snapshot and paths only; it never sends input or launches an agent.
+
+## Request summaries and approval waits
+
+The dispatcher reports what it was asked and what waits for approval; Home shows both.
+
+- `PUT /api/kanban/projects/<name>/request` with `{"summary": "..."}` stores one line (trimmed,
+  newlines joined, at most 300 characters) for the project name shown on the dashboard. An empty
+  summary clears it. Names are URL-encoded and cannot contain `/`. At most 100 are kept.
+- `POST /api/kanban/update` with `{"id", "awaiting_approval": true, "approval_prompt": "..."}`
+  marks an open card as waiting for approval (prompt at most 200 characters);
+  `"awaiting_approval": false` clears both. Closing a card clears them too.
+
+Both use the same authentication as the rest of `/api/kanban`.

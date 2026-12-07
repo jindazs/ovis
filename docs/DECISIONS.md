@@ -30,3 +30,26 @@ This record is append-only. Add dated entries for later decisions; preserve earl
   As of this decision, `origin` (`jindazs/ovis`) has no `v*` tags. Keep it that way;
   never publish upstream release tags there. Previously fetched local `v*` tags
   also remain a manual-update risk.
+
+## 2026-12-07 — Two-pane Home with the dispatcher chat
+
+- A page opened without navigation parameters lands on Home (Dashboard | dispatcher chat). Any
+  existing parameter keeps its landing, so notification and ovis-ios links are unchanged; Home is an
+  in-memory screen with no new parameter, and the header and More menu reach the old screens.
+- The dispatcher is the Claude Code session run from the projects root. `projects.json` may name it
+  (`dispatcher.pane_id`, then `dispatcher.workspace_id`, or a `dispatcher.cwd` root); otherwise
+  Ovis picks the Claude pane whose cwd is the grandparent of the real `projects.json` (it is a link
+  into `~/projects/kanban-dispatch/`, so `~/projects`). None, several or a configured-but-missing
+  pane is reported to the page; several are chosen from in the page and the choice is kept per
+  browser only while it is still a candidate. Detection is read-only.
+- Request summaries and approval waits are written by the dispatcher (kd), not guessed by Ovis:
+  `PUT /api/kanban/projects/:project/request {summary}` stores one short line per project name in
+  the board's state (empty clears it; at most 100 kept), and `POST /api/kanban/update` accepts
+  `awaiting_approval` / `approval_prompt` on a card (closing a card clears them). Both are additive
+  to the kanban contract. `:project` is a plain name: the path guard against encoded separators
+  stays in force for this route too.
+- Chat sends go only through the queued submit the composer uses, on a keep-size attachment, so the
+  pending-input lease and turn gate apply; Home never types raw keys. Approval detection is a
+  heuristic for showing buttons only: the dispatcher must be idle, done or blocked and its latest
+  answer's last 400 characters must ask for approval (Japanese and English wordings). The buttons
+  send fixed text that the user can see; nothing is sent without a press.

@@ -61,7 +61,10 @@ export const DISPATCH_MUTATIONS = {
 export const SERVER_BROWSER_READS = /^\/api\/browser\/(?:tabs(?:\/[A-Za-z0-9_-]{1,64}\/picture)?|results(?:\/[A-Za-z0-9_-]{1,64})?|live|steps|own)$/;
 export const SERVER_BROWSER_DRIVES = /^\/api\/browser\/tabs\/[A-Za-z0-9_-]{1,64}\/(?:files(?:\/\d{1,2})?|front)$/;
 
+export const KANBAN_REQUEST_ROUTE = /^\/api\/kanban\/projects\/[^/]+\/request$/;
+
 export function dispatchMutationRegistered(method: string, pathname: string): boolean {
+  if (method === "PUT" && KANBAN_REQUEST_ROUTE.test(pathname)) return true;
   if ((method === "PUT" || method === "POST") && SERVER_BROWSER_DRIVES.test(pathname)) return true;
   const row = pathname.replace(/^\/api\/devices\/[0-9a-f]{16}$/, "/api/devices/:id");
   return Object.entries(DISPATCH_MUTATIONS).some(([verb, paths]) => verb === method && paths.some(path => path === row));

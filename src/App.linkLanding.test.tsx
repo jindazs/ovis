@@ -41,7 +41,7 @@ const snapshot: SessionSnapshot = {
 };
 
 let page: Page;
-beforeEach(() => { page = openPage("http://localhost:4880/"); });
+beforeEach(() => { page = openPage("http://localhost:4880/?pane=p1&view=terminal"); });
 afterEach(async () => { await page.close(); });
 
 interface Desk {

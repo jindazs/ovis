@@ -92,7 +92,6 @@ export const SETTINGS_ZH: Record<string, string> = {
   "Context left on agent rows": "在代理行显示剩余上下文",
   "Agents order": "代理排序",
   "Waiting first": "等待的优先",
-  "Workspaces": "工作区顺序",
   "Activity": "按活动",
   "Agent logos": "代理标志",
   "Color": "彩色",

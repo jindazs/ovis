@@ -1,0 +1,43 @@
+import { Check, Circle, CircleCheck, CirclePause, OctagonAlert, ShieldCheck } from "lucide-react";
+import type { KanbanDashboard, KanbanDashboardEntry } from "../../shared/kanban.ts";
+import { buildHomeRows, type HomeMark, type HomeRow } from "../lib/home.ts";
+import { useLocale, useT } from "../lib/i18n.ts";
+import { DashboardUsage } from "./KanbanDashboard.tsx";
+
+export interface HomeDashboardProps {
+  dashboard: KanbanDashboard | null; error: string | null; sending: boolean; canSend: boolean;
+  onProject(name: string): void; onCard(entry: KanbanDashboardEntry): void;
+  onSend(text: string): Promise<boolean>; onReload(): void;
+}
+export function HomeDashboard({ dashboard, error, sending, canSend, onProject, onCard, onSend, onReload }: HomeDashboardProps) {
+  const t = useT();
+  const locale = useLocale();
+  const rows = dashboard ? buildHomeRows(dashboard) : [];
+  const active = rows.filter((row) => row.tier < 5);
+  const idle = rows.filter((row) => row.tier === 5);
+  const label = (mark: HomeMark) => mark === "approval" ? t("Awaiting approval") : mark === "stopped" ? t("Stopped") : mark === "review" ? t("Ready for review") : mark === "working" ? t("Working") : t("Waiting to close");
+  const icons = { approval: ShieldCheck, stopped: OctagonAlert, review: CircleCheck, working: Circle, done: CirclePause };
+  const table = (projects: HomeRow[]) => <table className="home-projects"><thead><tr><th scope="col">{t("Project")}</th><th scope="col">{t("Status")}</th></tr></thead><tbody>{projects.map(({ project, cards }) => <tr key={project.key}>
+    <th scope="row"><button type="button" className="home-project-name" onClick={() => onProject(project.name)}>{project.name}</button>
+      {(project.recent_closed?.length ?? 0) > 0 && <div className="home-recent"><span>{t("Recent")}</span>{(project.recent_closed ?? []).map((card) => <div key={card.id}>{card.title} <time dateTime={new Date(card.closed_at).toISOString()}>{new Date(card.closed_at).toLocaleDateString(locale, { month: "short", day: "numeric" })}</time></div>)}</div>}
+    </th><td>{project.request && <p className="home-request">{project.request.summary}</p>}
+      {cards.map(({ entry, mark }) => { const Icon = icons[mark]; return <div key={entry.card.id} className={`home-card home-mark-${mark}`}>
+        <button type="button" className="home-card-open" onClick={() => onCard(entry)}><span>{entry.card.title}</span><span className="home-state" title={entry.card.approval_prompt ?? label(mark)}><Icon aria-hidden="true" />{label(mark)}</span></button>
+        {entry.state === "needs_input" && <small>{t("Needs input")}</small>}{entry.state === "limit" && <small>{t("Usage limit")}</small>}
+        {entry.card.awaiting_approval && <div className="home-approval-actions">
+          <button type="button" className="btn" disabled={!canSend || sending} onClick={() => void onSend(t("[{project}] Approve {title}", { project: project.name, title: entry.card.title }))}><Check aria-hidden="true" />{t("Approve")}</button>
+          <button type="button" className="btn" disabled={!canSend || sending} onClick={() => void onSend(t("[{project}] Hold {title}", { project: project.name, title: entry.card.title }))}>{t("Hold")}</button>
+        </div>}
+      </div>; })}
+    </td></tr>)}</tbody></table>;
+  return <section className="home-dashboard" aria-label={t("Dashboard")}>
+    <div className="home-pane-head"><h2>{t("Dashboard")}</h2><button type="button" className="btn" onClick={onReload}>{t("Refresh")}</button></div>
+    <DashboardUsage compact />
+    {error && <p role="alert">{error}</p>}
+    {!dashboard && !error && <p>{t("Loading…")}</p>}
+    {dashboard?.config_error && <p role="alert">{dashboard.config_error}</p>}
+    {active.length > 0 && table(active)}
+    {idle.length > 0 && <details className="home-idle"><summary>{t("No activity ({n})", { n: idle.length })}</summary>{table(idle)}</details>}
+    {dashboard && rows.length === 0 && <p>{t("No projects yet")}</p>}
+  </section>;
+}

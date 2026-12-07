@@ -4,7 +4,8 @@ import { open, realpath, stat } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { MAX_PROGRESS_BYTES, type KanbanAgentState, type KanbanCard, type KanbanDashboard, type KanbanDashboardState, type KanbanGitState, type KanbanProgressFile } from "../shared/kanban.ts";
 import { mapCards } from "./kanban-concurrency.ts";
-import { projectDashboard, type ProjectOptions } from "./kanban-projects.ts";
+import { findDispatcher } from "./dispatcher.ts";
+import { readProjectConfig, projectDashboard, type ProjectOptions } from "./kanban-projects.ts";
 import { agentBusy, type KanbanDeps } from "./kanban.ts";
 
 /** A bounded tail, confined to the worktree even when .ovis or the file is a symlink. */
@@ -59,5 +60,11 @@ export async function kanbanDashboard(cards: KanbanCard[], deps: KanbanDeps, opt
     const started = card.started_at ?? card.created_at;
     return { card, state, lead: agent(card.agent, card.pane_id, 0), implementer: agent(card.implementer_agent, card.implementer_pane_id, 1), progress, git, started_at: started, elapsed_ms: (card.closed_at ?? now) - started, updated_at: Math.max(card.updated_at, progress?.modified_at ?? 0, git?.last_commit_at ?? 0) };
   });
-  return { entries, generated_at: now, ...await projectDashboard(cards, entries, snapshot.workspaces, deps, options) };
+  const config = readProjectConfig(options.stateDir);
+  const canonical = async (path: string | null | undefined) => { try { return path ? await realpath(path) : null; } catch { return null; } };
+  const panes = await Promise.all((snapshot.panes ?? []).map(async (pane) => ({ ...pane,
+    cwd: await canonical(pane.cwd), foreground_cwd: await canonical(pane.foreground_cwd),
+  })));
+  return { dispatcher: findDispatcher(panes, config.dispatcher, config.projectsRoot), entries, generated_at: now,
+    ...await projectDashboard(cards, entries, snapshot.workspaces, deps, options, config) };
 }

@@ -2,6 +2,9 @@ import { afterAll, describe, expect, it } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createServer } from "./index.ts";
+import { accountRouteAction } from "./account/account-row-rights.ts";
+import { dispatchMutationRegistered } from "./dispatch-routes.ts";
 import type { KanbanCard, KanbanStarted } from "../shared/kanban.ts";
 import { sessionSnapshot, workspaceClose, workspaceCreate, worktreeCreate } from "./herdr/client.ts";
 import { handleKanbanRequest, kanbanDeps, KanbanStore, runGit } from "./kanban.ts";
@@ -65,4 +68,40 @@ describe("kanban on herdr", () => {
     expect(workspaces).not.toContain(started.card.workspace_id);
     expect(workspaces).toContain(parent.workspace.workspace_id);
   }, 120_000);
+});
+
+
+it("updates approval and project requests through authenticated dispatch on the isolated herdr", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ovis-kanban-home-contract-"));
+  folders.push(root);
+  const parent = await workspaceCreate({ cwd: root, label: "ovis-test-home-contract" });
+  owned.push(parent.workspace.workspace_id);
+  const server = createServer({ port: 0, stateDir: join(root, "state"), token: "home-contract-fixture" });
+  const origin = `http://localhost:${server.port}`;
+  const headers = { authorization: "Bearer home-contract-fixture", "content-type": "application/json" };
+  const path = `/api/kanban/projects/${encodeURIComponent("Project 日本語")}/request`;
+  try {
+    for (const route of [path, "/api/kanban/update"]) {
+      expect((await fetch(`${origin}${route}`, { method: route === path ? "PUT" : "POST", body: "{}" })).status).toBe(401);
+    }
+    expect(dispatchMutationRegistered("PUT", path)).toBe(true);
+    expect(accountRouteAction("PUT", path)).toEqual({ action: "drive" });
+    expect(dispatchMutationRegistered("POST", path)).toBe(false);
+    const made = await fetch(`${origin}/api/kanban/cards`, { method: "POST", headers, body: JSON.stringify({ title: "Review fixture", source_workspace_id: parent.workspace.workspace_id }) });
+    expect(made.status).toBe(201);
+    const { card } = await made.json() as { card: KanbanCard };
+    expect(card).toMatchObject({ awaiting_approval: false, approval_prompt: null });
+    const updated = await fetch(`${origin}/api/kanban/update`, { method: "POST", headers, body: JSON.stringify({ id: card.id, awaiting_approval: true, approval_prompt: "  Proceed?  " }) });
+    expect(updated.status).toBe(200);
+    expect(await updated.json()).toMatchObject({ card: { awaiting_approval: true, approval_prompt: "Proceed?" } });
+    for (const route of ["/api/kanban/projects/P%2Fname/request", "/api/kanban/projects/P%5Cname/request", "/api/kanban//projects/P/request", "/api/kanban/projects/P/request/", "/api/kanban/projects/P%2Frequest/other", "/api/pane%2Finput"]) {
+      expect((await fetch(`${origin}${route}`, { method: "PUT", headers, body: JSON.stringify({ summary: "x" }) })).status).toBe(404);
+    }
+    const put = await fetch(`${origin}${path}`, { method: "PUT", headers, body: JSON.stringify({ summary: "  Ship\nHome  " }) });
+    expect(put.status).toBe(200);
+    expect(await put.json()).toMatchObject({ project: "Project 日本語", request: { summary: "Ship Home", updated_at: expect.any(Number) } });
+    expect(new KanbanStore(join(root, "state")).projectRequests()["Project 日本語"]?.summary).toBe("Ship Home");
+    const cleared = await fetch(`${origin}${path}`, { method: "PUT", headers, body: JSON.stringify({ summary: " " }) });
+    expect(await cleared.json()).toEqual({ project: "Project 日本語", request: null });
+  } finally { await server.stop(); }
 });

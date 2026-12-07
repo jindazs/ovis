@@ -10,7 +10,7 @@ import { randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { firstMessageFault } from "../shared/launch-rules.ts";
-import { KANBAN_COLUMNS, MAX_CARD_IMAGES, MAX_CARD_NOTE_CHARS, MAX_CARD_ORIGIN_CHARS, MAX_CARD_TITLE_CHARS, type KanbanCard, type KanbanColumn, type KanbanContinued, type KanbanImage, type KanbanLimit, type KanbanStarted } from "../shared/kanban.ts";
+import { KANBAN_COLUMNS, MAX_APPROVAL_PROMPT_CHARS, MAX_CARD_IMAGES, MAX_CARD_NOTE_CHARS, MAX_CARD_ORIGIN_CHARS, MAX_CARD_TITLE_CHARS, MAX_PROJECT_REQUESTS, MAX_REQUEST_SUMMARY_CHARS, type KanbanProjectRequest, type KanbanCard, type KanbanColumn, type KanbanContinued, type KanbanImage, type KanbanLimit, type KanbanStarted } from "../shared/kanban.ts";
 import type { SplitPaneDirection } from "../shared/pane-layout.ts";
 import type { PendingMessage, SessionSnapshot, UsageReport } from "../shared/protocol.ts";
 import { MAX_LABEL_CHARS } from "../shared/labels.ts";
@@ -74,6 +74,8 @@ function cardOf(value: unknown): KanbanCard | null {
     note: typeof value["note"] === "string" ? value["note"] : "",
     column: value["column"],
     origin: textOrNull(value["origin"]),
+    awaiting_approval: value["awaiting_approval"] === true,
+    approval_prompt: typeof value["approval_prompt"] === "string" ? Array.from(value["approval_prompt"].trim()).slice(0, MAX_APPROVAL_PROMPT_CHARS).join("") || null : null,
     started_at: numberOrNull(value["started_at"]),
     created_at: numberOrNull(value["created_at"]) ?? 0,
     updated_at: numberOrNull(value["updated_at"]) ?? 0,
@@ -102,6 +104,7 @@ function cardOf(value: unknown): KanbanCard | null {
 
 export class KanbanStore {
   private cards: KanbanCard[] = [];
+  private requests: Record<string, KanbanProjectRequest> = Object.create(null);
   private readonly path: string;
   /** a folder per card under it, holding the card's images */
   private readonly imageRoot: string;
@@ -125,10 +128,36 @@ export class KanbanStore {
       console.error(`${this.path} is not a board; it starts empty and the next change keeps it as ${this.path}.bad`);
       return;
     }
+    if (read.kind === "json" && isJsonObject(read.value) && isJsonObject(read.value["requests"])) {
+      for (const [project, request] of Object.entries(read.value["requests"])) {
+        if (!isJsonObject(request) || typeof request["summary"] !== "string" || numberOrNull(request["updated_at"]) === null) continue;
+        const summary = request["summary"].trim().replace(/[\r\n\u2028\u2029]+/g, " ");
+        if (summary && Array.from(summary).length <= MAX_REQUEST_SUMMARY_CHARS) this.requests[project] = { summary, updated_at: request["updated_at"] as number };
+      }
+      this.trimRequests();
+    }
     this.cards = list.map(cardOf).filter((card): card is KanbanCard => card !== null);
   }
 
   list(): KanbanCard[] { return this.cards; }
+
+  projectRequests(): Record<string, KanbanProjectRequest> { return this.requests; }
+
+  private trimRequests(): void {
+    const oldest = Object.keys(this.requests).sort((a, b) => this.requests[a]!.updated_at - this.requests[b]!.updated_at);
+    for (const project of oldest.slice(0, Math.max(0, oldest.length - MAX_PROJECT_REQUESTS))) delete this.requests[project];
+  }
+
+  setRequest(project: string, summary: string): KanbanProjectRequest | null {
+    const request = summary ? { summary, updated_at: this.now() } : null;
+    if (request) {
+      delete this.requests[project];
+      this.requests[project] = request;
+    } else delete this.requests[project];
+    this.trimRequests();
+    this.save();
+    return request;
+  }
 
   private queue: Promise<unknown> = Promise.resolve();
 
@@ -142,14 +171,14 @@ export class KanbanStore {
   get(id: string): KanbanCard | undefined { return this.cards.find((card) => card.id === id); }
 
   private save(): void {
-    writeStateDocument(this.path, `${JSON.stringify({ cards: this.cards }, null, 2)}\n`, this.damaged);
+    writeStateDocument(this.path, `${JSON.stringify({ cards: this.cards, requests: this.requests }, null, 2)}\n`, this.damaged);
     this.damaged = false;
   }
 
   add(title: string, note: string, sourceWorkspaceId: string | null, origin: string | null = null): KanbanCard {
     const at = this.now();
     const card: KanbanCard = {
-      id: randomUUID(), title, note, origin, started_at: null, column: "parking", created_at: at, updated_at: at, source_workspace_id: sourceWorkspaceId,
+      id: randomUUID(), title, note, origin, awaiting_approval: false, approval_prompt: null, started_at: null, column: "parking", created_at: at, updated_at: at, source_workspace_id: sourceWorkspaceId,
       repo_root: null, base_branch: null, branch: null, worktree_path: null, workspace_id: null, pane_id: null, agent: null, closed_at: null, merge_commit: null,
       branch_head: null, closed_outside: false, images: [],
       implementer_agent: null, implementer_pane_id: null, fallback_agent: null, auto_continue: false, launch_args: {}, limit: null, continued: null,
@@ -484,7 +513,7 @@ export async function closeCard(store: KanbanStore, deps: KanbanDeps, id: string
   }
 
   const head = await deps.git(repoRoot, ["rev-parse", `refs/heads/${base}`]);
-  return store.change(id, { column: "closed", closed_at: Date.now(), merge_commit: head.code === 0 ? head.stdout.trim() : null, workspace_id: null, pane_id: null, implementer_pane_id: null, limit: null });
+  return store.change(id, { column: "closed", awaiting_approval: false, approval_prompt: null, closed_at: Date.now(), merge_commit: head.code === 0 ? head.stdout.trim() : null, workspace_id: null, pane_id: null, implementer_pane_id: null, limit: null });
 }
 
 /**
@@ -533,7 +562,7 @@ export async function sweepCards(store: KanbanStore, deps: KanbanDeps): Promise<
         if (removed.code !== 0) { console.error(`kanban: cannot remove the worktree of ${branch}: ${said(removed)}`); continue; }
       }
       const baseHead = await deps.git(repoRoot, ["rev-parse", `refs/heads/${base}`]);
-      store.change(card.id, { column: "closed", closed_at: Date.now(), closed_outside: true, merge_commit: baseHead.code === 0 ? baseHead.stdout.trim() : null, workspace_id: null, pane_id: null, implementer_pane_id: null, limit: null });
+      store.change(card.id, { column: "closed", awaiting_approval: false, approval_prompt: null, closed_at: Date.now(), closed_outside: true, merge_commit: baseHead.code === 0 ? baseHead.stdout.trim() : null, workspace_id: null, pane_id: null, implementer_pane_id: null, limit: null });
       changed = true;
     } catch (error) {
       console.error(`kanban: cannot check ${branch}: ${error instanceof Error ? error.message : String(error)}`);
@@ -571,7 +600,20 @@ export async function handleKanbanRequest(request: Request, pathname: string, st
   setRequestRoute(pathname);
   if (pathname === "/api/kanban/dashboard") {
     if (request.method !== "GET") return badRequest("method_not_allowed", "use GET");
-    try { return jsonResponse(await kanbanDashboard(store.list(), deps, options)); } catch (error) { return errorResponse(error); }
+    try { return jsonResponse(await kanbanDashboard(store.list(), deps, { ...options, requests: store.projectRequests() })); } catch (error) { return errorResponse(error); }
+  }
+  const requestRoute = /^\/api\/kanban\/projects\/([^/]+)\/request$/.exec(pathname);
+  if (requestRoute) {
+    if (request.method !== "PUT") return badRequest("method_not_allowed", "use PUT");
+    let project: string;
+    try { project = decodeURIComponent(requestRoute[1]!); } catch { return badRequest("invalid_project", "project must be URL encoded correctly"); }
+    if (!project.trim() || /[/\\]/.test(project)) return badRequest("invalid_project", "project must be a non-empty name without path separators");
+    const payload = await readJsonObject<Record<string, unknown>>(request);
+    if (payload instanceof Response) return payload;
+    if (typeof payload["summary"] !== "string") return badRequest("invalid_summary", "summary must be a string");
+    const summary = payload["summary"].trim().replace(/[\r\n\u2028\u2029]+/g, " ");
+    if (Array.from(summary).length > MAX_REQUEST_SUMMARY_CHARS) return badRequest("invalid_summary", `summary must be at most ${MAX_REQUEST_SUMMARY_CHARS} characters`);
+    try { return jsonResponse({ project, request: store.setRequest(project, summary) }); } catch (error) { return kanbanError(error); }
   }
   if (pathname === "/api/kanban/image" && request.method === "GET") {
     const query = new URL(request.url).searchParams;
@@ -635,6 +677,17 @@ export async function handleKanbanRequest(request: Request, pathname: string, st
       const text = cardText(payload, false);
       if (text instanceof Response) return text;
       const patch: Partial<KanbanCard> = { ...text };
+      if (payload["awaiting_approval"] !== undefined || payload["approval_prompt"] !== undefined) {
+        if (card.column === "closed") return conflictResponse("card_closed", "a closed card cannot await approval");
+        if (payload["awaiting_approval"] !== undefined && typeof payload["awaiting_approval"] !== "boolean") return badRequest("invalid_awaiting_approval", "awaiting_approval must be a boolean");
+        const prompt = payload["approval_prompt"];
+        if (prompt !== undefined && prompt !== null && typeof prompt !== "string") return badRequest("invalid_approval_prompt", "approval_prompt must be a string or null");
+        const trimmed = typeof prompt === "string" ? prompt.trim() : null;
+        if (trimmed && Array.from(trimmed).length > MAX_APPROVAL_PROMPT_CHARS) return badRequest("invalid_approval_prompt", `approval_prompt must be at most ${MAX_APPROVAL_PROMPT_CHARS} characters`);
+        if (typeof payload["awaiting_approval"] === "boolean") patch.awaiting_approval = payload["awaiting_approval"];
+        if (prompt !== undefined) patch.approval_prompt = trimmed || null;
+        if (patch.awaiting_approval === false) patch.approval_prompt = null;
+      }
       if (payload["source_workspace_id"] !== undefined) {
         if (card.column !== "parking") return conflictResponse("card_started", "a started card keeps its project");
         const source = workspaceIdOf(payload["source_workspace_id"]);

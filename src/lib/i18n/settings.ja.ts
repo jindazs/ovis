@@ -92,7 +92,6 @@ export const SETTINGS_JA: Record<string, string> = {
   "Context left on agent rows": "エージェント行に残りのコンテキスト",
   "Agents order": "エージェントの並び順",
   "Waiting first": "応答待ちを先頭",
-  "Workspaces": "ワークスペース順",
   "Activity": "アクティビティ順",
   "Agent logos": "エージェントのロゴ",
   "Color": "カラー",

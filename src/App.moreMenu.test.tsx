@@ -19,7 +19,7 @@ const snapshot: SessionSnapshot = {
 };
 
 let page: Page;
-beforeEach(() => { page = openPage("http://localhost:4880/"); });
+beforeEach(() => { page = openPage("http://localhost:4880/?pane=p1&view=terminal"); });
 afterEach(async () => { await page.close(); });
 
 async function withPhoneMore(check: (page: Page, dismissKeyboard: () => Promise<void>) => Promise<void>): Promise<void> {
@@ -103,5 +103,19 @@ it.each([
     if (open === "more") await press("pane-group");
     await press(command);
     expect([...page.window.document.body.querySelectorAll("h2")].map((heading) => heading.textContent)).toContain(title);
+  });
+});
+
+
+it("opens Home on an address without navigation and returns through the existing Workspaces menu", async () => {
+  page.window.history.replaceState(null, "", "/");
+  await withPhoneMore(async (page) => {
+    expect(page.container.querySelector(".home-heading")?.textContent).toBe("Home");
+    expect(page.window.location.search).toBe("");
+    await act(async () => { (page.window.document.body.querySelector('button[data-item="workspaces"]') as unknown as HTMLButtonElement).click(); });
+    expect(page.container.querySelector(".home-screen")).toBeNull();
+    await act(async () => { page.one<HTMLButtonElement>('button[aria-label="Home"]').click(); });
+    expect(page.container.querySelector(".home-screen")).not.toBeNull();
+    expect(page.window.location.search).toBe("");
   });
 });

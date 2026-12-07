@@ -29,6 +29,7 @@ export interface ShownPlace {
   dialogMachineId?: string;
   rosterOut?: boolean;
   mode?: boolean;
+  home?: boolean;
 }
 
 export type AddressBarRefs = ReturnType<typeof addressBarRefs>;
@@ -59,6 +60,7 @@ export function useAddressBarOf(place: ShownPlace, refs: AddressBarRefs, app: {
   refs.machines.current = rosterOut ? [] : [machine];
   useLayoutEffect(() => { refs.selection.current = { machineId, paneId, generation: 0 }; }, [machineId, paneId]);
   useAddressBar({
+    home: place.home,
     inbox: { shown: inbox.open && inbox.enabled, enabled: inbox.enabled, show: app.showInbox, leave: app.leaveInbox },
     mode: mode === undefined ? undefined : { on: mode, lands: () => new URLSearchParams(window.location.search).get("app") === "inbox" },
     newSessionOpen, newSessionMachineId: dialogMachineId ?? machineId, newFields, sidebarCollapsed, snapshot, selectedPaneId: paneId, selectedPane: pane,

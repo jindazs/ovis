@@ -115,7 +115,9 @@ describe("start and close", () => {
     await expect(closeCard(store, deps, card.id)).rejects.toThrow(new KanbanConflict("agent_working", "the agent is still working in this worktree"));
     panes.length = 0;
 
+    store.change(card.id, { awaiting_approval: true, approval_prompt: "Close?" });
     const closed = await closeCard(store, deps, card.id);
+    expect(closed).toMatchObject({ awaiting_approval: false, approval_prompt: null });
     expect(closed.column).toBe("closed");
     expect(readFileSync(join(repo, "hello.txt"), "utf8")).toBe("hi\n");
     expect(await git(repo, "log", "-1", "--format=%s")).toBe("Add a greeting");
@@ -230,8 +232,10 @@ describe("closing what was merged outside the board", () => {
     await git(repo, "merge", "-q", "--no-edit", "kanban/test");
     await git(wt, "checkout", "-q", "--detach");
     await git(repo, "branch", "-d", "kanban/test");
+    store.change(id, { awaiting_approval: true, approval_prompt: "Close?" });
     expect(await sweepCards(store, deps)).toBe(true);
     const card = store.get(id)!;
+    expect(card).toMatchObject({ awaiting_approval: false, approval_prompt: null });
     expect(card.column).toBe("closed");
     expect(card.closed_outside).toBe(true);
     expect(card.merge_commit).toBe(await git(repo, "rev-parse", "main"));
@@ -748,5 +752,99 @@ describe("kanban dashboard", () => {
       expect(body.entries).toHaveLength(2);
       expect(body.entries[0]).toMatchObject({ git: null, state: "working" });
     }
+  });
+});
+
+
+describe("Home dashboard contract", () => {
+  it("loads old cards with approval defaults and persists approval updates in every open column", async () => {
+    const { state, store, deps } = await fixture();
+    const card = store.add("Approval", "", null);
+    const old = { ...card } as Partial<KanbanCard>;
+    delete old.awaiting_approval;
+    delete old.approval_prompt;
+    writeFileSync(join(state, "kanban.json"), JSON.stringify({ cards: [old] }));
+    expect(new KanbanStore(state).get(card.id)).toMatchObject({ awaiting_approval: false, approval_prompt: null });
+    const update = (patch: unknown) => handleKanbanRequest(new Request("http://localhost/api/kanban/update", { method: "POST", body: JSON.stringify({ id: card.id, ...patch as object }) }), "/api/kanban/update", store, deps, { timeout: () => {} });
+    for (const column of ["parking", "active", "done"] as const) {
+      store.change(card.id, { column });
+      expect((await update({ awaiting_approval: true, approval_prompt: "  Ship it?  " }))!.status).toBe(200);
+      expect(new KanbanStore(state).get(card.id)).toMatchObject({ awaiting_approval: true, approval_prompt: "Ship it?" });
+      expect((await update({ approval_prompt: null }))!.status).toBe(200);
+      expect(store.get(card.id)?.approval_prompt).toBeNull();
+      await update({ approval_prompt: "Again?" });
+      await update({ awaiting_approval: false, approval_prompt: "Ignore this" });
+      expect(store.get(card.id)).toMatchObject({ awaiting_approval: false, approval_prompt: null });
+    }
+    for (const patch of [{ awaiting_approval: null }, { awaiting_approval: "true" }, { approval_prompt: 1 }, { approval_prompt: [] }, { approval_prompt: "😀".repeat(201) }]) expect((await update(patch))!.status).toBe(400);
+    expect((await update({ awaiting_approval: true, approval_prompt: " 😀" + "😀".repeat(199) + " " }))!.status).toBe(200);
+    expect(Array.from(store.get(card.id)!.approval_prompt!)).toHaveLength(200);
+    await update({ approval_prompt: "  " });
+    expect(store.get(card.id)?.approval_prompt).toBeNull();
+    store.change(card.id, { column: "closed" });
+    expect((await update({ awaiting_approval: true }))!.status).toBe(409);
+    expect((await update({ approval_prompt: null }))!.status).toBe(409);
+  });
+
+  it("validates, normalizes, deletes and persists requests for URL-decoded unknown project names", async () => {
+    const { store, state, deps } = await fixture();
+    const path = `/api/kanban/projects/${encodeURIComponent("Unknown 日本語")}/request`;
+    const put = (body: unknown, method = "PUT", route = path) => handleKanbanRequest(new Request(`http://localhost${route}`, { method, body: JSON.stringify(body) }), route, store, deps, { timeout: () => {} });
+    expect((await put({ summary: "  First\r\nsecond\nthird  " }))!.status).toBe(200);
+    expect(new KanbanStore(state).projectRequests()["Unknown 日本語"]).toMatchObject({ summary: "First second third" });
+    expect((await put({ summary: " 😀" + "😀".repeat(299) + " " }))!.status).toBe(200);
+    for (const summary of [undefined, null, 3, {}, [], "😀".repeat(301)]) expect((await put({ summary }))!.status).toBe(400);
+    expect((await put({ summary: "x" }, "POST"))!.status).toBe(400);
+    expect((await put({ summary: "x" }, "PUT", "/api/kanban/projects/%zz/request"))!.status).toBe(400);
+    for (const project of ["P%2Fname", "P%5Cname"]) expect((await put({ summary: "x" }, "PUT", `/api/kanban/projects/${project}/request`))!.status).toBe(400);
+    expect((await put({ summary: "x" }, "PUT", "/api/kanban/projects/%20/request"))!.status).toBe(400);
+    expect(await (await put({ summary: " \n " }))!.json()).toEqual({ project: "Unknown 日本語", request: null });
+    expect(new KanbanStore(state).projectRequests()).toEqual({});
+    // Object prototype names are project names too.
+    const prototype = "/api/kanban/projects/__proto__/request";
+    expect((await put({ summary: "Safe" }, "PUT", prototype))!.status).toBe(200);
+    expect(new KanbanStore(state).projectRequests()["__proto__"]?.summary).toBe("Safe");
+  });
+
+  it("bounds requests to the 100 most recently updated entries, including on load", async () => {
+    const { state } = await fixture();
+    let now = 0;
+    const store = new KanbanStore(state, () => ++now);
+    for (let i = 0; i < 100; i++) store.setRequest(`P${i}`, "Request");
+    store.setRequest("P0", "Refreshed");
+    store.setRequest("P100", "Newest");
+    const requests = new KanbanStore(state).projectRequests();
+    expect(Object.keys(requests)).toHaveLength(100);
+    expect(requests["P0"]?.summary).toBe("Refreshed");
+    expect(requests["P1"]).toBeUndefined();
+    const oversized = Object.fromEntries(Array.from({ length: 102 }, (_, i) => [`P${i}`, { summary: "x", updated_at: i }]));
+    writeFileSync(join(state, "kanban.json"), JSON.stringify({ cards: [], requests: { ...oversized, invalid: { summary: 1 }, long: { summary: "x".repeat(301), updated_at: 300 } } }));
+    const loaded = new KanbanStore(state).projectRequests();
+    expect(Object.keys(loaded)).toHaveLength(100);
+    expect(loaded["P0"]).toBeUndefined();
+    expect(loaded["P101"]?.updated_at).toBe(101);
+  });
+
+  it("matches requests by displayed name before project key and returns only the two newest recent closures", async () => {
+    const { store, deps, repo, state, clock } = await fixture();
+    for (const [index, age] of [5, 1, 3, 31].entries()) {
+      const card = store.add(`Closed ${index}`, "", null);
+      store.change(card.id, { repo_root: repo, column: "closed", closed_at: clock.now - age * 86_400_000 });
+    }
+    writeFileSync(join(state, "projects.json"), JSON.stringify({ projects: { Named: { path: repo } } }));
+    store.setRequest(repo, "Path request");
+    const read = async () => {
+      const path = "/api/kanban/dashboard";
+      return (await (await handleKanbanRequest(new Request(`http://localhost${path}`), path, store, deps, { timeout: () => {} }, { stateDir: state }))!.json()) as KanbanDashboard;
+    };
+    expect((await read()).projects[0]?.request?.summary).toBe("Path request");
+    store.setRequest("Named", "Name request");
+    const dashboard = await read();
+    expect(dashboard.projects[0]?.request?.summary).toBe("Name request");
+    expect(dashboard.projects[0]?.recent_closed.map((card) => card.title)).toEqual(["Closed 1", "Closed 2"]);
+    expect(dashboard.dispatcher).toMatchObject({ state: "none", pane_id: null, workspace_id: null, candidates: [], source: "auto" });
+    store.setRequest("Named", "");
+    store.setRequest(repo, "");
+    expect((await read()).projects[0]?.request).toBeNull();
   });
 });

@@ -110,14 +110,14 @@ export function KanbanDashboard({ dashboard, error, snapshot, projects, onOpenPa
 }
 
 /** Codex's usage overview, kept read-only beside the dashboard's work states. */
-function DashboardUsage() {
+export function DashboardUsage({ compact = false }: { compact?: boolean }) {
   const t = useT();
   const { settings } = useSettings();
   const { report } = useUsage(settings.showUsage);
   const shown = orderProviders(report?.providers ?? [], settings.usageOrder)
     .filter((usage) => (usage.id === "claude" || usage.id === "codex") && !settings.usageHidden.includes(usage.key));
   if (!settings.showUsage || shown.length === 0) return null;
-  return <section className="kanban-usage" aria-label={t("Usage")}>
+  return <section className={`kanban-usage${compact ? " home-usage" : ""}`} aria-label={t("Usage")}>
     <h3 className="kanban-column-title">{t("Usage")}</h3>
     <div className="kanban-project-grid">{shown.map((usage) => {
       const summary = resetCreditsSummary(usage);
@@ -127,7 +127,7 @@ function DashboardUsage() {
         <strong>{usageName(usage)}</strong>
         {statusWindows(usage).map((window) => {
           const reset = formatResetIn(window.resets_at, Date.now());
-          return <div key={window.kind} className="kanban-card-meta">{windowLabel(window)} · {formatPercent(window.used_percent)}{reset && ` · ${t("Resets in {time}", { time: reset })}`}</div>;
+          return <div key={window.kind} className={`kanban-card-meta${compact ? window.used_percent >= 95 ? " home-usage-danger" : window.used_percent >= 80 ? " home-usage-warning" : "" : ""}`}>{windowLabel(window)} · {formatPercent(window.used_percent)}{reset && ` · ${t("Resets in {time}", { time: reset })}`}</div>;
         })}
         <div title={title}>{summary.state === "some"
           ? t("Reset credits: {n} available · {expiry}", { n: summary.count, expiry: expiry(summary.earliest) })

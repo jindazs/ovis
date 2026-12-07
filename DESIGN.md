@@ -7117,6 +7117,30 @@ Tailscale Serve is the user's decision, and all discovery is read-only. Ovis nev
 service command or adds a proxy.
 
 The dashboard's read-only Usage section follows [Codex's usage overview](https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan), keeping plan windows beside [banked reset](https://help.openai.com/en/articles/20001498) counts and expiry. It respects account order and visibility in both dashboard views. With the user's consent (2026-12-07), Claude reset credits are read from the private, experimental `cedar_ember` block of `/api/oauth/usage?cedar_ember=1` that Claude Code itself uses, in the same single usage request. This follows Claude Code's usage source and the existing Codex dashboard display; because the block is private, any change in its shape falls back to unknown. Using a reset is not implemented. No reset redemption action is exposed.
+
+## Home: dashboard and dispatcher chat
+
+A page opened without navigation parameters lands on Home: Dashboard on the left, a chat with the
+dispatcher on the right. Every existing link (`ws`, `pane`, `view`, `settings` and the rest, as
+notifications and the iOS app use them) lands exactly as before; the header's Home button and the
+More menu (Home, Work board, Workspaces) move between Home and the existing screens. From 900px
+the panes sit side by side with a draggable, keyboard-adjustable divider (30–70%, remembered per
+browser); below that one pane shows at a time with a bottom Dashboard | Chat switch (above the safe
+area) whose Chat button carries a dot when the dispatcher wrote while Dashboard was shown.
+
+Dashboard starts with one compact usage card for Claude and Codex (5h and weekly use, time to reset,
+reset credits; warning from 80%, danger from 95%), then a two-column Project | Status table. Status
+holds the dispatcher's short request summary, then open cards as title + mark: Awaiting approval,
+Stopped (stuck or needs input), Ready for review, Working (usage limit as a sub-label), Waiting to
+close. Projects sort by their strongest mark in that order; projects with no open card collapse into
+No activity. Under each project name, up to two recently closed cards with dates. A card opens its
+pane (or the work board); a project name prefixes the chat input with `[<project>] ` and focuses it.
+
+The chat reads the dispatcher's conversation through the existing conversation API and sends through
+the same queued submit as the composer (a keep-size attachment, never raw keys). A refused send keeps
+the text as a draft; nothing is resent on reconnect. When the dispatcher is idle and its last answer
+asks for approval, Approve / Hold buttons send a fixed reply; an approval-waiting card has the same
+pair, naming the project and card. Existing tokens, buttons and the usage helpers supply all styles.
 ## Local Markdown images in Chat
 
 User attachment galleries keep the existing Codex-style image presentation. Composer uploads

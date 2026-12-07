@@ -35,6 +35,10 @@ import { MEMORY_JA } from "./i18n/memory.ja.ts";
  * in English. Placeholders in braces keep their English names.
  */
 const BASE: Record<string, string> = {
+  "Workspaces": "ワークスペース順",
+  "Send": "送信",
+  "You": "あなた",
+  "Home": "ホーム",
   "Connect devices": "デバイス接続",
   "PCs & devices": "PCとデバイス",
   "Rename…": "名前を変更…",
