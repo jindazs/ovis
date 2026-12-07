@@ -204,6 +204,8 @@ export interface DispatcherInfo {
 }
 
 export interface KanbanProjectStatus {
+  /** Latest owned card creation, update, start or close, or request update, in epoch ms; null when absent. */
+  last_activity_at: number | null;
   request: KanbanProjectRequest | null;
   recent_closed: { id: string; title: string; closed_at: number }[];
   key: string; name: string; summary: string | null; repo_root: string; missing: boolean; testflight: boolean;

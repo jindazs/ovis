@@ -15,7 +15,7 @@ export const KANBAN_JA: Record<string, string> = {
   "[{project}] Approve {title}": "[{project}] {title} を承認",
   "[{project}] Hold {title}": "[{project}] {title} は保留",
   "Hold": "保留",
-  "No activity ({n})": "動きなし ({n})",
+  "No activity for 30+ days ({n})": "30日以上動きなし ({n})",
   "No projects yet": "プロジェクトはまだありません",
   "Dispatcher chat": "ディスパッチャーチャット",
   "Choose a dispatcher": "ディスパッチャーを選択",

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import type { DispatcherInfo, KanbanDashboard, KanbanDashboardEntry, KanbanProjectStatus } from "../../shared/kanban.ts";
 import type { ConversationTurn } from "../../shared/protocol.ts";
-import { assistantRevision, buildHomeRows, chosenDispatcher, clampSplit, detectApproval, homeLayout, homeMark, sortHomeRows, startsAtHome } from "./home.ts";
+import { assistantRevision, buildHomeRows, chosenDispatcher, clampSplit, detectApproval, homeLayout, homeMark, HOME_IDLE_FOLD_MS, isHomeIdle, sortHomeRows, startsAtHome } from "./home.ts";
 const entry = (state: KanbanDashboardEntry["state"], awaiting = false, column: KanbanDashboardEntry["card"]["column"] = "active"): KanbanDashboardEntry => ({ state, updated_at: 0, card: { id: state, title: state, column, awaiting_approval: awaiting } } as KanbanDashboardEntry);
 const turn = (text: string, role: "assistant" | "user" = "assistant"): ConversationTurn => ({ role, ts: null, parts: [{ kind: "text", text }] });
 const project = (name: string, ids: string[]): KanbanProjectStatus => ({ name, key: name, card_ids: ids, request: null, recent_closed: [] } as unknown as KanbanProjectStatus);
@@ -26,7 +26,7 @@ describe("Home projection", () => {
     projects[0]!.recent_closed = [{ id: "closed", title: "Shipped", closed_at: 20 }];
     const rows = buildHomeRows({ entries, projects } as KanbanDashboard);
     expect(rows.map((row) => row.project.name)).toEqual(["Approval", "Stopped", "Review", "Working", "Idle", "Empty"]);
-    expect(rows.map((row) => row.tier)).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(rows.map((row) => row.tier)).toEqual([0, 1, 2, 3, 4, 6]);
     expect(rows[4]!.cards.map((card) => card.mark)).toEqual(["done"]);
     expect(rows[3]!.project).toBe(projects[0]!);
     expect(sortHomeRows([...rows].reverse())).toEqual(rows);
@@ -39,9 +39,39 @@ describe("Home projection", () => {
     projects.push(project("Quiet", []));
     const rows = buildHomeRows({ entries, projects } as KanbanDashboard);
     expect(rows.map((row) => row.project.name)).toEqual(["Requested", "Recent", "Alpha", "Zulu", "Done", "Quiet"]);
-    expect(rows.map((row) => row.tier)).toEqual([3, 3, 3, 3, 4, 5]);
+    expect(rows.map((row) => row.tier)).toEqual([3, 3, 3, 3, 4, 6]);
     expect(rows[4]!.cards[0]!.mark).toBe("done");
-    expect(rows.filter((row) => row.tier === 5).map((row) => row.project.name)).toEqual(["Quiet"]);
+    expect(rows.filter((row) => row.tier === 6).map((row) => row.project.name)).toEqual(["Quiet"]);
+  });
+  it("folds at exactly 30 days or without activity, but keeps old open cards visible", () => {
+    const now = 40 * 24 * 60 * 60 * 1000, day = HOME_IDLE_FOLD_MS / 30;
+    for (const [age, idle] of [[29, false], [30, true], [31, true]] as const) {
+      const p = { ...project(`${age}`, []), last_activity_at: now - age * day };
+      expect(isHomeIdle(p, now)).toBe(idle);
+      expect(buildHomeRows({ entries: [], projects: [p], generated_at: now } as unknown as KanbanDashboard)[0]!.tier).toBe(idle ? 6 : 5);
+    }
+    expect(isHomeIdle({ ...project("None", []), last_activity_at: null }, now)).toBe(true);
+    expect(isHomeIdle(project("Legacy", []), now)).toBe(true);
+    const p = { ...project("Old open", ["working"]), last_activity_at: 0 };
+    expect(buildHomeRows({ entries: [entry("working")], projects: [p], generated_at: now } as unknown as KanbanDashboard)[0]!.tier).toBe(3);
+  });
+  it("orders all seven tiers and recent empty projects by last activity", () => {
+    const now = HOME_IDLE_FOLD_MS * 2;
+    const entries = [entry("review", true), entry("stuck"), entry("review"), entry("working"), entry("done", false, "done")];
+    entries[0] = { ...entries[0]!, card: { ...entries[0]!.card, id: "approval" } };
+    const projects = entries.map(({ card }) => ({ ...project(card.id, [card.id]), last_activity_at: 0 }));
+    projects.push({ ...project("Older", []), last_activity_at: now - 20 }, { ...project("Newer", []), last_activity_at: now - 10 }, { ...project("Idle", []), last_activity_at: 0 });
+    const rows = buildHomeRows({ entries, projects: projects.reverse(), generated_at: now } as KanbanDashboard);
+    expect(rows.map((row) => row.tier)).toEqual([0, 1, 2, 3, 4, 5, 5, 6]);
+    expect(rows.slice(5, 7).map((row) => [row.project.name, row.updated_at])).toEqual([["Newer", now - 10], ["Older", now - 20]]);
+  });
+  it("orders a tier by a card's newer progress or commit time over the project's last activity", () => {
+    const now = HOME_IDLE_FOLD_MS * 2;
+    const committed = { ...entry("working"), updated_at: now - 10, card: { ...entry("working").card, id: "committed" } };
+    const edited = { ...entry("working"), updated_at: now - 30, card: { ...entry("working").card, id: "edited" } };
+    const projects = [{ ...project("Edited", ["edited"]), last_activity_at: now - 20 }, { ...project("Committed", ["committed"]), last_activity_at: now - 40 }];
+    const rows = buildHomeRows({ entries: [edited, committed], projects, generated_at: now } as unknown as KanbanDashboard);
+    expect(rows.map((row) => [row.project.name, row.tier, row.updated_at])).toEqual([["Committed", 3, now - 10], ["Edited", 3, now - 20]]);
   });
   it("sorts a project's cards by priority then recency", () => {
     const entries = [entry("working"), entry("review"), { ...entry("review"), updated_at: 2, card: { ...entry("review").card, id: "new" } }, entry("needs_input")];

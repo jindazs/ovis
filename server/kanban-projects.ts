@@ -108,7 +108,7 @@ export async function projectDashboard(cards: KanbanCard[], entries: KanbanDashb
   const add = (path: string, name: string, workspace: string | null = null, override = false) => {
     const key = projectKey(path);
     let project = projects.get(key);
-    if (!project) { project = { key, name, summary: null, request: null, recent_closed: [], repo_root: key, missing: !existsSync(path), testflight: false, workspace_id: workspace, counts: { working: 0, review: 0, limit: 0, attention: 0 }, representative_card_id: null, card_ids: [], git: null, services: [] }; projects.set(key, project); }
+    if (!project) { project = { key, name, summary: null, request: null, last_activity_at: null, recent_closed: [], repo_root: key, missing: !existsSync(path), testflight: false, workspace_id: workspace, counts: { working: 0, review: 0, limit: 0, attention: 0 }, representative_card_id: null, card_ids: [], git: null, services: [] }; projects.set(key, project); }
     if (override) project.name = name;
     if (workspace) project.workspace_id = workspace;
     return project;
@@ -123,8 +123,12 @@ export async function projectDashboard(cards: KanbanCard[], entries: KanbanDashb
   const pending: { project: KanbanProjectStatus; service: ServiceConfig; listener?: (typeof listeners)[number] }[] = [];
   await mapCards([...projects.values()], async (project) => {
     const workspaceIds = new Set(workspaces.filter((workspace) => workspace.worktree && !workspace.worktree.is_linked_worktree && projectKey(workspace.worktree.repo_root) === project.key).map((workspace) => workspace.workspace_id));
-    const own = entries.filter(({ card }) => (card.repo_root && projectKey(card.repo_root) === project.key) || (card.source_workspace_id && workspaceIds.has(card.source_workspace_id)));
+    const owns = (card: KanbanCard) => (card.repo_root && projectKey(card.repo_root) === project.key) || (card.source_workspace_id && workspaceIds.has(card.source_workspace_id));
+    const own = entries.filter(({ card }) => owns(card));
     project.request = options.requests?.[project.name] ?? options.requests?.[project.key] ?? null;
+    const activity = cards.filter(owns).flatMap((card) => [card.created_at, card.updated_at, card.started_at, card.closed_at]).filter((at): at is number => at != null);
+    if (project.request) activity.push(project.request.updated_at);
+    project.last_activity_at = activity.length ? Math.max(...activity) : null;
     project.recent_closed = own.flatMap(({ card }) => card.column === "closed" && card.closed_at !== null ? [{ id: card.id, title: card.title, closed_at: card.closed_at }] : [])
       .sort((a, b) => b.closed_at - a.closed_at).slice(0, 2);
     project.card_ids = own.map(({ card }) => card.id);

@@ -15,7 +15,7 @@ export const KANBAN_ZH: Record<string, string> = {
   "[{project}] Approve {title}": "[{project}] 批准 {title}",
   "[{project}] Hold {title}": "[{project}] 暂缓 {title}",
   "Hold": "暂缓",
-  "No activity ({n})": "无活动（{n}）",
+  "No activity for 30+ days ({n})": "30天以上无活动（{n}）",
   "No projects yet": "暂无项目",
   "Dispatcher chat": "调度员聊天",
   "Choose a dispatcher": "选择调度员",

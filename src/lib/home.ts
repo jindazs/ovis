@@ -21,15 +21,19 @@ export function homeMark(entry: KanbanDashboardEntry): HomeMark | null {
 export function sortHomeRows(rows: readonly HomeRow[]): HomeRow[] {
   return [...rows].sort((a, b) => a.tier - b.tier || b.updated_at - a.updated_at || a.project.name.localeCompare(b.project.name));
 }
-export function buildHomeRows(dashboard: KanbanDashboard): HomeRow[] {
+export const HOME_IDLE_FOLD_MS = 30 * 24 * 60 * 60 * 1000;
+export function isHomeIdle(project: KanbanProjectStatus, now: number): boolean {
+  return project.last_activity_at == null || now - project.last_activity_at >= HOME_IDLE_FOLD_MS;
+}
+export function buildHomeRows(dashboard: KanbanDashboard, now = dashboard.generated_at): HomeRow[] {
   return sortHomeRows(dashboard.projects.map((project) => {
     const ids = new Set(project.card_ids);
     const cards = dashboard.entries.flatMap((entry): HomeCard[] => {
       const mark = homeMark(entry);
       return ids.has(entry.card.id) && mark ? [{ entry, mark }] : [];
     }).sort((a, b) => priority[a.mark] - priority[b.mark] || b.entry.updated_at - a.entry.updated_at);
-    return { project, cards, tier: cards.reduce((tier, card) => Math.min(tier, priority[card.mark]), 5),
-      updated_at: Math.max(0, project.request?.updated_at ?? 0, ...(project.recent_closed ?? []).map((card) => card.closed_at), ...cards.map(({ entry }) => entry.updated_at)) };
+    return { project, cards, tier: cards.reduce((tier, card) => Math.min(tier, priority[card.mark]), isHomeIdle(project, now) ? 6 : 5),
+      updated_at: Math.max(project.last_activity_at ?? 0, project.request?.updated_at ?? 0, ...(project.recent_closed ?? []).map((card) => card.closed_at), ...cards.map(({ entry }) => entry.updated_at)) };
   }));
 }
 export const turnText = (turn: ConversationTurn): string => turn.parts.flatMap((part) => part.kind === "text" ? [part.text] : []).join("\n");

@@ -16,7 +16,7 @@
 .home-project-name, .home-card-open { background: transparent; border: 0; padding: var(--space-1) 0; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
 .home-project-name { font-weight: 600; }
 .home-project-name:hover, .home-card-open:hover { color: var(--accent); }
-.home-recent { font-size: var(--fs-xs); font-weight: normal; color: var(--text-dim); }
+.home-recent { margin-top: var(--space-2); font-size: var(--fs-xs); font-weight: normal; color: var(--text-dim); }
 .home-recent > div { margin-top: var(--space-1); }
 .home-recent time { white-space: nowrap; }
 .home-request { margin: 0 0 var(--space-2); }

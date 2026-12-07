@@ -89,6 +89,30 @@ it("unions canonical paths, counts states, selects priority then recency, and sk
   expect(reads.every((cwd) => cwd === repo)).toBe(true);
 });
 
+it("keeps activity from old closed cards, canonical roots, main workspaces and requests", async () => {
+  const state = temp(), repo = join(state, "repo"), alias = join(state, "alias");
+  mkdirSync(repo); symlinkSync(repo, alias, "dir");
+  const store = new KanbanStore(state), now = 60 * 24 * 60 * 60 * 1000, old = now - 31 * 24 * 60 * 60 * 1000;
+  const closed = { ...store.add("Old closed", "", null), repo_root: alias, column: "closed" as const, created_at: old - 3, updated_at: old - 2, started_at: old - 1, closed_at: old };
+  const deps = { git: async () => ({ code: 1, stdout: "", stderr: "" }) } as unknown as KanbanDeps;
+  const config = { projects: { App: { path: repo }, Empty: { path: join(state, "empty") }, Requested: { path: join(state, "requested") } }, config_error: null, dispatcher: null, projectsRoot: null };
+  const workspaces = [{ workspace_id: "main", worktree: { repo_root: repo, is_linked_worktree: false } }, { workspace_id: "linked", worktree: { repo_root: repo, is_linked_worktree: true } }] as SessionSnapshot["workspaces"];
+  const options = { stateDir: state, services, requests: { Requested: { summary: "Current goal", updated_at: now } } };
+  const result = await projectDashboard([closed], [], workspaces, deps, options, config);
+  expect(result.projects.find((project) => project.name === "App")).toMatchObject({ last_activity_at: old, card_ids: [], recent_closed: [] });
+  expect(result.projects.find((project) => project.name === "Empty")!.last_activity_at).toBeNull();
+  expect(result.projects.find((project) => project.name === "Requested")!.last_activity_at).toBe(now);
+  for (const field of ["created_at", "updated_at", "started_at", "closed_at"] as const) {
+    const card = { ...closed, repo_root: null, source_workspace_id: "main", [field]: now };
+    const updated = await projectDashboard([card], [], workspaces, deps, options, config);
+    expect(updated.projects.find((project) => project.name === "App")!.last_activity_at).toBe(now);
+  }
+  const linked = await projectDashboard([{ ...closed, repo_root: null, source_workspace_id: "linked" }], [], workspaces, deps, options, config);
+  expect(linked.projects.find((project) => project.name === "App")!.last_activity_at).toBeNull();
+  const requested = await projectDashboard([closed], [], workspaces, deps, { ...options, requests: { App: { summary: "Newer request", updated_at: now } } }, config);
+  expect(requested.projects.find((project) => project.name === "App")!.last_activity_at).toBe(now);
+});
+
 it("reads main-checkout git state and an upstream ahead count from a real isolated repository", async () => {
   const root = temp(), repo = join(root, "repo"), remote = join(root, "remote.git");
   const git = async (args: string[]) => { const result = await runGit(repo, args); expect(result.code).toBe(0); return result.stdout.trim(); };

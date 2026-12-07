@@ -155,7 +155,10 @@ describe("Home screen", () => {
     await page.render(createElement(SettingsProvider, { children: createElement(HomeScreen, { socket, snapshot: null, onBoard: board, onOpenPane: open }) }));
     expect(page.one(".home-dashboard-pane").hidden).toBe(false);
     expect(page.one(".home-idle").hasAttribute("open")).toBe(false);
-    expect(page.one(".home-idle summary").textContent).toBe("No activity (1)");
+    const projectRow = page.one(".home-dashboard > .home-projects tbody tr:first-child");
+    expect(projectRow.querySelector("th")!.textContent).toBe("Project");
+    expect(projectRow.querySelector("td .home-recent")!.textContent).toContain("Recent: Previously shipped ·");
+    expect(page.one(".home-idle summary").textContent).toBe("No activity for 30+ days (1)");
     expect(page.one(".home-dashboard > .home-projects .home-mark-done").textContent).toContain("Ready to close");
     expect(page.container.textContent).toContain("Previously shipped");
     await act(async () => { button("Project").click(); });
@@ -174,7 +177,7 @@ describe("Home screen", () => {
       card: { id: `label-${index}`, title: `Task ${index}`, column: state === "done" ? "done" : "active", awaiting_approval: index === 0 },
       state, updated_at: 0,
     })) as KanbanDashboardEntry[];
-    data.projects = [{ key: "P", name: "Project", card_ids: data.entries.map(({ card }) => card.id), request: null, recent_closed: [],
+    data.projects = [{ key: "P", name: "Project", card_ids: data.entries.map(({ card }) => card.id), request: null, last_activity_at: null, recent_closed: [],
       summary: null, repo_root: "/fake/project", missing: false, testflight: false, workspace_id: null,
       counts: { working: 1, review: 2, limit: 0, attention: 1 }, representative_card_id: null, git: null, services: [],
     }];

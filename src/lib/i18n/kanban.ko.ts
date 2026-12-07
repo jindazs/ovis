@@ -15,7 +15,7 @@ export const KANBAN_KO: Record<string, string> = {
   "[{project}] Approve {title}": "[{project}] {title} 승인",
   "[{project}] Hold {title}": "[{project}] {title} 보류",
   "Hold": "보류",
-  "No activity ({n})": "활동 없음 ({n})",
+  "No activity for 30+ days ({n})": "30일 이상 활동 없음 ({n})",
   "No projects yet": "아직 프로젝트가 없습니다",
   "Dispatcher chat": "디스패처 채팅",
   "Choose a dispatcher": "디스패처 선택",

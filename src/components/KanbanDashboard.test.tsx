@@ -64,7 +64,7 @@ describe("KanbanDashboard", () => {
 
 it("defaults to active project rows with facts, details and safe Open actions", () => {
   const project: KanbanProjectStatus = {
-    request: null, recent_closed: [], key: "/project", name: "Project", summary: "Project context", repo_root: "/project", missing: false, testflight: true, workspace_id: "w",
+    request: null, last_activity_at: null, recent_closed: [], key: "/project", name: "Project", summary: "Project context", repo_root: "/project", missing: false, testflight: true, workspace_id: "w",
     counts: { working: 2, review: 1, limit: 3, attention: 1 }, representative_card_id: "c", card_ids: ["c"],
     git: { branch: "main", dirty: true, upstream: "origin/main", ahead: 2, base_branch: "main", last_merge_at: 1000, last_merge_subject: "Merge project work" },
     services: [

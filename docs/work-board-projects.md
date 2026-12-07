@@ -144,3 +144,19 @@ The dispatcher reports what it was asked and what waits for approval; Home shows
   `"awaiting_approval": false` clears both. Closing a card clears them too.
 
 Both use the same authentication as the rest of `/api/kanban`.
+
+## Home
+
+Home's Project column shows the project name. Status shows the current request, open cards,
+and recent closed cards in that order. Each recent line includes its title and close date.
+
+Activity is the latest creation, update, start or close timestamp across all cards owned by the
+project, including closed cards older than 30 days, or the current request's update timestamp.
+Ownership matches a card's real repository path or its source workspace among the project's
+main-checkout workspaces. Projects with no open cards fold after at least 30 days without
+activity, including exactly 30 days; projects without any activity also fold. Open cards keep
+a project visible regardless of age.
+
+Rows appear in this order: awaiting approval, stopped, ready for review, working, waiting to
+close, projects with no open cards active within 30 days, then folded idle projects. Within each
+group, the newest activity comes first, followed by project name for ties.
