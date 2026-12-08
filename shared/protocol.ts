@@ -1370,6 +1370,9 @@ export interface PendingMessage {
   agent_only?: true;
 }
 
+/** GET /api/pane/pending?pane_id=…: read-only across owners; never grants an input lease. */
+export interface PanePendingResponse { pane_id: string; messages: PendingMessage[] }
+
 export type ClientMessage =
   /** Subscribe to this connection server's authorized machine document; requires machine-events. */
   | { type: "machine-events"; enabled: boolean; compact_agents?: boolean }

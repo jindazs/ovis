@@ -24,6 +24,7 @@ function fakeSocket() {
     on: (handler: (message: ServerMessage) => void) => { handlers.add(handler); return () => { handlers.delete(handler); }; },
     onDisconnect: (handler: () => void) => { disconnects.add(handler); return () => { disconnects.delete(handler); }; },
     outputAcknowledgement: mock(() => () => {}),
+    pendingAction: mock<HomeSocket["pendingAction"]>(async () => ({ ok: true })),
     submit: mock<HomeSocket["submit"]>(async () => ({ ok: true })),
     event(message: ServerMessage) { for (const handler of handlers) handler(message); },
     disconnect() { socket.connected = false; for (const handler of disconnects) handler(); },
@@ -41,6 +42,7 @@ afterEach(async () => {
 function setup() {
   page = openPage();
   spyOn(api, "fetchPaneConversation").mockResolvedValue(conversation());
+  spyOn(api, "fetchPanePending").mockResolvedValue(null);
   spyOn(usage, "useUsage").mockReturnValue({ report: null, loading: false, refresh() {} });
   return page;
 }

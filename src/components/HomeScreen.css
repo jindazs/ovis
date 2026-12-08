@@ -53,6 +53,7 @@
 .home-jump-latest { position: absolute; bottom: var(--space-2); left: 50%; transform: translateX(-50%); background: var(--bg-panel); }
 .home-jump-latest svg { width: 16px; height: 16px; }
 .home-transcript { flex: 1; min-height: 0; overflow: auto; overflow-wrap: anywhere; }
+.home-transcript .pending-messages { max-height: none; overflow: visible; }
 .home-turn { padding: var(--space-2); margin: var(--space-2) 0; }
 .home-turn.is-user { background: var(--bubble-bg); border: var(--hairline) solid var(--bubble-edge); border-radius: var(--radius-md); }
 .home-turn-role { font-size: var(--fs-xs); color: var(--text-dim); }
@@ -78,3 +79,15 @@
 .home-attachment button { position: absolute; top: 0; right: 0; }
 .home-attachment span, .home-attachment-note { font-size: var(--fs-sm); color: var(--text-dim); }
 .home-attachment-note { margin: 0; }
+
+.home-queue-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--space-5);
+  padding-inline: var(--space-1);
+  border-radius: var(--radius-md);
+  background: var(--bg-panel);
+  color: var(--text);
+  font-size: var(--fs-xs);
+}

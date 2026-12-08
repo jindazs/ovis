@@ -992,3 +992,19 @@ it("answers a scroll read on herdr-core without asking it, as hc keeps no viewpo
     herdr.herdrRpcCountingForTests(false);
   }
 });
+
+it("returns the read-only pending list shape with no-store and validates its query/method", async () => {
+  const message = { id: "pending-fixture", request_id: 7, text: "@/tmp/image.png I approve (fixture)", state: "queued" as const, created_at: "2026-12-01T00:00:00Z" };
+  const ask = (query: string, method = "GET") => {
+    const url = new URL(`http://x/api/pane/pending${query}`);
+    return handlePaneRequest(new Request(url, { method }), url, url.pathname, {
+      pendingMessages: async (paneId) => { expect(paneId).toBe("fixture:p1"); return [message]; },
+    });
+  };
+  const response = (await ask("?pane_id=fixture:p1"))!;
+  expect(response.status).toBe(200);
+  expect(response.headers.get("cache-control")).toBe("no-store");
+  expect(await response.json()).toEqual({ pane_id: "fixture:p1", messages: [message] });
+  expect((await ask(""))!.status).toBe(400);
+  expect((await ask("?pane_id=fixture:p1", "POST"))!.status).toBe(400);
+});

@@ -44,12 +44,14 @@ async function setup(withObserver = true, initiallyShown = true) {
   spyOn(page.window, "requestAnimationFrame").mockImplementation((callback) => { const id = ++frameId as unknown as Frame; frames.set(id, callback); return id; });
   spyOn(page.window, "cancelAnimationFrame").mockImplementation((id) => { frames.delete(id); });
   const read = spyOn(api, "fetchPaneConversation").mockResolvedValue(conversation("First"));
+  spyOn(api, "fetchPanePending").mockResolvedValue(null);
   const handlers = new Set<(message: ServerMessage) => void>();
   const socket: HomeSocket = {
     connected: true, attach() {}, detach() {}, watchConversation() {},
     canInput: () => true, canQueueMessages: () => true,
     on: (handler) => { handlers.add(handler); return () => { handlers.delete(handler); }; },
     onDisconnect: () => () => {}, outputAcknowledgement: () => () => {},
+    pendingAction: mock<HomeSocket["pendingAction"]>(async () => ({ ok: true })),
     submit: mock<HomeSocket["submit"]>(async () => ({ ok: true })),
   };
   function Harness({ shown, pane }: { shown: boolean; pane: string }) {

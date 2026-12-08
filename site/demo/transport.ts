@@ -1,3 +1,4 @@
+import type { KanbanDashboard } from "../../shared/kanban.ts";
 import { NO_AGENT_MESSAGE } from "../../shared/submit-outcome.ts";
 import { resolveHerdrKeys } from "../../shared/herdr-keys.ts";
 import type { AgentIntegration, AgentStatus, CommandForm, CommandOutcome, ConversationTurn, DevicePairedEvent, DevicePairedSeenEvent, DevicesRevokedAll, HealthAuth, IntegrationsResponse, Machine, MachineEvent, OmoActivity, OmoTask, PairedDevice, PairingCode, PaneBackgroundAgentDetail, PaneDirection, PaneFindMatch, PaneFindRequest, PaneMoved, PanePlan, PaneResized, PaneSplit, PaneSwapped, PaneZoomed, PendingMessage, PlanStep, PluginActionResult, PluginActions, PluginActionsResponse, PortalStatus, RelayStatus, SecuritySummary, ServerMessage, SessionSnapshot, SideQuestionAnswer, SlashCommand, TabMoved, TabMovedToWorkspace, UsageReport, WorkspaceCreated, WorkspaceInfo, WorktreeEntry, WorktreeInventory, WorktreeListing, WorktreeOpened, WorktreeRemoved } from "../../shared/protocol.ts";
@@ -1335,6 +1336,23 @@ async function route(url: URL, method: string, init: RequestInit | undefined, in
   }
   // the work board: the demo starts with an empty board and keeps parked ideas in memory; starting
   // and closing need a real repository and herdr worktrees, which the demo has none of
+  if (path === "/api/kanban/dashboard") {
+    if (method !== "GET") return error("method_not_allowed", "use GET", 400);
+    const snap = snapshot();
+    const dispatcher = snap.panes.find((pane) => pane.pane_id === panesFixture.api);
+    const projects = SPECS.filter((spec) => spec.agent !== null && !spec.worktreeOf && !spec.tabOf).flatMap((spec) => {
+      const pane = snap.panes.find((candidate) => keyOfPane.get(candidate.pane_id) === spec.key);
+      if (!pane) return [];
+      return [{ key: spec.key, name: spec.label, summary: spec.title, repo_root: pane.cwd ?? `/home/demo/${spec.label}`,
+        missing: false, testflight: false, workspace_id: pane.workspace_id, counts: { working: 0, review: 0, limit: 0, attention: 0 },
+        representative_card_id: null, card_ids: [], git: null, services: [], parked: [], recent_closed: [],
+        last_activity_at: Date.now(), request: { summary: spec.title, updated_at: Date.now() } }];
+    });
+    return noStore({ dispatcher: { state: dispatcher ? "configured" : "missing", pane_id: dispatcher?.pane_id ?? null,
+      workspace_id: dispatcher?.workspace_id ?? null, root: dispatcher?.cwd ?? null, source: "config",
+      candidates: dispatcher ? [{ pane_id: dispatcher.pane_id, workspace_id: dispatcher.workspace_id, label: "Demo dispatcher", agent_status: dispatcher.agent_status }] : [] },
+      entries: [], projects, generated_at: Date.now(), client_local: true, config_error: null } satisfies KanbanDashboard);
+  }
   if (path === "/api/kanban") return json({ cards: demoKanban }, 200, { "cache-control": "no-store" });
   if (path.startsWith("/api/kanban/")) return demoKanbanAction(path.slice("/api/kanban/".length), await bodyOf(init, input));
   if (path === "/api/seen") return method === "POST" ? noContent() : noStore({ finishes: [] });
@@ -1591,6 +1609,15 @@ async function route(url: URL, method: string, init: RequestInit | undefined, in
     const key = keyOfPane.get(paneId);
     const chat = key ? chats.get(key) : undefined;
     return json({ matches: chat ? searchTurns(chat.turns, pattern) : [], cursor: null } satisfies ConversationSearchResponse);
+  }
+  if (path === "/api/pane/pending") {
+    if (method !== "GET") return error("method_not_allowed", "use GET", 400);
+    if (!paneId) return error("missing_pane_id", "pane_id query parameter is required", 400);
+    const first = firstMessages.get(paneId);
+    const followups = [...sockets].flatMap((socket) => socket.pendingRows(paneId))
+      .sort((a, b) => Number(a.id.split("-").at(-1)) - Number(b.id.split("-").at(-1)));
+    const messages = [...(first ? [structuredClone(first)] : []), ...followups];
+    return noStore({ pane_id: paneId, messages });
   }
   if (path === "/api/pane/conversation") {
     const key = keyOfPane.get(paneId);
@@ -2708,6 +2735,10 @@ class DemoSocket extends EventTarget {
     submitToChat(paneId, pending.text);
     this.removePending(paneId, pending.id, "sent");
     return true;
+  }
+
+  pendingRows(paneId: string): PendingMessage[] {
+    return structuredClone(this.pending.get(paneId) ?? []);
   }
 
   pendingOrder(paneId: string): number {

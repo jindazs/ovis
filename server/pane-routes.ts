@@ -1,6 +1,6 @@
 /** The dispatcher in index.ts runs the access gate first. */
 import { withDataRoutes } from "./command-data-send.ts";
-import type { AgentRenameRequest, PaneDirection, PaneMoved, PaneResized, PaneSplit, PaneSwapped, PaneZoomed, ReadFormat, ReadSource } from "../shared/protocol.ts";
+import type { PanePendingResponse, PendingMessage, AgentRenameRequest, PaneDirection, PaneMoved, PaneResized, PaneSplit, PaneSwapped, PaneZoomed, ReadFormat, ReadSource } from "../shared/protocol.ts";
 import { mergeCatalogSources } from "./catalog-sources.ts";
 import { rememberPaneCommands, scanPaneCommands } from "./commands.ts";
 import { paneDocuments, paneFiles } from "./files.ts";
@@ -62,7 +62,7 @@ async function paneReason(paneId: string, reason: ReturnType<typeof unavailableR
   }
 }
 
-export type PaneStores = { codexHome?: string; grokHome?: string; museData?: string; opencodeDb?: string; devinDbPath?: string; hermesHome?: string; openCodeStateDir?: string; approvals?: Pick<ApprovalHub, "contextOf">; /** the device that asks, as FAP's audit names it */ closer?: string };
+export type PaneStores = { pendingMessages?: (paneId: string) => Promise<PendingMessage[]>; codexHome?: string; grokHome?: string; museData?: string; opencodeDb?: string; devinDbPath?: string; hermesHome?: string; openCodeStateDir?: string; approvals?: Pick<ApprovalHub, "contextOf">; /** the device that asks, as FAP's audit names it */ closer?: string };
 
 /** the sides herdr's pane.swap and pane.resize take, and a move's side of its target; anything else is refused before the RPC, which would answer invalid_request */
 const isPaneDirection = (value: unknown): value is PaneDirection => value === "left" || value === "right" || value === "up" || value === "down";
@@ -388,6 +388,15 @@ export async function handlePaneRequest(request: Request, url: URL, pathname: st
     }
     const skipped = attempted < paneIds.length ? paneIds.slice(attempted) : undefined;
     return jsonResponse({ server_time: new Date().toISOString(), summaries, skipped } satisfies PaneSummaries, 200, { "cache-control": "no-store" });
+  }
+
+  if (pathname === "/api/pane/pending") {
+    setRequestRoute(pathname);
+    if (request.method !== "GET") return badRequest("method_not_allowed", "use GET");
+    const paneId = url.searchParams.get("pane_id");
+    if (!paneId) return badRequest("missing_pane_id", "pane_id query parameter is required");
+    const messages = await options.pendingMessages?.(paneId) ?? [];
+    return jsonResponse({ pane_id: paneId, messages } satisfies PanePendingResponse, 200, { "cache-control": "no-store" });
   }
 
   if (pathname === "/api/pane/conversation") {

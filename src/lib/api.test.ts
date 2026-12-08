@@ -1,7 +1,7 @@
 import { afterEach, expect, it, jest } from "bun:test";
 import { MAX_ATTACHMENT_BYTES } from "../../shared/attachments.ts";
 import { NOTICE_VERSION } from "../../shared/telemetry-notice.ts";
-import { AttachmentTooLargeError, ApiError, cancelUsageLogin, changeTelemetry, errorFrom, fapInterrupt, fetchAgentCatalog, fetchAgentKinds, fetchPanePromptState, fetchPaneSummaries, fetchTelemetry, SUMMARY_REQUEST_MS, movePaneBeside, requestRelay, swapPaneWith, uploadPaneImage, verifySourceBoot } from "./api.ts";
+import { AttachmentTooLargeError, ApiError, cancelUsageLogin, changeTelemetry, errorFrom, fapInterrupt, fetchAgentCatalog, fetchAgentKinds, fetchPanePending, fetchPanePromptState, fetchPaneSummaries, fetchTelemetry, SUMMARY_REQUEST_MS, movePaneBeside, requestRelay, swapPaneWith, uploadPaneImage, verifySourceBoot } from "./api.ts";
 import { chatReadDeadlineMs } from "./chatReadDeadline.ts";
 import { movingHerdrFocusOn } from "./followFocus.ts";
 import { setCurrentLanguage } from "./i18n.ts";
@@ -422,4 +422,19 @@ it("offers Letta Code in the agent menus where it is installed, and from an olde
   agents = [unsaid];
   expect(await fetchAgentKinds("remote-pc")).toEqual([unsaid]);
   expect(requests).toEqual(["/api/agents", "/api/agents", "/api/machines/remote-pc/agents"]);
+});
+
+it("reads the shared pending list without caching and falls back only on an older server's 404", async () => {
+  const requests: Array<[string, RequestInit | undefined]> = [];
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    requests.push([url, init]);
+    return Response.json({ pane_id: "fixture:p1", messages: [] });
+  }) as typeof fetch;
+  expect(await fetchPanePending("fixture:p1")).toEqual({ pane_id: "fixture:p1", messages: [] });
+  expect(requests[0]![0]).toBe("/api/pane/pending?pane_id=fixture%3Ap1");
+  expect(requests[0]![1]?.cache).toBe("no-store");
+  globalThis.fetch = (async (_url: string) => new Response("not found", { status: 404 })) as typeof fetch;
+  expect(await fetchPanePending("fixture:p1")).toBeNull();
+  globalThis.fetch = (async (_url: string) => Response.json({ error: { code: "unauthorized", message: "token required" } }, { status: 401 })) as typeof fetch;
+  await expect(fetchPanePending("fixture:p1")).rejects.toMatchObject({ status: 401, code: "unauthorized" });
 });

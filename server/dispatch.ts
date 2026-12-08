@@ -1183,7 +1183,7 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
     return removed === "removed" ? jsonResponse({ ok: true }) : removed === "owner_only"
       ? jsonResponse({ error: { code: "owner_only", message: "Only the owner can take back an Always allow." } }, 403) : jsonResponse({ error: { code: "not_found", message: "No such pair." } }, 404);
   }
-  const paneResponse = await handlePaneRequest(request, url, pathname, { ...options, approvals, closer: fapWho });
+  const paneResponse = await handlePaneRequest(request, url, pathname, { ...options, approvals, closer: fapWho, pendingMessages: core.listPending });
   if (paneResponse) return paneResponse;
 
   const tasksResponse = await handleTasksRequest(request, url, pathname, { omo, claudeAgents, opencodeAgents, taskAgents, gjc });

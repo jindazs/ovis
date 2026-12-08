@@ -77,7 +77,7 @@ export const DISPATCH_READS: ReadonlySet<string> = new Set([
   "usage", "usage/statusline", "usage/login", "usage/login/prompt", "voice", "fonts", "cliproxy", "cliproxy/login", "telemetry",
   "agents", "agents/models", "agent-catalog", "integrations", "memory", "plugins/actions", "plugin/action", "agent/commands",
   "pane/read", "pane/scroll", "pane/selection", "pane/commands", "pane/files", "pane/docs",
-  "pane/conversation", "pane/conversation/search", "pane/conversation/image", "pane/conversation/tool-output",
+  "pane/pending", "pane/conversation", "pane/conversation/search", "pane/conversation/image", "pane/conversation/tool-output",
   "pane/summary", "pane/omo-tasks", "pane/background-agent", "pane/plan", "pane/artifacts", "pane/btw", "pane/prompt", "pane/model",
   "workspace/directories", "workspace/diff/files", "workspace/diff/file", "workspace/diff/refs",
   "workspace/git/log", "workspace/git/branches", "workspace/git/show", "workspace/pr", "workspace/pr/log",

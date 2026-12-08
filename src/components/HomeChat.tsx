@@ -7,6 +7,7 @@ import { isHomeImage } from "../lib/homeAttachments.ts";
 import { turnText } from "../lib/home.ts";
 import { knownStatus, STATUS_WORD } from "../lib/status.ts";
 import { useT } from "../lib/i18n.ts";
+import { PendingMessages } from "./PendingMessages.tsx";
 import { Markdown } from "./Markdown.tsx";
 
 export interface HomeChatProps {
@@ -38,7 +39,7 @@ export function HomeChat({ shown, dispatcher, paneId, chat, inputRef, onChoose }
     const frame = window.requestAnimationFrame(() => { if (follows.current) toBottom(); });
     return () => window.cancelAnimationFrame(frame);
   }, [shown, paneId, toBottom]);
-  useLayoutEffect(() => { if (follows.current) toBottom(); }, [chat.turns, toBottom]);
+  useLayoutEffect(() => { if (follows.current) toBottom(); }, [chat.turns, chat.pending, toBottom]);
   useEffect(() => {
     const resume = () => { if (follows.current) toBottom(); };
     const visible = () => { if (document.visibilityState === "visible") resume(); };
@@ -60,7 +61,7 @@ export function HomeChat({ shown, dispatcher, paneId, chat, inputRef, onChoose }
   const request = chat.approval;
   const state = dispatcher?.state ?? "none";
   const status = knownStatus(candidate?.agent_status ?? "unknown");
-  return <section className="home-chat" aria-label={t("Dispatcher chat")}>
+  return <section className="home-chat" data-pane-owner={paneId ?? undefined} aria-label={t("Dispatcher chat")}>
     <header className="home-pane-head"><h2>{t("Dispatcher chat")}</h2>
       {candidate && <span>{candidate.label ?? candidate.pane_id} · {t(STATUS_WORD[status])}</span>}
     </header>
@@ -79,9 +80,15 @@ export function HomeChat({ shown, dispatcher, paneId, chat, inputRef, onChoose }
       }} role="log" aria-label={t("Dispatcher conversation")}>
         <div ref={content}>
           {chat.turns.map((turn, index) => <article key={`${index}:${turn.ts}`} className={`home-turn is-${turn.role}`}><span className="home-turn-role">{turn.role === "user" ? t("You") : t("Dispatcher")}</span><Markdown>{turnText(turn)}</Markdown></article>)}
+          {chat.pending.length > 0 && <PendingMessages messages={chat.pending} readOnlyIds={chat.readOnlyIds}
+            active={shown} focusRoot=".home-chat" connected={chat.connected} blocked={!chat.ready || chat.sending}
+            unsaved={chat.queueUnsaved} isBusy={chat.pendingBusy}
+            onSendNow={(id) => chat.actOnPending(id, "steer")}
+            onEdit={(id) => chat.actOnPending(id, "edit")}
+            onDiscard={(id, displayOnly) => chat.actOnPending(id, displayOnly ? "dismiss" : "discard")} />}
         </div>
       </div>
-      {away && chat.turns.length > 0 && <button type="button" className="btn home-jump-latest" aria-label={t("Jump to latest")} onClick={() => { follows.current = true; setAway(false); toBottom(); }}><ArrowDown aria-hidden="true" />{t("Jump to latest")}</button>}
+      {away && (chat.turns.length > 0 || chat.pending.length > 0) && <button type="button" className="btn home-jump-latest" aria-label={t("Jump to latest")} onClick={() => { follows.current = true; setAway(false); toBottom(); }}><ArrowDown aria-hidden="true" />{t("Jump to latest")}</button>}
     </div>
     {chat.error && <p className="home-chat-notice" role="alert">{chat.error}</p>}
     {chat.sent && <p className="home-chat-notice" role="status">{t("Message queued")}</p>}
@@ -96,7 +103,7 @@ export function HomeChat({ shown, dispatcher, paneId, chat, inputRef, onChoose }
       </div>)}</div>}
       <div className="home-composer-input">
         <label className="visually-hidden" htmlFor="home-message">{t("Message dispatcher")}</label>
-        <textarea onPaste={(event) => { const incoming = Array.from(event.clipboardData.files); if (incoming.some(isHomeImage)) event.preventDefault(); if (incoming.length) chat.addImages(incoming); }} id="home-message" ref={inputRef} value={chat.draft} maxLength={MAX_COMPOSER_CHARS} disabled={!paneId || chat.sending} onChange={(event) => chat.setDraft(event.target.value)} placeholder={t("Message dispatcher")} rows={3} />
+        <textarea onPaste={(event) => { const incoming = Array.from(event.clipboardData.files); if (incoming.some(isHomeImage)) event.preventDefault(); if (incoming.length) chat.addImages(incoming); }} className="composer-text" id="home-message" ref={inputRef} value={chat.draft} maxLength={MAX_COMPOSER_CHARS} disabled={!paneId || chat.sending} onChange={(event) => chat.setDraft(event.target.value)} placeholder={t("Message dispatcher")} rows={3} />
         <input ref={files} type="file" accept="image/*" multiple hidden onChange={(event) => { chat.addImages(Array.from(event.currentTarget.files ?? [])); event.currentTarget.value = ""; }} />
         <button type="button" className="btn" aria-label={t("Attach images")} disabled={!paneId || chat.sending} onClick={() => files.current?.click()}><Paperclip aria-hidden="true" /></button>
         <button type="submit" className="btn primary" disabled={!chat.ready || chat.sending || chat.attachments.some((item) => item.state !== "ready") || (!chat.draft.trim() && !chat.attachments.some((item) => item.state === "ready"))}><Send aria-hidden="true" />{t("Send")}</button>

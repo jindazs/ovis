@@ -52,6 +52,6 @@ function HomeContent({ socket, snapshot, onOpenPane, onBoard }: HomeScreenProps)
       onPointerUp={(event) => event.currentTarget.releasePointerCapture(event.pointerId)} />}
     <div className="home-chat-pane" hidden={!split && tab !== "chat"}><HomeChat shown={split || tab === "chat"} dispatcher={dashboard?.dispatcher ?? null} paneId={paneId} chat={chat} inputRef={inputRef}
       onChoose={(id) => { setChoice(id); save(CHOICE_KEY, id); }} /></div>
-    {!split && <nav className="home-switcher" aria-label={t("Home panes")}><button type="button" aria-pressed={tab === "dashboard"} onClick={() => setTab("dashboard")}>{t("Dashboard")}</button><button type="button" aria-pressed={tab === "chat"} onClick={() => setTab("chat")}>{t("Chat")}{chat.unread && <span className="home-unread" role="img" aria-label={t("Unread dispatcher message")} />}</button></nav>}
+    {!split && <nav className="home-switcher" aria-label={t("Home panes")}><button type="button" aria-pressed={tab === "dashboard"} onClick={() => setTab("dashboard")}>{t("Dashboard")}</button><button type="button" aria-pressed={tab === "chat"} onClick={() => setTab("chat")}>{t("Chat")}{chat.pending.length > 0 && <span className="home-queue-count" role="status" aria-label={t("{count} queued messages", { count: chat.pending.length })}>{chat.pending.length}</span>}{chat.unread && <span className="home-unread" role="img" aria-label={t("Unread dispatcher message")} />}</button></nav>}
   </div>;
 }

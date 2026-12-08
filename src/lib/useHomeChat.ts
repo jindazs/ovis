@@ -1,20 +1,50 @@
 /** A Home chat owns a normal socket attachment and never retries a submission. */
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import type { ConversationTurn } from "../../shared/protocol.ts";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import type { ConversationTurn, ConversationResponse, PanePendingResponse, PendingMessage } from "../../shared/protocol.ts";
 import type { HerdrSocket } from "./ws.ts";
 import { MAX_COMPOSER_CHARS, composerMessage, composerPayload, imageMention } from "./compose.ts";
-import { fetchPaneConversation } from "./api.ts";
+import { fetchPaneConversation, fetchPanePending } from "./api.ts";
 import { usePageVisible } from "./visibility.ts";
 import { assistantRevision, detectApproval } from "./home.ts";
 import { addHomeAttachments, homeAttachments, removeHomeAttachments, watchHomeAttachments } from "./homeAttachments.ts";
 import { ATTACH_LIMIT } from "./composerAttachments.ts";
+import { paneStorageId } from "../../shared/machines.ts";
+import { pendingMessages } from "./pendingMessages.ts";
+import { useMachineSessions } from "./machineSessionContext.tsx";
+import { usePendingActions } from "./usePendingActions.ts";
 import { t } from "./i18n.ts";
 
 // Memory only, per dispatcher: leaving Home or choosing another candidate keeps an unsent draft.
 const drafts = new Map<string, string>();
+const agentOnlyDrafts = new Set<string>();
 const POLL_MS = 3000;
-export type HomeSocket = Pick<HerdrSocket, "attach" | "detach" | "watchConversation" | "on" | "onDisconnect" | "outputAcknowledgement" | "connected" | "canInput" | "canQueueMessages" | "submit">;
+export type HomeSocket = Pick<HerdrSocket, "attach" | "detach" | "watchConversation" | "on" | "onDisconnect" | "outputAcknowledgement" | "connected" | "canInput" | "canQueueMessages" | "submit" | "pendingAction">;
 export function useHomeChat(socket: HomeSocket | null, paneId: string | null, lifetime: string | undefined, chatVisible: boolean, agentStatus: string | null) {
+  const sessions = useMachineSessions();
+  const session = sessions?.peek("local") ?? null;
+  const owner = paneId === null ? "" : paneStorageId("local", paneId);
+  const ownPending = useSyncExternalStore(pendingMessages.subscribe, () => pendingMessages.read(owner));
+  const [listed, setListed] = useState<{ pane: string; messages: PendingMessage[] } | null>(null);
+  const settled = useRef<{ owner: string; lifetime: string | undefined; ids: Set<string> }>({ owner, lifetime, ids: new Set() });
+  if (settled.current.owner !== owner || settled.current.lifetime !== lifetime) settled.current = { owner, lifetime, ids: new Set() };
+  const scope = session?.scope ?? null;
+  const { pending, readOnlyIds } = useMemo(() => {
+    const ownIds = new Set(ownPending.map((message) => message.id));
+    const foreign = (listed?.pane === paneId ? listed.messages : []).filter((message) => !ownIds.has(message.id) && !settled.current.ids.has(message.id));
+    return {
+      pending: [...ownPending.map((message) => !message.serverOwned || pendingMessages.isOwned(owner, message.id, scope)
+        ? message : { ...message, serverOwned: false, state: "uncertain" as const }), ...foreign.map((message) => ({ ...message, serverOwned: false }))],
+      readOnlyIds: new Set(foreign.map((message) => message.id)),
+    };
+  }, [listed, paneId, ownPending, owner, scope]);
+  const paneRef = useRef(paneId); paneRef.current = paneId;
+  const socketRef = useRef<HomeSocket | null>(socket); socketRef.current = socket;
+  const scopeRef = useRef(session?.scope ?? null); scopeRef.current = session?.scope ?? null;
+  const heldRef = useRef(false); heldRef.current = !socket || !paneId || !socket.canInput(paneId);
+  const secretRef = useRef<string | null>(null);
+  const observeRef = useRef(false);
+  const draftHeldForRef = useRef<string | null>(null);
+  const stillOpenRef = useRef<null>(null);
   const attachments = useSyncExternalStore(watchHomeAttachments, () => homeAttachments(paneId));
   const [attachmentNote, setAttachmentNote] = useState<string | null>(null);
   const [draft, setText] = useState(() => paneId ? drafts.get(paneId) ?? "" : "");
@@ -42,18 +72,51 @@ export function useHomeChat(socket: HomeSocket | null, paneId: string | null, li
   }, [paneId]);
   const removeImage = useCallback((id: number) => { if (paneId && !lock.current) removeHomeAttachments(paneId, [id]); }, [paneId]);
   const setDraft = useCallback((text: string) => {
-    if (paneId) { if (text) drafts.set(paneId, text); else drafts.delete(paneId); }
+    if (paneId) { if (text) drafts.set(paneId, text); else { drafts.delete(paneId); agentOnlyDrafts.delete(paneId); } }
     setText(text); setSent(false);
   }, [paneId]);
-  useEffect(() => { setText(paneId ? drafts.get(paneId) ?? "" : ""); setTurns([]); setUnread(false); setError(null); setReadError(null); setAttachmentNote(null); setDismissed(null); setSent(false); }, [paneId, lifetime]);
+  const restorePending = useCallback((_owner: string, text: string, agentOnly: boolean) => {
+    if (!paneId) return;
+    if (agentOnly) agentOnlyDrafts.add(paneId);
+    const existing = drafts.get(paneId) ?? "";
+    const restored = existing ? `${existing}\n\n${text}` : text;
+    drafts.set(paneId, restored);
+    if (paneRef.current === paneId) { setText(restored); setSent(false); }
+  }, [paneId]);
+  const actOnPending = usePendingActions({
+    answering: null, dropSecondEscape: () => {}, ended: paneId === null,
+    heldByOpenQueue: false, heldRef, secretRef, observeRef, draftHeldForRef,
+    paneId, paneRef, pendingScopeRef: scopeRef, queueOwner: paneId === null ? null : owner,
+    socketRef, stillOpenRef, stillOpenNote: () => "", submitRetention: null,
+    showSentCommand: () => {}, inputRowNow: () => null, knownOutcomes: () => null,
+    machineId: "local", t, restorePending,
+    submitComposerMessage: (text, delivery, clearDraft, sendAnyway, pendingId, resendGeneration, agentOnly, holdOnly, commandKey) => {
+      if (!socket || !paneId) return null;
+      const epoch = session?.epoch;
+      const result = socket.submit(paneId, composerMessage(text), composerPayload(text, modes.current.bracketed), false,
+        delivery, clearDraft, sendAnyway, pendingId, resendGeneration, agentOnly, holdOnly, commandKey);
+      return result?.then((answer) => {
+        if (answer.ok && answer.pending && epoch !== undefined) session?.acceptPending(paneId, answer.pending, epoch, answer.replayed);
+        return answer;
+      }) ?? null;
+    },
+  });
+  useEffect(() => { setListed(null); setText(paneId ? drafts.get(paneId) ?? "" : ""); setTurns([]); setUnread(false); setError(null); setReadError(null); setAttachmentNote(null); setDismissed(null); setSent(false); }, [paneId, lifetime]);
   useEffect(() => { if (chatVisible) setUnread(false); }, [chatVisible]);
   useEffect(() => {
     const current = ++generation.current;
+    paneRef.current = paneId; socketRef.current = socket;
     setReady(false); lock.current = false; setSending(false);
-    if (!socket || !paneId) return;
+    if (!socket || !paneId) return () => { paneRef.current = null; socketRef.current = null; };
     modes.current = { tail: "", bracketed: false };
-    const refresh = () => setReady(socket.connected && socket.canInput(paneId) && socket.canQueueMessages());
+    const refresh = () => { scopeRef.current = session?.scope ?? null; setReady(socket.connected && socket.canInput(paneId) && socket.canQueueMessages()); };
     const off = socket.on((message) => {
+      if (message.type === "pending-messages" && message.pane_id === paneId) {
+        for (const removal of message.removed ?? []) {
+          settled.current.ids.add(removal.id);
+          if (settled.current.ids.size > 1024) settled.current.ids.delete(settled.current.ids.values().next().value!);
+        }
+      }
       if (message.type === "pty-data" && message.pane_id === paneId) {
         const data = modes.current.tail + message.data;
         for (const mode of data.matchAll(/\u001b\[\?2004([hl])/g)) modes.current.bracketed = mode[1] === "h";
@@ -66,33 +129,59 @@ export function useHomeChat(socket: HomeSocket | null, paneId: string | null, li
     socket.attach(paneId, 80, 24, true);
     socket.watchConversation(paneId, true);
     refresh();
-    return () => { if (generation.current === current) generation.current++; off(); lost(); socket.watchConversation(paneId, false); socket.detach(paneId); };
-  }, [socket, paneId, lifetime]);
+    return () => { if (generation.current === current) generation.current++; paneRef.current = null; socketRef.current = null; off(); lost(); socket.watchConversation(paneId, false); socket.detach(paneId); };
+  }, [socket, paneId, lifetime, session]);
   useEffect(() => {
     if (!paneId || !visible) return;
     let live = true;
     let reading = false;
     let again = false;
     let previous: string | null = null;
+    let deferred: { ids: string; skips: number; since: number } | null = null;
     const abort = new AbortController();
     const read = async () => {
       if (reading) { again = true; return; }
       reading = true;
       try {
-        const response = await fetchPaneConversation(paneId, "local", { signal: abort.signal });
+        let response: ConversationResponse | undefined;
+        let failed = false;
+        try { response = await fetchPaneConversation(paneId, "local", { signal: abort.signal }); }
+        catch { failed = true; }
+        // Read after the transcript, behind delivery in the pane lane. Publish both together.
+        let queue: PanePendingResponse | null = null;
+        try { queue = await fetchPanePending(paneId, abort.signal); }
+        catch { failed = true; }
         if (!live) return;
+        if (queue) setListed({ pane: paneId, messages: queue.messages });
+        setReadError(failed ? t("Could not read dispatcher chat") : null);
+        if (!response || failed) return;
+        const queueIds = queue ? new Set(queue.messages.map((message) => message.id)) : null;
+        // Only this live connection can still supply an own receipt. Give it at most two
+        // reads or six seconds for the same missing IDs, then resume the transcript without
+        // settling the saved rows: an HTTP omission never proves delivery or withdrawal.
+        const scope = session?.scope ?? null;
+        const missing = queueIds && socket?.connected
+          ? pendingMessages.read(paneStorageId("local", paneId)).filter((message) => message.serverOwned
+            && pendingMessages.isOwned(paneStorageId("local", paneId), message.id, scope) && !queueIds.has(message.id)).map((message) => message.id).sort()
+          : [];
+        if (missing.length === 0) deferred = null;
+        else {
+          const ids = JSON.stringify(missing), now = performance.now();
+          if (deferred?.ids !== ids) deferred = { ids, skips: 0, since: now };
+          if (deferred.skips < 2 && now - deferred.since < 2 * POLL_MS) { deferred.skips++; return; }
+        }
         const revision = assistantRevision(response.turns);
         if (previous !== null && revision !== previous && !shown.current) setUnread(true);
         previous = revision;
-        setTurns(response.turns); setReadError(null);
+        setTurns(response.turns);
       } catch { if (live) setReadError(t("Could not read dispatcher chat")); }
       finally { reading = false; if (again && live) { again = false; void read(); } }
     };
-    const off = socket?.on((message) => { if (message.type === "conversation-changed" && message.pane_id === paneId) void read(); });
+    const off = socket?.on((message) => { if ((message.type === "conversation-changed" || message.type === "pending-messages") && message.pane_id === paneId) void read(); });
     void read();
     const timer = window.setInterval(() => void read(), POLL_MS);
     return () => { live = false; abort.abort(); off?.(); window.clearInterval(timer); };
-  }, [paneId, lifetime, socket, visible]);
+  }, [paneId, lifetime, socket, visible, session]);
   const revision = assistantRevision(turns);
   const approval = dismissed === revision ? null : detectApproval(turns, agentStatus);
   const send = useCallback(async (provided?: string): Promise<boolean> => {
@@ -110,9 +199,13 @@ export function useHomeChat(socket: HomeSocket | null, paneId: string | null, li
     lock.current = true; setSending(true); setError(null);
     const current = generation.current;
     try {
-      const result = await socket.submit(paneId, composerMessage(text), composerPayload(text, modes.current.bracketed), false, "queue");
+      const epoch = session?.epoch;
+      const result = await (provided === undefined && agentOnlyDrafts.has(paneId)
+        ? socket.submit(paneId, composerMessage(text), composerPayload(text, modes.current.bracketed), false, "queue", undefined, false, undefined, undefined, true)
+        : socket.submit(paneId, composerMessage(text), composerPayload(text, modes.current.bracketed), false, "queue"));
       if (!result?.ok) throw new Error("refused");
-      if (drafts.get(paneId) === retained) { if (provided && draft !== text && draft) drafts.set(paneId, draft); else drafts.delete(paneId); }
+      if (result.pending && epoch !== undefined) session?.acceptPending(paneId, result.pending, epoch, result.replayed);
+      if (drafts.get(paneId) === retained) { if (provided && draft !== text && draft) drafts.set(paneId, draft); else { drafts.delete(paneId); agentOnlyDrafts.delete(paneId); } }
       if (provided === undefined) removeHomeAttachments(paneId, attachments.map(({ id }) => id));
       if (current !== generation.current) return false;
       if (provided === undefined || draft === text) setDraft("");
@@ -125,6 +218,6 @@ export function useHomeChat(socket: HomeSocket | null, paneId: string | null, li
       }
       return false;
     } finally { if (current === generation.current) { lock.current = false; setSending(false); } }
-  }, [socket, paneId, draft, revision, setDraft, attachments]);
-  return { attachments, attachmentNote, addImages, removeImage, draft, setDraft, turns, error: error ?? readError, sending, ready, unread, approval, send, sent };
+  }, [socket, paneId, draft, revision, setDraft, attachments, session]);
+  return { connected: socket?.connected ?? false, pending, readOnlyIds, actOnPending, queueUnsaved: pendingMessages.isUnsaved(owner), pendingBusy: (id: string) => pendingMessages.isBusy(owner, id), attachments, attachmentNote, addImages, removeImage, draft, setDraft, turns, error: error ?? readError, sending, ready, unread, approval, send, sent };
 }

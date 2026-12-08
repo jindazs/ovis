@@ -174,7 +174,19 @@ Use Attach images to choose photos or files (up to 100 per add, 32 MB per file).
 show upload progress; remove a failed image before sending. Send queues image mentions in
 attachment order followed by your text, and images can be sent alone. Draft text and images
 stay with each dispatcher when you switch or leave Home, and remain after a failed send.
-Nothing sends automatically. Approve/Hold sends only its approval message and keeps attachments.
+Leaving or reloading never resumes automatic delivery. Approve/Hold sends only its approval
+message and keeps attachments.
+
+Messages accepted while the dispatcher works appear after the conversation as pending bubbles,
+including image `@paths` and approval/hold text as sent. Your connection's rows use the pane screen's
+Send now, Discard and Edit actions. Edit withdraws the queued item before restoring its text to
+Home's draft. Delivery removes the pending row; the recorded user turn supplies the conversation
+bubble. On narrow screens the Chat tab shows a queue count separately from its unread dot.
+
+The bridge's list also shows rows owned by other connections, without actions. Reload does not
+transfer ownership: saved own copies follow the pane screen's held/uncertain review rules, and
+server-only rows are read-only. Pending records and reconnect receipts have bounded retention;
+local recovery copies do not prove that the bridge still has a message queued.
 
 The dispatcher requests chat approval by ending its message with a line starting with
 `【承認依頼】` followed by the request (optional leading spaces or tabs are accepted).
@@ -220,3 +232,39 @@ Rows appear in three groups, in this order:
 
 The unfolded rows share one table. A thin, muted heading row names each group, but only when
 the table shows more than one group. Folded rows have no group headings.
+
+### Native Home queue API
+
+`GET /api/pane/pending?pane_id=…` uses the same authentication and access checks as the
+conversation read (read-only viewers may read it) and returns `Cache-Control: no-store`:
+
+```json
+{
+  "pane_id": "workspace:pane",
+  "messages": [
+    {
+      "id": "opaque-pending-id",
+      "request_id": 42,
+      "text": "@/path/image.png Please review",
+      "state": "queued",
+      "created_at": "2026-12-01T00:00:00Z"
+    }
+  ]
+}
+```
+
+`messages` contains all `PendingMessage` rows the bridge retains for that pane, across owners,
+in queue order, with the existing optional error/waiting/sending fields. The list grants no
+connection ownership or input permission. A missing `pane_id` is refused; older servers return
+404, so clients fall back to their own WS/store rows. Read the list after each conversation poll
+or `conversation-changed`, and after an own `pending-messages` frame. Delivery and list reads use
+the pane's existing serialization lane. An empty list does not settle a saved own copy: only its
+exact receipt does.
+
+Native Home sends through the existing WS `submit` with `delivery: "queue"`, retains its own
+`pending-messages` state and exact removal receipts, and invokes `pending-action` with
+`action: "steer"` for Send now or `action: "discard"` for Discard. Edit uses discard with
+`withdrawal_only: true` and restores text only on the matching `removed` entry with
+`outcome: "discarded"`, never just an `ok` result. These actions require the original connection's
+ownership; another device cannot change its rows. There are no HTTP mutations. The attach lease,
+turn gate, stable resend IDs and held-receipt rules remain unchanged.

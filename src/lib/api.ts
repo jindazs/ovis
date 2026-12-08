@@ -26,6 +26,7 @@ import type {
   AgentRenameRequest,
   CommandOutcome,
   ConversationResponse,
+  PanePendingResponse,
   CreateWorktreeRequest,
   CreateTabRequest,
   CreateWorkspaceRequest,
@@ -1820,4 +1821,13 @@ export const kanbanImageUrl = (cardId: string, name: string): string => `/api/ka
 /** GET /api/kanban/dashboard: project services and git state alongside card progress while open. */
 export function fetchKanbanDashboard(): Promise<KanbanDashboard> {
   return getJson<KanbanDashboard>("/api/kanban/dashboard");
+}
+
+/** Old bridges return 404: callers keep their owner-only queue display. */
+export async function fetchPanePending(paneId: string, signal?: AbortSignal): Promise<PanePendingResponse | null> {
+  const url = `/api/pane/pending?pane_id=${encodeURIComponent(paneId)}`;
+  const response = await apiFetch(url, { signal, cache: "no-store" });
+  if (response.status === 404) return null;
+  if (!response.ok) throw await errorFrom(url, response);
+  return await response.json() as PanePendingResponse;
 }

@@ -173,6 +173,14 @@ export class PendingInputs<Owner, Lease> {
       ...(waiting !== undefined && item.message.state === "queued" ? { waiting } : {}) }));
   }
 
+  /** Presentation only: ownership and leases stay on the original records. */
+  listPane(paneId: string): PendingMessage[] {
+    const owners = new Set([...this.records.values()].filter((item) => item.paneId === paneId).map((item) => item.owner));
+    const messages = [...owners].flatMap((owner) => this.list(owner, paneId));
+    const order = new Map([...this.records.keys()].map((id, index) => [id, index]));
+    return messages.sort((a, b) => order.get(a.id)! - order.get(b.id)!);
+  }
+
   waitingFor(paneId: string, waiting: PendingMessage["waiting"]): void {
     if (this.waits.get(paneId) === waiting) return;
     if (waiting === undefined) this.waits.delete(paneId); else this.waits.set(paneId, waiting);

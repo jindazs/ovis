@@ -813,3 +813,19 @@ describe("what a pane's messages wait for besides their turn", () => {
     expect(told).toEqual([{ owner: "a", states: ["sending", "held"] }]);
   });
 });
+
+it("lists pending rows across owners in enqueue order without transferring ownership or publishing", () => {
+  const { queue, receipts, enqueue } = fixture();
+  const a = enqueue(1, "a"), b = enqueue(2, "b"), c = enqueue(3, "a");
+  enqueue(4, "b", "other-pane");
+  const before = receipts.length;
+  const rows = queue.listPane("p1");
+  expect(rows.map((row) => row.id)).toEqual([a.message.id, b.message.id, c.message.id]);
+  expect(queue.list("a", "p1").map((row) => row.id)).toEqual([a.message.id, c.message.id]);
+  expect(queue.listPane("missing")).toEqual([]);
+  rows[0]!.state = "uncertain";
+  expect(queue.list("a", "p1")[0]!.state).toBe("queued");
+  expect(receipts.length).toBe(before);
+  queue.close("a");
+  expect(queue.listPane("p1").map((row) => row.state)).toEqual(["held", "queued", "held"]);
+});
