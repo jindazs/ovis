@@ -14,7 +14,7 @@ const CHOICE_KEY = "ovis.home.dispatcher";
 const SPLIT_KEY = "ovis.home.split";
 const read = (key: string) => { try { return window.localStorage.getItem(key); } catch { return null; } };
 const save = (key: string, value: string) => { try { window.localStorage.setItem(key, value); } catch { /* usable without storage */ } };
-export interface HomeScreenProps { socket: HomeSocket | null; snapshot: SessionSnapshot | null; onOpenPane(pane: string): void; onBoard(): void }
+export interface HomeScreenProps { socket: HomeSocket | null; snapshot: SessionSnapshot | null; onOpenPane(pane: string): void; onBoard(focusCardId?: string): void }
 export function HomeScreen(props: HomeScreenProps) { return <MachineContext.Provider value="local"><HomeContent {...props} /></MachineContext.Provider>; }
 function HomeContent({ socket, snapshot, onOpenPane, onBoard }: HomeScreenProps) {
   const t = useT();
@@ -44,7 +44,7 @@ function HomeContent({ socket, snapshot, onOpenPane, onBoard }: HomeScreenProps)
   return <div ref={host} className={`home-screen ${split ? "is-split" : "is-tabs"}`} style={split ? { gridTemplateColumns: `minmax(0, ${ratio}fr) var(--space-2) minmax(0, ${1 - ratio}fr)` } : undefined}>
     <div className="home-dashboard-pane" hidden={!split && tab !== "dashboard"}><HomeDashboard dashboard={dashboard} error={error} sending={chat.sending} canSend={chat.ready}
       onProject={(name) => { chat.setDraft(`[${name}] `); setTab("chat"); setFocus((value) => value + 1); }}
-      onCard={(entry) => entry.card.pane_id ? onOpenPane(entry.card.pane_id) : onBoard()} onSend={chat.send} onReload={() => void reload()} /></div>
+      onCard={(entry) => entry.card.pane_id ? onOpenPane(entry.card.pane_id) : onBoard()} onParked={(id) => onBoard(id)} onSend={chat.send} onReload={() => void reload()} /></div>
     {split && <div className="home-divider" role="separator" aria-label={t("Resize dashboard and chat")} aria-orientation="vertical" aria-valuemin={30} aria-valuemax={70} aria-valuenow={Math.round(ratio * 100)} tabIndex={0}
       onKeyDown={(event) => { if (event.key === "ArrowLeft" || event.key === "ArrowRight") { event.preventDefault(); resize(ratio + (event.key === "ArrowLeft" ? -0.02 : 0.02)); } }}
       onPointerDown={(event) => { event.currentTarget.setPointerCapture(event.pointerId); }}

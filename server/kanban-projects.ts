@@ -2,7 +2,7 @@
 import { existsSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import type { KanbanCard, KanbanDashboardEntry, KanbanProjectRequest, KanbanProjectGit, KanbanProjectStatus } from "../shared/kanban.ts";
+import { parkingTitle, type KanbanCard, type KanbanDashboardEntry, type KanbanProjectRequest, type KanbanProjectGit, type KanbanProjectStatus } from "../shared/kanban.ts";
 import type { SessionSnapshot } from "../shared/protocol.ts";
 import type { KanbanDeps } from "./kanban.ts";
 import type { DispatcherConfig } from "./dispatcher.ts";
@@ -108,7 +108,7 @@ export async function projectDashboard(cards: KanbanCard[], entries: KanbanDashb
   const add = (path: string, name: string, workspace: string | null = null, override = false) => {
     const key = projectKey(path);
     let project = projects.get(key);
-    if (!project) { project = { key, name, summary: null, request: null, last_activity_at: null, recent_closed: [], repo_root: key, missing: !existsSync(path), testflight: false, workspace_id: workspace, counts: { working: 0, review: 0, limit: 0, attention: 0 }, representative_card_id: null, card_ids: [], git: null, services: [] }; projects.set(key, project); }
+    if (!project) { project = { key, name, summary: null, request: null, last_activity_at: null, recent_closed: [], parked: [], repo_root: key, missing: !existsSync(path), testflight: false, workspace_id: workspace, counts: { working: 0, review: 0, limit: 0, attention: 0 }, representative_card_id: null, card_ids: [], git: null, services: [] }; projects.set(key, project); }
     if (override) project.name = name;
     if (workspace) project.workspace_id = workspace;
     return project;
@@ -126,11 +126,15 @@ export async function projectDashboard(cards: KanbanCard[], entries: KanbanDashb
     const owns = (card: KanbanCard) => (card.repo_root && projectKey(card.repo_root) === project.key) || (card.source_workspace_id && workspaceIds.has(card.source_workspace_id));
     const own = entries.filter(({ card }) => owns(card));
     project.request = options.requests?.[project.name] ?? options.requests?.[project.key] ?? null;
-    const activity = cards.filter(owns).flatMap((card) => [card.created_at, card.updated_at, card.started_at, card.closed_at]).filter((at): at is number => at != null);
+    // a parked idea is for later: filing or editing one is not work on the project
+    const activity = cards.filter((card) => owns(card) && card.column !== "parking").flatMap((card) => [card.created_at, card.updated_at, card.started_at, card.closed_at]).filter((at): at is number => at != null);
     if (project.request) activity.push(project.request.updated_at);
     project.last_activity_at = activity.length ? Math.max(...activity) : null;
     project.recent_closed = own.flatMap(({ card }) => card.column === "closed" && card.closed_at !== null ? [{ id: card.id, title: card.title, closed_at: card.closed_at }] : [])
       .sort((a, b) => b.closed_at - a.closed_at).slice(0, 2);
+    project.parked = cards.filter((card) => card.column === "parking" && owns(card))
+      .map((card) => ({ id: card.id, title: card.title, short_title: parkingTitle(card.title), created_at: card.created_at, updated_at: card.updated_at }))
+      .sort((a, b) => b.updated_at - a.updated_at);
     project.card_ids = own.map(({ card }) => card.id);
     for (const entry of own) {
       if (entry.state === "needs_input" || entry.state === "stuck") project.counts.attention++;

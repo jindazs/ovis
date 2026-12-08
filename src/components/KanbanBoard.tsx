@@ -34,6 +34,8 @@ interface Props {
   cards: KanbanCard[] | null;
   error: string | null;
   snapshot: SessionSnapshot | null;
+  /** a card to show on opening (Home's parked cards): the board opens on its column, scrolled to it */
+  focusCardId?: string | null;
   onReload: () => Promise<void>;
   onOpenPane: (paneId: string) => void;
   onClose: () => void;
@@ -80,10 +82,10 @@ function CardAgents({ card }: { card: KanbanCard }) {
   );
 }
 
-export function KanbanBoard({ cards, error, snapshot, onReload: reloadBoard, onOpenPane, onClose }: Props) {
+export function KanbanBoard({ cards, error, snapshot, focusCardId = null, onReload: reloadBoard, onOpenPane, onClose }: Props) {
   const t = useT();
   const id = useId();
-  const [view, setView] = useState(() => remembered("ovis:kanban-view", "board") === "dashboard" ? "dashboard" : "board");
+  const [view, setView] = useState(() => !focusCardId && remembered("ovis:kanban-view", "board") === "dashboard" ? "dashboard" : "board");
   const dashboard = useKanbanDashboard(view === "dashboard");
   const onReload = async (): Promise<void> => { await Promise.all([reloadBoard(), dashboard.reload()]); };
   const [column, setColumn] = useState<KanbanColumn>("parking");
@@ -107,6 +109,20 @@ export function KanbanBoard({ cards, error, snapshot, onReload: reloadBoard, onO
     groups.closed.sort((a, b) => (b.closed_at ?? 0) - (a.closed_at ?? 0));
     return groups;
   }, [cards]);
+  const focusTarget = useRef<HTMLLIElement>(null);
+  const focused = useRef<{ id: string; scrolled: boolean } | null>(null);
+  const focusColumn = cards?.find((card) => card.id === focusCardId)?.column;
+  useEffect(() => {
+    if (!focusCardId || !focusColumn || focused.current?.id === focusCardId) return;
+    focused.current = { id: focusCardId, scrolled: false };
+    setColumn(focusColumn);
+  }, [focusCardId, focusColumn]);
+  // scrolled to once, after its column is shown
+  useEffect(() => {
+    if (!focused.current || focused.current.scrolled || column !== focusColumn) return;
+    focused.current.scrolled = true;
+    focusTarget.current?.scrollIntoView?.({ block: "center" });
+  }, [column, focusColumn]);
   const waiting = byColumn.active.filter((card) => needsUser(cardAttention(card, snapshot))).length;
 
   const tabCount = (key: KanbanColumn): string => {
@@ -145,7 +161,7 @@ export function KanbanBoard({ cards, error, snapshot, onReload: reloadBoard, onO
               {byColumn[key].length === 0 && key !== "parking" && <p className="field-hint kanban-empty">{t("Nothing here.")}</p>}
               <ul className="kanban-list">
                 {byColumn[key].map((card) => (
-                  <li key={card.id}>
+                  <li key={card.id} ref={card.id === focusCardId ? focusTarget : undefined} className={card.id === focusCardId ? "is-focused" : undefined}>
                     <Card card={card} snapshot={snapshot} projects={projects} onReload={onReload} onOpenPane={onOpenPane} onConfirm={setConfirm} />
                   </li>
                 ))}

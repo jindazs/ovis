@@ -98,6 +98,22 @@ Ovis never starts services, exposes ports or creates proxies. Development server
 authentication; configuring Tailscale Serve remains the user's decision. These extra reads happen
 only while polling `GET /api/kanban/dashboard`; the board's `GET /api/kanban` remains lightweight.
 
+Each project in `GET /api/kanban/dashboard` has `parked`, a list of every owned card in the
+`parking` column, newest update first, with no limit:
+
+```json
+"parked": [
+  { "id": "ddda153d-…", "title": "[Knolba][パーキング] Offline sync", "short_title": "Offline sync",
+    "created_at": 1796000000000, "updated_at": 1796100000000 }
+]
+```
+
+`short_title` is the title without leading `[…]`, `［…］` or `【…】` groups (`parkingTitle` in
+`shared/kanban.ts`), or the trimmed title when nothing else remains. Times are epoch ms. Clients
+that predate the field ignore it; clients should treat a missing `parked` as empty. Parking cards
+still appear in `entries` with state `parking`, as before. `last_activity_at` no longer counts
+parked cards (see Home).
+
 
 ## Dispatcher identification
 
@@ -170,10 +186,23 @@ using that request text. The buttons disappear for that answer after a successfu
 return for a new answer with a marker.
 
 Home's Project column shows the project name. Status shows the current request, open cards,
-and recent closed cards in that order. Each recent line includes its title and close date.
+parked cards and recent closed cards in that order. Each recent line includes its title and close
+date.
+
+A parked card is any card in the `parking` column: one that was never started. Title or note
+markers such as `[パーキング]` or `【パーキングロット: …】` are not used to decide it. The parked
+block is small and muted. It shows **Parked (n)** (パーキング (n)), then the first three parked titles, newest
+update first, without their leading bracket prefixes (`[Knolba][パーキング] Foo` shows as `Foo`;
+the full title is the tooltip). With more than three it adds **n more**, which lists the rest.
+Pressing a parked title opens the work board's Board view on the card's column (Parking, or
+wherever it has moved since), scrolled once to that card with its note, and highlights it.
+Folded projects show the same block.
 
 Activity is the latest creation, update, start or close timestamp across all cards owned by the
 project, including closed cards older than 30 days, or the current request's update timestamp.
+A card still in the `parking` column does not count: parking ideas are for later, so adding or
+editing them neither keeps a project unfolded nor moves it up. A project with only parked cards
+sorts with projects that have no open cards.
 Ownership matches a card's real repository path or its source workspace among the project's
 main-checkout workspaces. Projects with no open cards fold after at least 30 days without
 activity, including exactly 30 days; projects without any activity also fold. Open cards keep

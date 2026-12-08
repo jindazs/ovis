@@ -229,6 +229,30 @@ describe("Home screen", () => {
     await act(async () => { page.one<HTMLButtonElement>(".home-approval-actions button:first-child").click(); });
     expect(socket.submit.mock.calls.at(-1)?.slice(0, 2)).toEqual(["fake-home:p1", "[Project] Approve Ship Home"]);
   });
+  it("lists parked cards after open cards, shortens them to three plus n more, and opens one on the board", async () => {
+    const data = dashboard();
+    const idea = (n: number) => ({ id: `idea-${n}`, title: `[Project][パーキング] Idea ${n}`, short_title: `Idea ${n}`, created_at: n, updated_at: n });
+    data.entries = [{ card: { id: "card", title: "Ship Home", column: "active", awaiting_approval: false, pane_id: "fake-card:p1" }, state: "working", updated_at: 0 }] as KanbanDashboardEntry[];
+    data.projects = [
+      { key: "P", name: "Project", card_ids: ["card"], request: { summary: "Current goal", updated_at: 0 }, recent_closed: [{ id: "closed", title: "Shipped", closed_at: 1 }], parked: [5, 4, 3, 2, 1].map(idea) },
+      { key: "Q", name: "Quiet", card_ids: [], request: null, recent_closed: [], last_activity_at: null, parked: [idea(9)] },
+    ] as unknown as KanbanDashboard["projects"];
+    const page = screen(data), board = mock((_id?: string) => {});
+    await page.render(createElement(SettingsProvider, { children: createElement(HomeScreen, { socket: fakeSocket(), snapshot: null, onBoard: board, onOpenPane() {} }) }));
+    const cell = page.one(".home-dashboard > .home-projects tbody tr:first-child td");
+    expect([...cell.children].map((child) => child.className)).toEqual(["home-request", "home-card home-mark-working", "home-parked", "home-recent"]);
+    expect(cell.querySelector(".home-parked-label")!.textContent).toBe("Parked (5)");
+    expect([...cell.querySelectorAll(".home-parked-open")].map((item) => [item.textContent, item.getAttribute("title")])).toEqual([["Idea 5", "[Project][パーキング] Idea 5"], ["Idea 4", "[Project][パーキング] Idea 4"], ["Idea 3", "[Project][パーキング] Idea 3"]]);
+    await act(async () => { button("2 more").click(); });
+    expect(cell.querySelectorAll(".home-parked-open")).toHaveLength(5);
+    expect(cell.querySelector(".home-parked-more")).toBeNull();
+    await act(async () => { button("Idea 1").click(); });
+    expect(board).toHaveBeenCalledWith("idea-1");
+    const folded = page.one(".home-idle");
+    expect(folded.querySelector("summary")!.textContent).toBe("No activity for 30+ days (1)");
+    expect(folded.querySelector(".home-parked-label")!.textContent).toBe("Parked (1)");
+    expect(folded.querySelector(".home-parked-more")).toBeNull();
+  });
   it("renders the five Japanese Home state labels with their own context", async () => {
     const data = dashboard();
     const states = ["review", "stuck", "review", "working", "done"] as const;
@@ -236,7 +260,7 @@ describe("Home screen", () => {
       card: { id: `label-${index}`, title: `Task ${index}`, column: state === "done" ? "done" : "active", awaiting_approval: index === 0 },
       state, updated_at: 0,
     })) as KanbanDashboardEntry[];
-    data.projects = [{ key: "P", name: "Project", card_ids: data.entries.map(({ card }) => card.id), request: null, last_activity_at: null, recent_closed: [],
+    data.projects = [{ key: "P", name: "Project", card_ids: data.entries.map(({ card }) => card.id), request: null, last_activity_at: null, recent_closed: [], parked: [],
       summary: null, repo_root: "/fake/project", missing: false, testflight: false, workspace_id: null,
       counts: { working: 1, review: 2, limit: 0, attention: 1 }, representative_card_id: null, git: null, services: [],
     }];

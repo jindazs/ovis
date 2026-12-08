@@ -67,3 +67,22 @@ trailing question marks, periods and exclamation marks, and limited to 200 chara
 ellipsis when cut. Empty requests show no buttons. Approve/Hold send localized text including
 the request and disappear for that answer after a successful send; a new marked answer can
 show them again. Dashboard card approval state and actions are unchanged.
+
+## 2026-12-08 — Home lists parked cards; they are not activity
+
+The dispatcher keeps work for later as cards it adds and does not start. Home now lists them
+per project under Status. A parked card is any card in the `parking` column, which is the only
+state the board itself guarantees: a card leaves it when it starts and never returns. Title and
+note markers (`[パーキング]`, `【パーキングロット: …】`) are conventions the dispatcher writes in
+free text; they can be missing or misspelled, so they are only stripped for display, never used
+to decide. A parking card added from the board by hand is shown too, which is intended: it is
+just as much an idea waiting for later.
+
+Parked cards' creation and updates are no longer project activity. Counting them let a project
+nobody works on stay unfolded, or move up, just because the dispatcher filed an idea for it;
+the fold is meant to hide projects without real work. Starting a card makes it activity again.
+Folded rows still say how many cards are parked, so nothing is hidden by this.
+
+An explicit parked flag set by the dispatcher (`kd add --parked`) is not needed for this: the
+column already says it. kanban-dispatch is unchanged.
+

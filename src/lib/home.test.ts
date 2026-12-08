@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import type { DispatcherInfo, KanbanDashboard, KanbanDashboardEntry, KanbanProjectStatus } from "../../shared/kanban.ts";
+import { parkingTitle, type DispatcherInfo, type KanbanDashboard, type KanbanDashboardEntry, type KanbanProjectStatus } from "../../shared/kanban.ts";
 import type { ConversationTurn } from "../../shared/protocol.ts";
 import { assistantRevision, buildHomeRows, chosenDispatcher, clampSplit, detectApproval, homeLayout, homeMark, HOME_IDLE_FOLD_MS, isHomeIdle, sortHomeRows, startsAtHome } from "./home.ts";
 const entry = (state: KanbanDashboardEntry["state"], awaiting = false, column: KanbanDashboardEntry["card"]["column"] = "active"): KanbanDashboardEntry => ({ state, updated_at: 0, card: { id: state, title: state, column, awaiting_approval: awaiting } } as KanbanDashboardEntry);
@@ -72,6 +72,25 @@ describe("Home projection", () => {
     const projects = [{ ...project("Edited", ["edited"]), last_activity_at: now - 20 }, { ...project("Committed", ["committed"]), last_activity_at: now - 40 }];
     const rows = buildHomeRows({ entries: [edited, committed], projects, generated_at: now } as unknown as KanbanDashboard);
     expect(rows.map((row) => [row.project.name, row.tier, row.updated_at])).toEqual([["Committed", 3, now - 10], ["Edited", 3, now - 20]]);
+  });
+  it("shortens parked titles by their leading bracket prefixes only", () => {
+    expect(parkingTitle("[Knolba][パーキング] Offline sync")).toBe("Offline sync");
+    expect(parkingTitle(" ［RawPrep］ 【パーキングロット: 後日】 [parking]  Batch export ")).toBe("Batch export");
+    expect(parkingTitle("Fix [x] in the middle")).toBe("Fix [x] in the middle");
+    expect(parkingTitle("[Knolba][パーキング]")).toBe("[Knolba][パーキング]");
+    expect(parkingTitle("[unclosed Title")).toBe("[unclosed Title");
+  });
+  it("lists parked cards without raising a parking-only project out of its tier", () => {
+    const now = HOME_IDLE_FOLD_MS * 2;
+    const parked = [{ id: "idea", title: "[P][パーキング] Idea", short_title: "Idea", created_at: now - 1, updated_at: now - 1 }];
+    const rows = buildHomeRows({ entries: [entry("parking", false, "parking")], generated_at: now, projects: [
+      { ...project("Parked only", ["parking"]), last_activity_at: null, parked },
+      { ...project("Quiet", []), last_activity_at: now - 10 },
+      { ...project("Legacy", []), last_activity_at: now - 20 },
+    ] } as unknown as KanbanDashboard);
+    expect(rows.map((row) => [row.project.name, row.tier, row.parked.length])).toEqual([["Quiet", 5, 0], ["Legacy", 5, 0], ["Parked only", 6, 1]]);
+    expect(rows[2]!.cards).toEqual([]);
+    expect(rows[2]!.updated_at).toBe(0);
   });
   it("sorts a project's cards by priority then recency", () => {
     const entries = [entry("working"), entry("review"), { ...entry("review"), updated_at: 2, card: { ...entry("review").card, id: "new" } }, entry("needs_input")];

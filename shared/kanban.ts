@@ -203,11 +203,24 @@ export interface DispatcherInfo {
   source: "config" | "auto";
 }
 
+/** A card left in the parking column for later; short_title is parkingTitle(title). Times are epoch ms. */
+export interface KanbanParkedCard { id: string; title: string; short_title: string; created_at: number; updated_at: number }
+
+const LEADING_BRACKETS = /^\s*(?:\[[^\]]*\]|［[^］]*］|【[^】]*】)\s*/;
+/** A title without its leading bracketed prefixes ([Knolba][パーキング] …); the trimmed title when nothing else is left. */
+export function parkingTitle(title: string): string {
+  let rest = title;
+  for (let next = rest.replace(LEADING_BRACKETS, ""); next !== rest; next = rest.replace(LEADING_BRACKETS, "")) rest = next;
+  return rest.trim() || title.trim();
+}
+
 export interface KanbanProjectStatus {
-  /** Latest owned card creation, update, start or close, or request update, in epoch ms; null when absent. */
+  /** Latest owned card creation, update, start or close, or request update, in epoch ms; null when absent. Parked cards do not count. */
   last_activity_at: number | null;
   request: KanbanProjectRequest | null;
   recent_closed: { id: string; title: string; closed_at: number }[];
+  /** Every owned card in the parking column, newest update first. Older servers leave it out. */
+  parked: KanbanParkedCard[];
   key: string; name: string; summary: string | null; repo_root: string; missing: boolean; testflight: boolean;
   workspace_id: string | null; counts: { working: number; review: number; limit: number; attention: number };
   representative_card_id: string | null;

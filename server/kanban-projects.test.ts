@@ -113,6 +113,27 @@ it("keeps activity from old closed cards, canonical roots, main workspaces and r
   expect(requested.projects.find((project) => project.name === "App")!.last_activity_at).toBe(now);
 });
 
+it("lists every owned parked card newest first and keeps them out of project activity", async () => {
+  const state = temp(), repo = join(state, "repo");
+  mkdirSync(repo);
+  const store = new KanbanStore(state), now = 60 * 24 * 60 * 60 * 1000, old = now - 31 * 24 * 60 * 60 * 1000;
+  const parked = (title: string, at: number, extra = {}) => ({ ...store.add(title, "【パーキングロット: 後日着手】", "main"), created_at: at, updated_at: at, ...extra });
+  const cards = [parked("[App][パーキング] Older idea", now - 2), parked("Hand-made idea", now - 1), parked("[Other] Elsewhere", now, { source_workspace_id: "elsewhere" }),
+    { ...store.add("Old closed", "", null), repo_root: repo, column: "closed" as const, created_at: old, updated_at: old, started_at: old, closed_at: old }];
+  const deps = { git: async () => ({ code: 1, stdout: "", stderr: "" }) } as unknown as KanbanDeps;
+  const config = { projects: { App: { path: repo } }, config_error: null, dispatcher: null, projectsRoot: null };
+  const workspaces = [{ workspace_id: "main", worktree: { repo_root: repo, is_linked_worktree: false } }] as SessionSnapshot["workspaces"];
+  const result = await projectDashboard(cards, [], workspaces, deps, { stateDir: state, services }, config);
+  const app = JSON.parse(JSON.stringify(result.projects.find((project) => project.name === "App")));
+  expect(app.last_activity_at).toBe(old);
+  expect(app.parked).toEqual([
+    { id: cards[1]!.id, title: "Hand-made idea", short_title: "Hand-made idea", created_at: now - 1, updated_at: now - 1 },
+    { id: cards[0]!.id, title: "[App][パーキング] Older idea", short_title: "Older idea", created_at: now - 2, updated_at: now - 2 },
+  ]);
+  const started = await projectDashboard([{ ...cards[0]!, column: "active" as const }], [], workspaces, deps, { stateDir: state, services }, config);
+  expect(started.projects[0]).toMatchObject({ last_activity_at: now - 2, parked: [] });
+});
+
 it("reads main-checkout git state and an upstream ahead count from a real isolated repository", async () => {
   const root = temp(), repo = join(root, "repo"), remote = join(root, "remote.git");
   const git = async (args: string[]) => { const result = await runGit(repo, args); expect(result.code).toBe(0); return result.stdout.trim(); };

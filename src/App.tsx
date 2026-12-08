@@ -1331,7 +1331,7 @@ export function App() {
           onOpened={(paneId, agentStarted) => { if (agentStarted) actions.agentStarted("local", paneId);
             if (agentStarted && setupGuide.guide?.reopened !== true) { try { armHints(window.localStorage); } catch {} } setupGuide.finish(() => selectTarget("local", paneId)); void load(); }} /></MachineContext.Provider>}
         {guideShown ? null : home.shown ? <HomeScreen socket={machineSessions.peek("local")?.socket ?? null} snapshot={localSnapshot}
-          onOpenPane={(paneId) => { home.leave(); selectTarget("local", paneId); void load(); }} onBoard={() => { home.leave(); kanban.setOpen(true); }} /> :
+          onOpenPane={(paneId) => { home.leave(); selectTarget("local", paneId); void load(); }} onBoard={(cardId) => { home.leave(); kanban.setOpen(true, cardId); }} /> :
         <div ref={paneAreaRef} className={`pane-split${paneSplit ? " is-split" : ""}${inbox.shown ? " is-under-inbox" : ""}`} onDragEnterCapture={paneDragOver} onDragOverCapture={paneDragOver} onDragLeave={paneDragLeave} onDropCapture={paneDrop}>
           {inboxWide && <ThreadTop note={<HeaderNote note={herdrPrefixWaiting ? t("herdr prefix: press a key") : note} />}
             thread={!inbox.shown && selectedPane !== null && note === null ? { machines, activity, machineId: selectedMachineId, pane: selectedPane, connection: headerConnection, watching: viewOnly(selectedMachineId), severalPcs: sidebarMachines.length > 1 } : null}
@@ -1567,7 +1567,7 @@ export function App() {
           void load();
         }}
       /></MachineContext.Provider>}
-      {kanban.open && <KanbanBoard cards={kanban.cards} error={kanban.error} snapshot={localSnapshot} onReload={kanban.reload} onClose={() => kanban.setOpen(false)}
+      {kanban.open && <KanbanBoard cards={kanban.cards} error={kanban.error} snapshot={localSnapshot} focusCardId={kanban.focus} onReload={kanban.reload} onClose={() => kanban.setOpen(false)}
         onOpenPane={(paneId) => { kanban.setOpen(false); selectTarget("local", paneId); void load(); }} />}
       {machineDialog && <MachineDialog updateRemote={updateRemote} machine={machineDialog === "new" ? undefined : machineDialog} preset={machineDialog === "new" ? addPcPreset ?? undefined : undefined} onClose={closeMachineDialog} onConnected={(id) => { closeMachineDialog(); selectTarget(id, null); void load(); }} />}
       <Droplet onOpen={(machineId, paneId) => {

@@ -1,5 +1,5 @@
 /** Pure Home projection and responsive layout, shared by the screen and its tests. */
-import type { DispatcherInfo, KanbanDashboard, KanbanDashboardEntry, KanbanProjectStatus } from "../../shared/kanban.ts";
+import type { DispatcherInfo, KanbanDashboard, KanbanDashboardEntry, KanbanParkedCard, KanbanProjectStatus } from "../../shared/kanban.ts";
 import type { ConversationTurn } from "../../shared/protocol.ts";
 import { linksSomewhere } from "./deepLink.ts";
 
@@ -8,7 +8,9 @@ export const clampSplit = (ratio: number): number => Number.isFinite(ratio) ? Ma
 export const startsAtHome = (search: string): boolean => !linksSomewhere(search);
 export type HomeMark = "approval" | "stopped" | "review" | "working" | "done";
 export interface HomeCard { entry: KanbanDashboardEntry; mark: HomeMark }
-export interface HomeRow { project: KanbanProjectStatus; cards: HomeCard[]; tier: number; updated_at: number }
+export interface HomeRow { project: KanbanProjectStatus; cards: HomeCard[]; parked: KanbanParkedCard[]; tier: number; updated_at: number }
+/** Parked titles shown before "n more"; parked cards never raise a row's tier or count as activity. */
+export const HOME_PARKED_SHOWN = 3;
 const priority: Record<HomeMark, number> = { approval: 0, stopped: 1, review: 2, working: 3, done: 4 };
 export function homeMark(entry: KanbanDashboardEntry): HomeMark | null {
   if (entry.card.column === "closed" || entry.card.column === "parking") return null;
@@ -32,7 +34,7 @@ export function buildHomeRows(dashboard: KanbanDashboard, now = dashboard.genera
       const mark = homeMark(entry);
       return ids.has(entry.card.id) && mark ? [{ entry, mark }] : [];
     }).sort((a, b) => priority[a.mark] - priority[b.mark] || b.entry.updated_at - a.entry.updated_at);
-    return { project, cards, tier: cards.reduce((tier, card) => Math.min(tier, priority[card.mark]), isHomeIdle(project, now) ? 6 : 5),
+    return { project, cards, parked: project.parked ?? [], tier: cards.reduce((tier, card) => Math.min(tier, priority[card.mark]), isHomeIdle(project, now) ? 6 : 5),
       updated_at: Math.max(project.last_activity_at ?? 0, project.request?.updated_at ?? 0, ...(project.recent_closed ?? []).map((card) => card.closed_at), ...cards.map(({ entry }) => entry.updated_at)) };
   }));
 }

@@ -842,6 +842,7 @@ describe("Home dashboard contract", () => {
     const dashboard = await read();
     expect(dashboard.projects[0]?.request?.summary).toBe("Name request");
     expect(dashboard.projects[0]?.recent_closed.map((card) => card.title)).toEqual(["Closed 1", "Closed 2"]);
+    expect(dashboard.projects[0]?.parked).toEqual([]);
     expect(dashboard.dispatcher).toMatchObject({ state: "none", pane_id: null, workspace_id: null, candidates: [], source: "auto" });
     store.setRequest("Named", "");
     store.setRequest(repo, "");

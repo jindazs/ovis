@@ -22,6 +22,11 @@
 .home-recent { margin-top: var(--space-2); font-size: var(--fs-xs); font-weight: normal; color: var(--text-dim); }
 .home-recent > div { margin-top: var(--space-1); }
 .home-recent time { white-space: nowrap; }
+.home-parked { margin-top: var(--space-2); font-size: var(--fs-xs); color: var(--text-dim); }
+.home-parked ul { list-style: none; margin: 0; padding: 0; }
+.home-parked-open, .home-parked-more { background: transparent; border: 0; padding: var(--space-1) 0; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.home-parked-open:hover, .home-parked-more:hover { color: var(--accent); }
+.home-parked-more { text-decoration: underline; }
 .home-request { margin: 0 0 var(--space-2); }
 .home-card { padding: var(--space-1) 0; }
 .home-card-open { width: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); }
