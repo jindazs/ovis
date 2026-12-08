@@ -3,7 +3,7 @@
  * Register and fixed terms follow ../i18n.zh.ts; a key another feature also uses goes there.
  */
 export const KANBAN_ZH: Record<string, string> = {
-  "{count} queued messages": "{count} 条排队消息",
+  "{count} messages waiting to send": "{count} 条消息等待发送",
   "Attach images": "附加图片",
   "Drop images here": "将图片拖放到此处",
   "Only images can be attached.": "只能附加图片。",

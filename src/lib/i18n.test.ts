@@ -265,6 +265,15 @@ describe("translate", () => {
     }
   });
 
+  it.each([
+    ["en", "3 messages waiting to send"],
+    ["ja", "送信待ち 3 件"],
+    ["ko", "전송 대기 중인 메시지 3개"],
+    ["zh", "3 条消息等待发送"],
+  ] as const)("labels Home's waiting-to-send count in %s", (language, expected) => {
+    expect(translate(language, "{count} messages waiting to send", { count: 3 })).toBe(expected);
+  });
+
   it("looks a key with a |context up as it is, and shows English or a missing entry as the part before the |", () => {
     expect(translate("en", "Off|pc state")).toBe("Off");
     expect(translate("ko", "Off|pc state")).toBe(KO["Off|pc state"]!);

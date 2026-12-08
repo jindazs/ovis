@@ -168,11 +168,20 @@ it("shows a narrow Chat queue count separately from its unread dot", async () =>
   const rows = [f.row("one", "one"), f.row("two", "two")];
   await f.publish(rows);
   expect(f.page.one(".home-switcher .home-queue-count").textContent).toBe("2");
-  expect(f.page.one(".home-queue-count").getAttribute("aria-label")).toBe("2 queued messages");
+  expect(f.page.one(".home-queue-count").getAttribute("aria-label")).toBe("2 messages waiting to send");
   expect(f.page.container.querySelector(".home-unread")).toBeNull();
   f.transcript({ source: "claude-transcript", turns: [{ role: "assistant", ts: "2026-12-01T00:00:02Z", parts: [{ kind: "text", text: "new answer" }] }] });
   await f.foreign(rows);
   expect(f.page.one(".home-unread")).not.toBe(f.page.one(".home-queue-count"));
+  expect(f.page.one(".home-queue-count").textContent).toBe("2");
+  const chatTab = f.page.one(".home-queue-count").closest("button")!;
+  expect(chatTab.getAttribute("aria-pressed")).toBe("false");
+  await act(async () => { chatTab.click(); });
+  expect(chatTab.getAttribute("aria-pressed")).toBe("true");
+  expect(f.page.one(".home-queue-count").getAttribute("aria-label")).toBe("2 messages waiting to send");
+  expect(f.page.container.querySelector(".home-unread")).toBeNull();
+  await act(async () => { f.page.one<HTMLButtonElement>('.home-switcher button:first-child').click(); });
+  expect(chatTab.getAttribute("aria-pressed")).toBe("false");
   expect(f.page.one(".home-queue-count").textContent).toBe("2");
 });
 

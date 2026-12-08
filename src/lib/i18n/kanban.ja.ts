@@ -3,7 +3,7 @@
  * Register and fixed terms follow ../i18n.ja.ts; a key another feature also uses goes there.
  */
 export const KANBAN_JA: Record<string, string> = {
-  "{count} queued messages": "キュー内のメッセージ {count} 件",
+  "{count} messages waiting to send": "送信待ち {count} 件",
   "Attach images": "画像を添付",
   "Drop images here": "ここに画像をドロップ",
   "Only images can be attached.": "添付できるのは画像のみです。",
