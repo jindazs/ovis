@@ -8,7 +8,8 @@ export const clampSplit = (ratio: number): number => Number.isFinite(ratio) ? Ma
 export const startsAtHome = (search: string): boolean => !linksSomewhere(search);
 export type HomeMark = "approval" | "stopped" | "review" | "working" | "done";
 export interface HomeCard { entry: KanbanDashboardEntry; mark: HomeMark }
-export interface HomeRow { project: KanbanProjectStatus; cards: HomeCard[]; parked: KanbanParkedCard[]; tier: number; updated_at: number }
+/** group: 0 open cards, 1 parked cards only, 2 the rest; tier orders marks in group 0, and is 6 only for a folded group-2 row. */
+export interface HomeRow { project: KanbanProjectStatus; cards: HomeCard[]; parked: KanbanParkedCard[]; group: 0 | 1 | 2; tier: number; updated_at: number }
 /** Parked titles shown before "n more"; parked cards never raise a row's tier or count as activity. */
 export const HOME_PARKED_SHOWN = 3;
 const priority: Record<HomeMark, number> = { approval: 0, stopped: 1, review: 2, working: 3, done: 4 };
@@ -20,8 +21,10 @@ export function homeMark(entry: KanbanDashboardEntry): HomeMark | null {
   if (entry.state === "working" || entry.state === "limit") return "working";
   return "done";
 }
+/** Group 1 sorts by its newest parked card, since parked cards are not project activity. */
+const sortedAt = (row: HomeRow): number => row.group === 1 ? Math.max(...row.parked.map((card) => card.updated_at)) : row.updated_at;
 export function sortHomeRows(rows: readonly HomeRow[]): HomeRow[] {
-  return [...rows].sort((a, b) => a.tier - b.tier || b.updated_at - a.updated_at || a.project.name.localeCompare(b.project.name));
+  return [...rows].sort((a, b) => a.group - b.group || a.tier - b.tier || sortedAt(b) - sortedAt(a) || a.project.name.localeCompare(b.project.name));
 }
 export const HOME_IDLE_FOLD_MS = 30 * 24 * 60 * 60 * 1000;
 export function isHomeIdle(project: KanbanProjectStatus, now: number): boolean {
@@ -34,7 +37,8 @@ export function buildHomeRows(dashboard: KanbanDashboard, now = dashboard.genera
       const mark = homeMark(entry);
       return ids.has(entry.card.id) && mark ? [{ entry, mark }] : [];
     }).sort((a, b) => priority[a.mark] - priority[b.mark] || b.entry.updated_at - a.entry.updated_at);
-    return { project, cards, parked: project.parked ?? [], tier: cards.reduce((tier, card) => Math.min(tier, priority[card.mark]), isHomeIdle(project, now) ? 6 : 5),
+    const parked = project.parked ?? [], group = cards.length > 0 ? 0 : parked.length > 0 ? 1 : 2;
+    return { project, cards, parked, group, tier: cards.reduce((tier, card) => Math.min(tier, priority[card.mark]), group === 2 && isHomeIdle(project, now) ? 6 : 5),
       updated_at: Math.max(project.last_activity_at ?? 0, project.request?.updated_at ?? 0, ...(project.recent_closed ?? []).map((card) => card.closed_at), ...cards.map(({ entry }) => entry.updated_at)) };
   }));
 }

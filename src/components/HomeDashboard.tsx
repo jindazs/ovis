@@ -1,6 +1,6 @@
 import { Check, Circle, CircleCheck, CirclePause, OctagonAlert, RefreshCw, ShieldCheck } from "lucide-react";
 import type { KanbanDashboard, KanbanDashboardEntry } from "../../shared/kanban.ts";
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import { buildHomeRows, HOME_PARKED_SHOWN, type HomeMark, type HomeRow } from "../lib/home.ts";
 import { useLocale, useT } from "../lib/i18n.ts";
 import { DashboardUsage } from "./KanbanDashboard.tsx";
@@ -19,7 +19,10 @@ export function HomeDashboard({ dashboard, error, sending, canSend, onProject, o
   const idle = rows.filter((row) => row.tier === 6);
   const label = (mark: HomeMark) => mark === "approval" ? t("Awaiting approval|home") : mark === "stopped" ? t("Stopped|home") : mark === "review" ? t("Ready for review|home") : mark === "working" ? t("Working|home") : t("Waiting to close|home");
   const icons = { approval: ShieldCheck, stopped: OctagonAlert, review: CircleCheck, working: Circle, done: CirclePause };
-  const table = (projects: HomeRow[]) => <table className="home-projects"><thead><tr><th scope="col">{t("Project")}</th><th scope="col">{t("Status")}</th></tr></thead><tbody>{projects.map(({ project, cards, parked }) => <tr key={project.key}>
+  const groups = [t("Working|home group"), t("Parked|home group"), t("Other|home group")];
+  const table = (projects: HomeRow[]) => { const headed = new Set(projects.map((row) => row.group)).size > 1;
+    return <table className="home-projects"><thead><tr><th scope="col">{t("Project")}</th><th scope="col">{t("Status")}</th></tr></thead><tbody>{projects.map(({ project, cards, parked, group }, index) => <Fragment key={project.key}>
+    {headed && projects[index - 1]?.group !== group && <tr className="home-group"><th colSpan={2} scope="colgroup">{groups[group]}</th></tr>}<tr>
     <th scope="row"><button type="button" className="home-project-name" onClick={() => onProject(project.name)}>{project.name}</button>
     </th><td>{project.request && <p className="home-request">{project.request.summary}</p>}
       {cards.map(({ entry, mark }) => { const Icon = icons[mark]; return <div key={entry.card.id} className={`home-card home-mark-${mark}`}>
@@ -36,7 +39,7 @@ export function HomeDashboard({ dashboard, error, sending, canSend, onProject, o
         {parked.length > HOME_PARKED_SHOWN && !unfolded.has(project.key) && <button type="button" className="home-parked-more" onClick={() => setUnfolded((keys) => new Set(keys).add(project.key))}>{t("{n} more|home", { n: parked.length - HOME_PARKED_SHOWN })}</button>}
       </div>}
       {(project.recent_closed?.length ?? 0) > 0 && <div className="home-recent">{(project.recent_closed ?? []).map((card) => <div key={card.id}>{t("Recent")}: {card.title} · <time dateTime={new Date(card.closed_at).toISOString()}>{new Date(card.closed_at).toLocaleDateString(locale, { month: "short", day: "numeric" })}</time></div>)}</div>}
-    </td></tr>)}</tbody></table>;
+    </td></tr></Fragment>)}</tbody></table>; };
   return <section className="home-dashboard" aria-label={t("Dashboard")}>
     <div className="home-pane-head"><DashboardUsage compact /><button type="button" className="icon-button" aria-label={t("Refresh")} title={t("Refresh")} onClick={onReload}><RefreshCw aria-hidden="true" /></button></div>
     {error && <p role="alert">{error}</p>}

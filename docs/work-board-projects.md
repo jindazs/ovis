@@ -191,23 +191,32 @@ date.
 
 A parked card is any card in the `parking` column: one that was never started. Title or note
 markers such as `[パーキング]` or `【パーキングロット: …】` are not used to decide it. The parked
-block is small and muted. It shows **Parked (n)** (パーキング (n)), then the first three parked titles, newest
+block uses the small text size. Its titles use the normal text color, while its heading and
+**n more** stay muted. It shows **Parked (n)** (パーキング (n)), then the first three parked titles, newest
 update first, without their leading bracket prefixes (`[Knolba][パーキング] Foo` shows as `Foo`;
 the full title is the tooltip). With more than three it adds **n more**, which lists the rest.
 Pressing a parked title opens the work board's Board view on the card's column (Parking, or
 wherever it has moved since), scrolled once to that card with its note, and highlights it.
-Folded projects show the same block.
 
 Activity is the latest creation, update, start or close timestamp across all cards owned by the
 project, including closed cards older than 30 days, or the current request's update timestamp.
 A card still in the `parking` column does not count: parking ideas are for later, so adding or
-editing them neither keeps a project unfolded nor moves it up. A project with only parked cards
-sorts with projects that have no open cards.
+editing them does not change a project's activity. They decide its group instead (below).
 Ownership matches a card's real repository path or its source workspace among the project's
-main-checkout workspaces. Projects with no open cards fold after at least 30 days without
-activity, including exactly 30 days; projects without any activity also fold. Open cards keep
-a project visible regardless of age.
+main-checkout workspaces.
 
-Rows appear in this order: awaiting approval, stopped, ready for review, working, waiting to
-close, projects with no open cards active within 30 days, then folded idle projects. Within each
-group, the newest activity comes first, followed by project name for ties.
+Rows appear in three groups, in this order:
+
+1. **Working** (作業中): projects with at least one open card. They are ordered by their most
+   urgent card: awaiting approval, stopped, ready for review, working, then waiting to close. Ties
+   go to the newest activity, then the project name. Open cards keep a project unfolded
+   regardless of age.
+2. **Parked** (パーキングあり): projects with no open cards but at least one parked card. The
+   project with the newest parked-card update comes first, then project name for ties. These
+   never fold, however long the project has had no activity.
+3. **Other** (その他): every other project. Projects active within 30 days come first, newest
+   activity first, then project name. Projects with at least 30 days without activity (exactly
+   30 days included), or with no activity at all, fold under **No activity for 30+ days**.
+
+The unfolded rows share one table. A thin, muted heading row names each group, but only when
+the table shows more than one group. Folded rows have no group headings.

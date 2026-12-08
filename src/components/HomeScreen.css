@@ -16,6 +16,7 @@
 .home-projects th, .home-projects td { padding: var(--space-2); text-align: left; vertical-align: top; border-bottom: var(--hairline) solid var(--border); overflow-wrap: anywhere; }
 .home-projects th:first-child { width: 34%; }
 .home-projects thead th { font-size: var(--fs-sm); color: var(--text-dim); }
+.home-projects .home-group th { padding-top: var(--space-3); padding-bottom: 0; border-top: var(--hairline) solid var(--border); border-bottom: 0; font-size: var(--fs-xs); font-weight: normal; color: var(--text-dim); }
 .home-project-name, .home-card-open { background: transparent; border: 0; padding: var(--space-1) 0; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
 .home-project-name { font-weight: 600; }
 .home-project-name:hover, .home-card-open:hover { color: var(--accent); }
@@ -25,6 +26,7 @@
 .home-parked { margin-top: var(--space-2); font-size: var(--fs-xs); color: var(--text-dim); }
 .home-parked ul { list-style: none; margin: 0; padding: 0; }
 .home-parked-open, .home-parked-more { background: transparent; border: 0; padding: var(--space-1) 0; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.home-parked-open { color: var(--text); }
 .home-parked-open:hover, .home-parked-more:hover { color: var(--accent); }
 .home-parked-more { text-decoration: underline; }
 .home-request { margin: 0 0 var(--space-2); }

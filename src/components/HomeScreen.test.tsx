@@ -155,6 +155,18 @@ describe("Home screen", () => {
     expect(button).not.toContain("--touch-target");
     expect(button).toContain("min-height: 36px");
   });
+  it("draws parked titles in the normal text color and keeps their heading and overflow subdued", () => {
+    const css = readFileSync(new URL("./HomeScreen.css", import.meta.url), "utf8");
+    const parked = css.match(/\.home-parked \{([^}]+)\}/)![1]!;
+    const title = css.match(/\.home-parked-open \{([^}]+)\}/)![1]!;
+    const shared = css.match(/\.home-parked-open, \.home-parked-more \{([^}]+)\}/)![1]!;
+    expect(parked).toContain("color: var(--text-dim)");
+    expect(parked).toContain("font-size: var(--fs-xs)");
+    expect(title).toContain("color: var(--text)");
+    expect(shared).toContain("color: inherit");
+    expect(css.indexOf(".home-parked-open { color: var(--text)")).toBeGreaterThan(css.indexOf(".home-parked-open, .home-parked-more {"));
+    expect(css.indexOf(".home-parked-open:hover, .home-parked-more:hover { color: var(--accent); }")).toBeGreaterThan(css.indexOf(".home-parked-open { color: var(--text)"));
+  });
   it("shows explicit chat requests, submits their body and dismisses that answer", async () => {
     const page = screen(dashboard()), socket = fakeSocket();
     const request = "RawPrep のカード 6af8bb06 をマージしてよいですか";
@@ -239,7 +251,7 @@ describe("Home screen", () => {
     ] as unknown as KanbanDashboard["projects"];
     const page = screen(data), board = mock((_id?: string) => {});
     await page.render(createElement(SettingsProvider, { children: createElement(HomeScreen, { socket: fakeSocket(), snapshot: null, onBoard: board, onOpenPane() {} }) }));
-    const cell = page.one(".home-dashboard > .home-projects tbody tr:first-child td");
+    const cell = page.container.querySelector(".home-dashboard > .home-projects tbody tr:not(.home-group) td")!;
     expect([...cell.children].map((child) => child.className)).toEqual(["home-request", "home-card home-mark-working", "home-parked", "home-recent"]);
     expect(cell.querySelector(".home-parked-label")!.textContent).toBe("Parked (5)");
     expect([...cell.querySelectorAll(".home-parked-open")].map((item) => [item.textContent, item.getAttribute("title")])).toEqual([["Idea 5", "[Project][パーキング] Idea 5"], ["Idea 4", "[Project][パーキング] Idea 4"], ["Idea 3", "[Project][パーキング] Idea 3"]]);
@@ -248,10 +260,37 @@ describe("Home screen", () => {
     expect(cell.querySelector(".home-parked-more")).toBeNull();
     await act(async () => { button("Idea 1").click(); });
     expect(board).toHaveBeenCalledWith("idea-1");
+    expect(page.container.querySelector(".home-idle")).toBeNull();
+    const quiet = page.one(".home-dashboard > .home-projects tbody tr:last-child");
+    expect(quiet.querySelector("th")!.textContent).toBe("Quiet");
+    expect(quiet.querySelector(".home-parked-label")!.textContent).toBe("Parked (1)");
+    expect(quiet.querySelector(".home-parked-more")).toBeNull();
+  });
+  it("groups Home rows as working, parked and other, heading them only when more than one group is shown", async () => {
+    const data = dashboard(), day = 86_400_000;
+    data.generated_at = 100 * day;
+    const idea = (n: number) => ({ id: `idea-${n}`, title: `Idea ${n}`, short_title: `Idea ${n}`, created_at: n, updated_at: n });
+    data.entries = [{ card: { id: "card", title: "Ship Home", column: "active", awaiting_approval: false, pane_id: "fake-card:p1" }, state: "working", updated_at: 0 }] as KanbanDashboardEntry[];
+    const row = (name: string, last: number | null, parked: ReturnType<typeof idea>[], ids: string[] = []) => ({ key: name, name, card_ids: ids, request: null, recent_closed: [], last_activity_at: last, parked });
+    data.projects = [row("Recent", 99 * day, []), row("Old ideas", null, [idea(1)]), row("Asleep", 0, []), row("Busy", 0, [idea(2)], ["card"]), row("New ideas", 0, [idea(3)])] as unknown as KanbanDashboard["projects"];
+    const page = screen(data);
+    await page.render(createElement(SettingsProvider, { children: createElement(HomeScreen, { socket: fakeSocket(), snapshot: null, onBoard() {}, onOpenPane() {} }) }));
+    const rows = [...page.container.querySelectorAll(".home-dashboard > .home-projects tbody tr")].map((tr) => tr.classList.contains("home-group") ? `# ${tr.textContent}` : tr.querySelector("th")!.textContent);
+    expect(rows).toEqual(["# Working", "Busy", "# Parked", "New ideas", "Old ideas", "# Other", "Recent"]);
+    expect([...page.container.querySelectorAll(".home-group th")].map((th) => [th.getAttribute("colspan"), th.getAttribute("scope")])).toEqual(Array(3).fill(["2", "colgroup"]));
     const folded = page.one(".home-idle");
-    expect(folded.querySelector("summary")!.textContent).toBe("No activity for 30+ days (1)");
-    expect(folded.querySelector(".home-parked-label")!.textContent).toBe("Parked (1)");
-    expect(folded.querySelector(".home-parked-more")).toBeNull();
+    expect([...folded.querySelectorAll("tbody tr")].map((tr) => tr.textContent)).toEqual(["Asleep"]);
+    expect(folded.querySelector(".home-group")).toBeNull();
+    data.projects = data.projects.filter((project) => project.name !== "Busy" && project.name.endsWith("ideas"));
+    await page.render(null);
+    await page.render(createElement(SettingsProvider, { children: createElement(HomeScreen, { socket: fakeSocket(), snapshot: null, onBoard() {}, onOpenPane() {} }) }));
+    expect(page.container.querySelector(".home-group")).toBeNull();
+    expect([...page.container.querySelectorAll(".home-dashboard > .home-projects tbody th")].map((th) => th.textContent)).toEqual(["New ideas", "Old ideas"]);
+  });
+  it("draws group headings small and muted with a hairline above", () => {
+    const css = readFileSync(new URL("./HomeScreen.css", import.meta.url), "utf8");
+    const heading = css.match(/\.home-projects \.home-group th \{([^}]+)\}/)![1]!;
+    for (const rule of ["font-size: var(--fs-xs)", "color: var(--text-dim)", "border-top: var(--hairline) solid var(--border)"]) expect(heading).toContain(rule);
   });
   it("renders the five Japanese Home state labels with their own context", async () => {
     const data = dashboard();

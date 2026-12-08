@@ -80,17 +80,38 @@ describe("Home projection", () => {
     expect(parkingTitle("[Knolba][パーキング]")).toBe("[Knolba][パーキング]");
     expect(parkingTitle("[unclosed Title")).toBe("[unclosed Title");
   });
-  it("lists parked cards without raising a parking-only project out of its tier", () => {
+  it("lists a parking-only project after working ones, never folded, without counting parked cards as activity", () => {
     const now = HOME_IDLE_FOLD_MS * 2;
     const parked = [{ id: "idea", title: "[P][パーキング] Idea", short_title: "Idea", created_at: now - 1, updated_at: now - 1 }];
-    const rows = buildHomeRows({ entries: [entry("parking", false, "parking")], generated_at: now, projects: [
+    const rows = buildHomeRows({ entries: [entry("parking", false, "parking"), entry("working")], generated_at: now, projects: [
       { ...project("Parked only", ["parking"]), last_activity_at: null, parked },
       { ...project("Quiet", []), last_activity_at: now - 10 },
-      { ...project("Legacy", []), last_activity_at: now - 20 },
+      { ...project("Legacy", []), last_activity_at: null },
+      { ...project("Busy", ["working"]), last_activity_at: 0, parked },
     ] } as unknown as KanbanDashboard);
-    expect(rows.map((row) => [row.project.name, row.tier, row.parked.length])).toEqual([["Quiet", 5, 0], ["Legacy", 5, 0], ["Parked only", 6, 1]]);
-    expect(rows[2]!.cards).toEqual([]);
-    expect(rows[2]!.updated_at).toBe(0);
+    expect(rows.map((row) => [row.project.name, row.group, row.tier, row.parked.length])).toEqual([["Busy", 0, 3, 1], ["Parked only", 1, 5, 1], ["Quiet", 2, 5, 0], ["Legacy", 2, 6, 0]]);
+    expect(rows[1]!.cards).toEqual([]);
+    expect(rows[1]!.updated_at).toBe(0);
+  });
+  it("orders parking-only projects by their newest parked card, then name", () => {
+    const now = HOME_IDLE_FOLD_MS * 2;
+    const idea = (id: string, updated_at: number) => ({ id, title: id, short_title: id, created_at: 0, updated_at });
+    const rows = buildHomeRows({ entries: [], generated_at: now, projects: [
+      { ...project("Old ideas", []), last_activity_at: now - 1, parked: [idea("a", 10)] },
+      { ...project("Zulu", []), last_activity_at: null, parked: [idea("b", 5), idea("c", 30)] },
+      { ...project("Alpha", []), last_activity_at: null, parked: [idea("d", 30)] },
+    ] } as unknown as KanbanDashboard);
+    expect(rows.map((row) => [row.project.name, row.group])).toEqual([["Alpha", 1], ["Zulu", 1], ["Old ideas", 1]]);
+  });
+  it("orders other projects by activity then name, idle ones last", () => {
+    const now = HOME_IDLE_FOLD_MS * 2;
+    const rows = buildHomeRows({ entries: [], generated_at: now, projects: [
+      { ...project("Idle", []), last_activity_at: 0 },
+      { ...project("Beta", []), last_activity_at: now - 10 },
+      { ...project("Alpha", []), last_activity_at: now - 10 },
+      { ...project("Newest", []), last_activity_at: now - 1 },
+    ] } as unknown as KanbanDashboard);
+    expect(rows.map((row) => [row.project.name, row.group, row.tier])).toEqual([["Newest", 2, 5], ["Alpha", 2, 5], ["Beta", 2, 5], ["Idle", 2, 6]]);
   });
   it("sorts a project's cards by priority then recency", () => {
     const entries = [entry("working"), entry("review"), { ...entry("review"), updated_at: 2, card: { ...entry("review").card, id: "new" } }, entry("needs_input")];

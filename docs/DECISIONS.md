@@ -86,3 +86,13 @@ Folded rows still say how many cards are parked, so nothing is hidden by this.
 An explicit parked flag set by the dispatcher (`kd add --parked`) is not needed for this: the
 column already says it. kanban-dispatch is unchanged.
 
+
+## 2026-12-08 — Home groups projects as working, parked and other
+
+Home now orders projects in three groups: projects with open cards, then projects whose only
+cards are parked, then the rest. Parked cards are still not activity, but a project with parked
+ideas is not something to hide either: it waits for a decision. So it gets its own group, ordered
+by its newest parked card, and never folds; only the third group folds after 30 days. This
+replaces the earlier note that folded rows show their parked count: a folded row now never has
+parked cards. Group headings appear only when more than one group is shown, so a Home with only
+working projects looks as before.
