@@ -96,3 +96,38 @@ by its newest parked card, and never folds; only the third group folds after 30 
 replaces the earlier note that folded rows show their parked count: a folded row now never has
 parked cards. Group headings appear only when more than one group is shown, so a Home with only
 working projects looks as before.
+
+## 2026-12-11 — Native HTTP sends and bridge-owned deferred input
+
+Native clients may send chat text without a WebSocket using `POST /api/pane/send`. REST queued
+rows are an explicit exception to the connection-lifetime rule: the native request authorizes
+a deferred send after the HTTP response, even if its client subsequently disconnects. They are
+bridge-owned, bound to the agent's terminal/process/session, and become held after 30 minutes.
+They never migrate to another agent session. WS-owned input and first messages retain their
+existing connection/lease rules; another page attaching cannot adopt their automatic authority.
+
+Immediate REST sends use the same `submitText` as WS. Automatic REST queue delivery and native
+Send now use the transport-neutral pending dispatcher with explicit server-owned authority.
+They retain the queue's separate paste/Enter checks: a replacement agent, masked prompt or a
+new turn can withhold Enter after paste. This supersedes the initial proposal to deliver REST
+queues through `submitText`/`agent.prompt`, which would lose those checks between paste and Enter.
+Pane facts are read only for identity and geometry; no terminal is rebuilt and no attachment,
+WebSocket Client or PTY is fabricated. A Web Send now still uses the acting connection's lease.
+Like the existing queue, these checks cannot atomically compare identity and write in herdr;
+a change during the final reads/write remains outside the bridge's observation.
+
+REST rows are shared with attached interactive Web clients, which may Send now, Discard or Edit
+through existing pending actions. Native HTTP actions may steer/discard REST rows and discard
+first messages; they cannot act on a WS connection's rows. Authentication, Origin, machine and
+watch-device mutation gates remain in dispatch. Accepted REST deferred input has bridge authority,
+not a retained device connection or attachment lease.
+
+Idempotency receipts are in memory, keyed by pane and client request ID. Concurrent retries share
+a send, and settled outcomes remain for 30 minutes with a 1024-entry limit (oldest settled first;
+in-flight entries are never evicted). A restart or receipt eviction forgets that guarantee: clients
+must inspect pending rows/conversation before retrying then. An aborted HTTP request does not
+cancel a booked send. An uncertain outcome is retained, never automatically retried.
+
+Capability detection uses `pane_send` in the existing `/api/health` `features` array, alongside
+other HTTP capabilities such as `pane_image_delete`.
+It adds no WS ServerFeature; native clients need no WebSocket for discovery or sending.

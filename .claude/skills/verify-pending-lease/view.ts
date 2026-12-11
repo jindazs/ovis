@@ -8,18 +8,20 @@ const ROW: Record<string, string> = {
   uncertain: "may have been typed", review: "may have been typed, kept for review", sent: "sent", lost: "may have been typed",
 };
 
-export const title = "A pending message and the pages attached to its pane";
+export const title = "A pending message, the pages attached to its pane, and a native app's message";
 
 export function state(v: Vars): string {
   const parts: string[] = [];
-  const row = (m: "Q" | "F"): string => (v.st[m] === "uncertain" && v.fl[m] ? "being sent, its page gone" : ROW[v.st[m]]);
+  const row = (m: "Q" | "F" | "R"): string => (v.st[m] === "uncertain" && v.fl[m] ? "being sent, its page gone" : ROW[v.st[m]]);
   if (v.st.Q !== "none") parts.push(`A's message ${row("Q")}`);
   if (v.st.F !== "none") parts.push(`${pageName(v.page)}'s first message ${row("F")}`);
+  if (v.st.R !== "none") parts.push(`the native message ${row("R")}`);
   if (v.typedAfterLoss) parts.push("typed after its page left");
   if (v.wroteUnconfirmed) parts.push("typed despite a refused confirmation");
   if (v.firstWithoutPage) parts.push("first message typed without its page");
   if (["asked", "queued"].includes(v.st.F) && !v.pageOk) parts.push("its page has left since it asked");
-  if (v.pastes.Q > 1 || v.pastes.F > 1 || v.enters.Q > 1 || v.enters.F > 1) parts.push("typed twice");
+  if (["Q", "F", "R"].some((m) => v.pastes[m] > 1 || v.enters[m] > 1)) parts.push("typed twice");
+  if (v.st.R === "queued" && !v.restArmed) parts.push("the native message waits though the pane was held since");
   if (v.turnWait) parts.push("the queue waits for a turn's end the agent tells");
   if (v.behindTurn) parts.push("the queue typed before that turn's end was told");
   parts.push(`${names(v.members)} attached`);
@@ -30,7 +32,7 @@ const added = (from: string[], to: string[]): string => pageName(to.find((c) => 
 const removed = (from: string[], to: string[]): string => pageName(from.find((c) => !to.includes(c)) ?? "?");
 const changed = (from: Record<string, string>, to: Record<string, string>): string =>
   pageName(Object.keys(to).find((c) => from[c] !== to[c]) ?? "?");
-const message = (v: Vars, m: string): string => (m === "Q" ? "A's message" : `${pageName(v.page)}'s first message`);
+const message = (v: Vars, m: string): string => (m === "Q" ? "A's message" : m === "R" ? "the native message" : `${pageName(v.page)}'s first message`);
 
 export function step(action: string, from: Vars, to: Vars): string | null {
   const m = from.lane.m !== "none" ? from.lane.m : to.lane.m;
@@ -47,11 +49,13 @@ export function step(action: string, from: Vars, to: Vars): string | null {
     case "Close": return `${changed(from.conn, to.conn)} disconnects`;
     case "Revoke": return `${changed(from.conn, to.conn)} has its device revoked`;
     case "Submit": return to.req.kind === "queue" ? "page A queues a message" : "page A sends a message to hold";
+    case "RestSubmit": return to.lane.pc === "queue" ? "the native app queues a message (POST /api/pane/send)" : "the native app sends a message to hold";
+    case "NativeSteer": return "the native app presses Send now on its message";
     case "SendNow": return `${pageName(to.req.c)} presses Send now on ${message(from, to.req.m)}`;
     case "FirstListed": return `${message(from, "F")} is listed: ${to.st.F === "queued" ? "it waits for the agent's turn" : "held"}`;
     case "RequestRuns": return `${pageName(to.lane.by)}'s request gets its turn`;
     case "AcceptRefused": return "the message is refused";
-    case "AcceptEnqueue": return to.st.Q === "queued" ? "the message is accepted and waits" : "the message is accepted and held";
+    case "AcceptEnqueue": return to.st[from.lane.m] === "queued" ? "the message is accepted and waits" : "the message is accepted and held";
     case "AcceptHeld": return "the message is accepted, and held: its page lost the pane meanwhile";
     case "AcceptTypeNow": return "the agent is at rest: the message is typed at once";
     case "SteerRefused": return "Send now is refused";

@@ -53,15 +53,15 @@ describe("verify-turn-gate enforcement", () => {
       .not.toBe(extractCallerGateSlice("server/core/pending.ts", caller));
     // the steer's commit moved from its writing callback to the end of its checkPane callback, before thread/loaded/list:
     // the gate calls keep their order, only the callback that owns the commit changes
-    const checkEnd = "            await noMaskedPrompt(paneId, lease.sighting.facts().cols, identity);\n          }, () => {\n";
+    const checkEnd = "            await noMaskedPrompt(paneId, authority.cols(), identity, !authority.client);\n          }, () => {\n";
     const commitInCheck = caller.replace("            committing(true, false, steerMark);\n", "")
       .replace(checkEnd, checkEnd.replace("          }, () => {\n", "            committing(true, false, steerMark);\n          }, () => {\n"));
-    expect(commitInCheck).toContain("identity);\n            committing(true, false, steerMark);\n          }, () => {\n            authorizePending(");
+    expect(commitInCheck).toContain("!authority.client);\n            committing(true, false, steerMark);\n          }, () => {\n            authority.authorize(");
     expect(extractCallerGateSlice("server/core/pending.ts", commitInCheck))
       .not.toBe(extractCallerGateSlice("server/core/pending.ts", caller));
     expect(extractCallerGateSlice("server/core/pending.ts", caller.replace("let steerMark = mark;", "let steerMark = 0;")))
       .not.toBe(extractCallerGateSlice("server/core/pending.ts", caller));
-    expect(extractCallerGateSlice("server/core/pending.ts", caller.replace("!pending.waiting(message.pane_id)", "true")))
+    expect(extractCallerGateSlice("server/core/pending.ts", caller.replace("pending.waiting(message.pane_id), typedWhileOmpStarted(message.pane_id)", "false, typedWhileOmpStarted(message.pane_id)")))
       .not.toBe(extractCallerGateSlice("server/core/pending.ts", caller));
     expect(extractCallerGateSlice("server/core/pending.ts", caller.replace("if (!pending.claim(item, true)) return;", "if (false) return;")))
       .not.toBe(extractCallerGateSlice("server/core/pending.ts", caller));

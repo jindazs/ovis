@@ -922,6 +922,7 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
 
   if (pathname === "/api/health") {
     setRequestRoute(pathname);
+    const features = ["pane_image_delete", "apns_usage_alerts", "pane_send"];
     const own = ownWindow && ctx.services.lockRoutes !== undefined ? { own_window: true as const } : {};
     const auth: HealthAuth = access.level === "full"
       ? { required: false, authenticated: true, via: access.via, role: access.role, ...(access.via === "token" && bearerMatches(request, token) ? { bearer: true as const } : {}), ...(access.portal ? { portal: access.portal } : {}), ...own }
@@ -961,7 +962,7 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
     const account_devices = owner ? devices.accountGroups() : undefined;
     if (options.profile === "machine") {
       const health = await machineHealth(options.machineEngine ?? "herdr", await options.machineRefusal?.());
-      return jsonResponse({ ok: true, auth, version: appBuild.version(), runtime: "herdr", ...relay, ...health,
+      return jsonResponse({ ok: true, auth, features, version: appBuild.version(), runtime: "herdr", ...relay, ...health,
         ...(health.herdr ? { herdr: attachableIdentity(health.herdr, sidecar) } : {}), ...(account_devices ? { account_devices } : {}),
         ...(security ? { security } : {}), web_ui: { boot_id: bootId, ...(serverId ? { server_id: serverId } : {}) },
       }, 200, { "cache-control": "no-store" });
@@ -969,14 +970,14 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
     // this PC's own window, and the port it reaches this server on: where the page may sign in to the account through
     // the loopback redirect, an app's own sign-in (src/lib/account/ownWindow.ts); any other window signs in with a code
     const own_window = ownWindow && ctx.port !== undefined ? { port: ctx.port } : undefined;
-    if (url.searchParams.get("scope") === "bridge") return jsonResponse({ ok: true, auth, bridge_protocol: BRIDGE_PROTOCOL, ...relay, ...(own_window ? { own_window } : {}), ...(security ? { security } : {}), web_ui: { boot_id: bootId }, runtime: runtime(), ...(options.launchAccepted ? { accepted: options.launchAccepted() } : {}), ...(herdr_runtime ? { herdr_runtime } : {}) }, 200, securityHeaders);
+    if (url.searchParams.get("scope") === "bridge") return jsonResponse({ ok: true, auth, features, bridge_protocol: BRIDGE_PROTOCOL, ...relay, ...(own_window ? { own_window } : {}), ...(security ? { security } : {}), web_ui: { boot_id: bootId }, runtime: runtime(), ...(options.launchAccepted ? { accepted: options.launchAccepted() } : {}), ...(herdr_runtime ? { herdr_runtime } : {}) }, 200, securityHeaders);
     const herdr_core = owner ? options.herdrCoreFacts?.() : undefined;
     try {
       const info = await ping();
       // a forced answer (tests) and a runtime without the PTY sidecar are told the way a Windows herdr's own would be
       const herdr = attachableIdentity(info, sidecar);
       // this server's own version (its build's, as Settings shows it), told with the other facts to a client that got in
-      return jsonResponse({ ok: true, features: ["pane_image_delete", "apns_usage_alerts"], herdr, auth, ...(access.level === "full" ? { version: appBuild.version() } : {}), ...relay, ...exposure, ...(security ? { security } : {}), ...(herdr_core ? { herdr_core } : {}), ...(herdr_runtime ? { herdr_runtime } : {}), ...(account_devices ? { account_devices } : {}),
+      return jsonResponse({ ok: true, herdr, auth, features, ...(access.level === "full" ? { version: appBuild.version() } : {}), ...relay, ...exposure, ...(security ? { security } : {}), ...(herdr_core ? { herdr_core } : {}), ...(herdr_runtime ? { herdr_runtime } : {}), ...(account_devices ? { account_devices } : {}),
         web_ui: { boot_id: bootId, revision: appBuild.revision() ?? null, ...(serverId ? { server_id: serverId } : {}) } }, 200, securityHeaders);
     } catch (error) {
       const failed = errorResponse(error);
@@ -1196,7 +1197,7 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
     return removed === "removed" ? jsonResponse({ ok: true }) : removed === "owner_only"
       ? jsonResponse({ error: { code: "owner_only", message: "Only the owner can take back an Always allow." } }, 403) : jsonResponse({ error: { code: "not_found", message: "No such pair." } }, 404);
   }
-  const paneResponse = await handlePaneRequest(request, url, pathname, { ...options, pastedImages: ctx.services.pastedImages, approvals, closer: fapWho, pendingMessages: core.listPending });
+  const paneResponse = await handlePaneRequest(request, url, pathname, { ...options, pastedImages: ctx.services.pastedImages, approvals, closer: fapWho, pendingMessages: core.listPending, sendPane: core.sendPane, pendingAction: core.pendingAction });
   if (paneResponse) return paneResponse;
 
   const tasksResponse = await handleTasksRequest(request, url, pathname, { omo, claudeAgents, opencodeAgents, taskAgents, gjc });

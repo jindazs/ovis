@@ -96,7 +96,7 @@ describe("verify-pending-lease enforcement", () => {
     // Dropping allowed() from paneSendText or paneSendKeys MUST trip the lease pin.
     expect(extractLeaseCallerSlice(
       "server/core/pending.ts",
-      pendingCode.replace("() => allowed() && inTime() && (wrote = true)", "() => inTime() && (wrote = true)"),
+      pendingCode.replace("() => allowed() && inTime() && (authority.beforeWrite?.(), wrote = true)", "() => inTime() && (authority.beforeWrite?.(), wrote = true)"),
       pendingCaller.pattern,
       pendingCaller.wholeDecls,
     )).not.toBe(extractLeaseCallerSlice("server/core/pending.ts", pendingCode, pendingCaller.pattern, pendingCaller.wholeDecls));
@@ -123,11 +123,11 @@ describe("verify-pending-lease enforcement", () => {
       expect(extractLeaseCallerSlice("server/core/pending.ts", unawaited, pendingCaller.pattern, pendingCaller.wholeDecls))
         .not.toBe(extractLeaseCallerSlice("server/core/pending.ts", pendingCode, pendingCaller.pattern, pendingCaller.wholeDecls));
     }
-    // The Codex steer's authorizePending moved from its writing callback to the end of its checkPane callback, an await
+    // The Codex steer's authority check moved from its writing callback to the end of its checkPane callback, an await
     // (thread/loaded/list) before the write: the calls keep their order, only the callback that owns the check changes.
-    const steerWrite = "            await noMaskedPrompt(paneId, lease.sighting.facts().cols, identity);\n          }, () => {\n            authorizePending(owner, paneId, lease);\n";
+    const steerWrite = "            await noMaskedPrompt(paneId, authority.cols(), identity, !authority.client);\n          }, () => {\n            authority.authorize();\n";
     const authorizeInCheck = pendingCode.replace(steerWrite,
-      "            await noMaskedPrompt(paneId, lease.sighting.facts().cols, identity);\n            authorizePending(owner, paneId, lease);\n          }, () => {\n");
+      "            await noMaskedPrompt(paneId, authority.cols(), identity, !authority.client);\n            authority.authorize();\n          }, () => {\n");
     expect(pendingCode).toContain(steerWrite);
     expect(extractLeaseCallerSlice("server/core/pending.ts", authorizeInCheck, pendingCaller.pattern, pendingCaller.wholeDecls))
       .not.toBe(extractLeaseCallerSlice("server/core/pending.ts", pendingCode, pendingCaller.pattern, pendingCaller.wholeDecls));

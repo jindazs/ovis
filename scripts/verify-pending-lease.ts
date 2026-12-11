@@ -47,8 +47,10 @@ export const CALLER_PATTERNS: ReadonlyArray<{ file: string; pattern: RegExp; who
       "allowed", "unannounced",
       // the queue going behind a turn Codex's own server tells the end of (SentAsTurn, DataBusy, TurnOver)
       "behindCodexTurn",
+      // a native message's server authority and its automatic send (RestAuthorized, DrainClaim, RestSubmit, NativeSteer)
+      "serverAuthority", "clientAuthority", "dispatchRestItem",
     ]),
-    pattern: /\b(?:pendingAuthorities|pendingLease|authorizePending|authorizeSocket|holdPending|holdPendingPane|holdRequested|closeConnection|askFirstMessage|queueFirstMessage|typists|paneSendText|paneSendKeys|typeWithSkills|freeClaudeBox|refusedFirstWrite|behindCodexTurn|child\.client\.submit|target\.send|pending\.(?:enqueue|next|claim|settle|discard|hold|holdItem|rehold|holdPane|move|close|awaitTurn|turnOver|waiting)|item\.lease|way\.(?:at|left)|arrived)\b/,
+    pattern: /\b(?:pendingAuthorities|pendingLease|authorizePending|authority\.(?:authorize|beforeWrite)|restEpochs|guard\.current|authorizeSocket|holdPending|holdPendingPane|holdRequested|closeConnection|askFirstMessage|queueFirstMessage|typists|paneSendText|paneSendKeys|typeWithSkills|freeClaudeBox|refusedFirstWrite|behindCodexTurn|child\.client\.submit|target\.send|pending\.(?:enqueue|next|claim|settle|discard|hold|holdItem|rehold|holdPane|move|close|awaitTurn|turnOver|waiting)|item\.lease|way\.(?:at|left)|arrived)\b/,
   },
   {
     file: "server/core/terminals.ts",

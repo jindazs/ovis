@@ -1,6 +1,8 @@
 /** The dispatcher in index.ts runs the access gate first. */
+import { validatePaneSend } from "./submit.ts";
+import { PendingInputError } from "./pending-input.ts";
 import { withDataRoutes } from "./command-data-send.ts";
-import type { PaneImageDeleteResponse, PanePendingResponse, PendingMessage, AgentRenameRequest, PaneDirection, PaneMoved, PaneResized, PaneSplit, PaneSwapped, PaneZoomed, ReadFormat, ReadSource } from "../shared/protocol.ts";
+import type { PaneImageDeleteResponse, PanePendingResponse, PendingMessage, PaneSendRequest, PaneSendResponse, PanePendingActionRequest, PanePendingActionResponse, AgentRenameRequest, PaneDirection, PaneMoved, PaneResized, PaneSplit, PaneSwapped, PaneZoomed, ReadFormat, ReadSource } from "../shared/protocol.ts";
 import { mergeCatalogSources } from "./catalog-sources.ts";
 import { rememberPaneCommands, scanPaneCommands } from "./commands.ts";
 import { paneDocuments, paneFiles } from "./files.ts";
@@ -63,7 +65,7 @@ async function paneReason(paneId: string, reason: ReturnType<typeof unavailableR
   }
 }
 
-export type PaneStores = { pastedImages?: PastedImages; pendingMessages?: (paneId: string) => Promise<PendingMessage[]>; codexHome?: string; grokHome?: string; museData?: string; opencodeDb?: string; devinDbPath?: string; hermesHome?: string; openCodeStateDir?: string; approvals?: Pick<ApprovalHub, "contextOf">; /** the device that asks, as FAP's audit names it */ closer?: string };
+export type PaneStores = { pastedImages?: PastedImages; sendPane?: (request: PaneSendRequest) => Promise<PaneSendResponse>; pendingAction?: (request: PanePendingActionRequest) => Promise<PanePendingActionResponse>; pendingMessages?: (paneId: string) => Promise<PendingMessage[]>; codexHome?: string; grokHome?: string; museData?: string; opencodeDb?: string; devinDbPath?: string; hermesHome?: string; openCodeStateDir?: string; approvals?: Pick<ApprovalHub, "contextOf">; /** the device that asks, as FAP's audit names it */ closer?: string };
 
 /** the sides herdr's pane.swap and pane.resize take, and a move's side of its target; anything else is refused before the RPC, which would answer invalid_request */
 const isPaneDirection = (value: unknown): value is PaneDirection => value === "left" || value === "right" || value === "up" || value === "down";
@@ -80,6 +82,30 @@ function pagePromptsOf(raw: string | null): number | undefined {
 }
 
 export async function handlePaneRequest(request: Request, url: URL, pathname: string, options: PaneStores): Promise<Response | null> {
+
+  if (pathname === "/api/pane/send" || pathname === "/api/pane/pending/action") {
+    setRequestRoute(pathname);
+    if (request.method !== "POST") return badRequest("method_not_allowed", "use POST");
+    const payload = await readJsonObject<Record<string, unknown>>(request);
+    if (payload instanceof Response) return payload;
+    if (pathname === "/api/pane/send") {
+      let normalized: PaneSendRequest;
+      try { normalized = validatePaneSend(payload); }
+      catch (error) { const fault = requestFault(error, "invalid_submit"); return badRequest(fault.code, fault.message); }
+      if (!options.sendPane) return jsonResponse({ error: { code: "not_found", message: "Native pane sends are unavailable" } }, 404);
+      try { return jsonResponse(await options.sendPane(normalized), 200, { "cache-control": "no-store" }); }
+      catch (error) {
+        if (error instanceof PendingInputError) return jsonResponse({ error: { code: error.code, message: error.message } }, error.code === "request_id_conflict" ? 409 : 503);
+        return errorResponse(error);
+      }
+    }
+    if (typeof payload.pane_id !== "string" || !payload.pane_id.trim()) return badRequest("missing_pane_id", "pane_id is required");
+    if (typeof payload.pending_id !== "string" || !payload.pending_id || !["steer", "discard"].includes(payload.action as string)
+      || (payload.withdrawal_only !== undefined && (payload.withdrawal_only !== true || payload.action !== "discard"))) return badRequest("invalid_pending_action", "Use steer or discard with a pending-message id; withdrawal_only applies to discard");
+    if (!options.pendingAction) return jsonResponse({ error: { code: "not_found", message: "Native pending actions are unavailable" } }, 404);
+    const answer = await options.pendingAction(payload as unknown as PanePendingActionRequest);
+    return jsonResponse(answer, answer.code === "pending_not_owned" ? 403 : 200, { "cache-control": "no-store" });
+  }
 
   if (pathname === "/api/pane/rename") {
     setRequestRoute(pathname);

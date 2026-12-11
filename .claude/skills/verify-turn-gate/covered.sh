@@ -10,7 +10,7 @@ top=$(git -C "$here" rev-parse --show-toplevel) || exit 2
 cd "$top" || exit 2
 record=${here#"$top"/}/covered.blobs
 files="server/pending-input.ts server/core/pending.ts server/core/status.ts server/core/server-core.ts
-server/core/input.ts server/codex-steering.ts server/collector.ts server/completion.ts"
+server/core/input.ts server/codex-steering.ts server/collector.ts server/completion.ts server/submit.ts"
 if [ "$1" = "--record" ]; then
   new=$record.new
   : > "$new" || exit 2

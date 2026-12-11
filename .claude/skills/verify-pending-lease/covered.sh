@@ -12,7 +12,7 @@ record=${here#"$top"/}/covered.blobs
 files="server/core/pending.ts server/pending-input.ts server/input-guard.ts
 server/core/terminals.ts server/core/terminal-process.ts server/core/connections.ts
 server/core/socket.ts server/core/server-core.ts server/core/input.ts server/core/composer.ts
-server/opencode-skill-attach.ts server/workspace-routes.ts server/herdr/client.ts"
+server/opencode-skill-attach.ts server/workspace-routes.ts server/herdr/client.ts server/submit.ts"
 if [ "$1" = "--record" ]; then
   new=$record.new
   : > "$new" || exit 2

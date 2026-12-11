@@ -1,4 +1,5 @@
-import { withoutTrailingBreaks } from "../../shared/launch-rules.ts";
+import { submitFraming } from "../submit.ts";
+export { pendingText, submitFraming } from "../submit.ts";
 import { stripVTControlCharacters } from "node:util";
 import type { HerdrPane } from "../../shared/protocol.ts";
 import { displayWidth, secretPrompt } from "../../shared/secret-prompt.ts";
@@ -194,36 +195,6 @@ export const pendingIdentity = (pane: HerdrPane): PendingIdentity => ({
   agent: resolveAgent(pane).agent, terminalId: pane.terminal_id,
   session: pane.agent_session ? `${pane.agent_session.kind}:${pane.agent_session.source}:${pane.agent_session.value}` : null,
 });
-
-export const pendingText = (text: string): string => {
-  const written = withoutTrailingBreaks(text);
-  const normalized = written.length > 2 * 20_000 ? written : written.replace(/\r\n?/g, "\n");
-  if (normalized.length > 20_000 || !normalized.trim() || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(normalized)) {
-    throw new HerdrError("invalid_submit_text", "A pending chat message must be nonempty text, at most 20000 characters, without terminal control characters");
-  }
-  return normalized;
-};
-
-const MAX_CHAT_SUBMIT_CHARS = 20_000;
-const MAX_TYPED_SUBMIT_CHARS = 32_768;
-
-/**
- * `text` is the message as written: trailing newlines dropped, CRLF and a lone CR read as LF, and no terminal
- * control character but tab and newline, so it holds no paste marker. `payload` must be that text with each LF a CR, bare or inside exactly one bracketed-paste pair:
- * a payload that ends its own paste early, or carries bytes its text does not, would run what follows as
- * commands.
- */
-export function submitFraming(text: string, payload: string, typed: boolean): { text: string; payload: string } {
-  const written = withoutTrailingBreaks(text);
-  const limit = typed ? MAX_TYPED_SUBMIT_CHARS : MAX_CHAT_SUBMIT_CHARS;
-  const refusal = (): HerdrError => new HerdrError("invalid_submit_text", `A message must be at most ${limit} characters, without terminal control characters or paste markers, and sent as the composer shapes it; nothing was typed`);
-  if (written.length > 2 * limit) throw refusal();
-  const message = written.replace(/\r\n?/g, "\n");
-  const body = message.replace(/\n/g, "\r");
-  if (message.length > limit || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(message)
-    || (payload !== body && payload !== `\u001b[200~${body}\u001b[201~`)) throw refusal();
-  return { text: message, payload };
-}
 
 export const pendingFault = (error: unknown, view: HerdrFailureView | undefined) => error instanceof PendingInputError
   ? { code: error.code, message: error.message } : faultOf(error, "submit_failed", view);
@@ -449,7 +420,7 @@ async function restoredPaste(paneId: string, live: string, sent: string | null):
  * can change during the read, so the widths tried are every one at which the row above the last reaches the right edge
  * (secretPrompt joins only such a row): fail closed rather than trust a width the screen was not drawn at.
  */
-function maskedPromptAtAnyWidth(screen: string): boolean {
+export function maskedPromptAtAnyWidth(screen: string): boolean {
   const rows = screen.split(/\r?\n/u);
   while (rows.length > 0 && !rows.at(-1)!.trim()) rows.pop();
   const above = displayWidth(rows.at(-2)?.trimEnd() ?? "");
@@ -497,7 +468,7 @@ export function createSubmitText({ options, lastTyped, attachments, terminalAtta
    */
   async function submitText(paneId: string, text: string, payload: string, arrivedAt: number, fromTerminal = false, authorize: () => void = () => {},
     clearDraft?: string, confirmation?: { draft: string | null; identity: PendingIdentity; box?: string | null }, sendAnyway = false, agentOnly = false,
-    sendNow = false, afterWriteFailure?: () => void): Promise<{ readonly over: Promise<boolean> } | void> {
+    sendNow = false, afterWriteFailure?: () => void, deliveryGuard?: { confirm(): Promise<void>; beforeWrite(): void }): Promise<{ readonly over: Promise<boolean> } | void> {
     ({ text, payload } = submitFraming(text, payload, fromTerminal));
     let clearedDraft = false;
     let writeStarted = false;
@@ -524,8 +495,12 @@ export function createSubmitText({ options, lastTyped, attachments, terminalAtta
     // to watching, while the connection opens. Its refusal sends nothing, and nothing is typed instead.
     let refused: unknown;
     const mayType = (): boolean => {
-      try { authorize(); writeStarted = true; return true; } catch (error) { refused = error; return false; }
+      try { authorize(); deliveryGuard?.beforeWrite(); writeStarted = true; return true; } catch (error) { refused = error; return false; }
     };
+    const confirm = deliveryGuard ? async (): Promise<boolean> => {
+      try { await deliveryGuard.confirm(); return true; } catch (error) { refused = error; return false; }
+    } : undefined;
+    const confirmData = async (): Promise<void> => { if (confirm && !await confirm()) throw refused; };
     const refusal = (error: unknown): never => { throw refused ?? error; };
     const firstWriteFailure = (error: unknown): never => {
       if (refusedFirstWrite(error)) writeStarted = false;
@@ -557,7 +532,7 @@ export function createSubmitText({ options, lastTyped, attachments, terminalAtta
         },
         sendEnter: async () => {
           inTime();
-          await paneSendKeys(paneId, ["Enter"], undefined, mayType);
+          await (confirm ? paneSendKeys(paneId, ["Enter"], undefined, mayType, confirm) : paneSendKeys(paneId, ["Enter"], undefined, mayType));
         },
       });
     };
@@ -721,6 +696,7 @@ export function createSubmitText({ options, lastTyped, attachments, terminalAtta
             bindCommandProcess(paneId, sending, seen, sendingTo);
             return true;
           };
+          if (deliveryGuard) await confirmData();
           const viaData = await sendCommandAsData(pane, route, mayWrite, options.openCodeStateDir);
           if (viaData) {
             noteSubmitted(paneId, text, recorded(command), viaData.at);
@@ -799,6 +775,7 @@ export function createSubmitText({ options, lastTyped, attachments, terminalAtta
         // is typed in its own box, and none of its own screens takes it. Into a turn that thread runs, a message sent at
         // once is typed as before: it is the user's own send
         if (pane && agent === "codex" && !command && clearDraft === undefined && !sendAnyway && codexTakesAsData(text, sent)) {
+          if (deliveryGuard) await confirmData();
           const viaData = await sendCodexTextAsData(pane, text, () => {
             try { inTime(); } catch (error) { refused = error; return false; }
             return mayType();
@@ -838,7 +815,8 @@ export function createSubmitText({ options, lastTyped, attachments, terminalAtta
         try {
           inTime();
           const sentAt = Date.now();
-          const delivery = agentPrompt(paneId, closeMention(sent), undefined, mayType).catch(firstWriteFailure);
+          const delivery = (confirm ? agentPrompt(paneId, closeMention(sent), undefined, mayType, confirm)
+            : agentPrompt(paneId, closeMention(sent), undefined, mayType)).catch(firstWriteFailure);
           bindCommandProcess(paneId, command, seen, pane);
           await delivery;
           // herdr's prompt already sent the Enter that queues a working Grok's follow-up. A failure
@@ -877,7 +855,7 @@ export function createSubmitText({ options, lastTyped, attachments, terminalAtta
       const shaped = await mirrorInput(closeMention(payload), async () => await terminalAttach() ? null : await paneAgentOf(paneId));
       const beforePaste = pickerAgent !== undefined && pickerAgent !== "codex" ? await freeAgentPicker(paneId, pickerAgent) : undefined;
       inTime();
-      await paneSendText(paneId, shaped, undefined, mayType).catch(firstWriteFailure);
+      await (confirm ? paneSendText(paneId, shaped, undefined, mayType, confirm) : paneSendText(paneId, shaped, undefined, mayType)).catch(firstWriteFailure);
       // fixed wait: a TUI busy with the paste takes an Enter in the same chunk for a newline (SUBMIT_DELAY_MS)
       await Bun.sleep(options.submitDelayMs ?? SUBMIT_DELAY_MS);
       if (pickerAgent !== undefined) {
@@ -897,7 +875,7 @@ export function createSubmitText({ options, lastTyped, attachments, terminalAtta
       }
       authorize();
       const sentAt = Date.now();
-      await paneSendKeys(paneId, ["Enter"], undefined, mayType).catch(refusal);
+      await (confirm ? paneSendKeys(paneId, ["Enter"], undefined, mayType, confirm) : paneSendKeys(paneId, ["Enter"], undefined, mayType)).catch(refusal);
       if (!fromTerminal) await confirmGrokQueue(closeMention(sentText));
       noteSubmitted(paneId, sentText, recorded(command), sentAt);
     } catch (error) {

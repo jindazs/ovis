@@ -1,8 +1,9 @@
 ---------------------------- MODULE PendingLease ----------------------------
 (***************************************************************************)
 (* The lease of a pending message: one pane, its terminal attachment, the   *)
-(* connections on it, one message a connection queued ("Q") and one first   *)
-(* message of a create request ("F").                                       *)
+(* connections on it, one message a connection queued ("Q"), one first      *)
+(* message of a create request ("F") and one message a native HTTP request  *)
+(* queued ("R": POST /api/pane/send, bridge-owned, typed with no connection).*)
 (*                                                                          *)
 (* Every action is one stretch of code that runs without an `await` on      *)
 (* I/O. Each names the code it stands for. SKILL.md beside this file lists  *)
@@ -24,7 +25,10 @@ CONSTANTS
   BreakListAfterLeave,    \* queueFirstMessage lists a first message as queued though its page left since the request
   BreakTypeUnansweredData,  \* a message that went as data and got no answer is typed instead, as one that reached nothing is
   BreakDrainBeforeTurnEnd,  \* next() gives out a message though a turn's own end, told by the agent, is still awaited
-  BreakNoWaitForTurn        \* the queue does not go behind the turn its message became (no pending.awaitTurn)
+  BreakNoWaitForTurn,       \* the queue does not go behind the turn its message became (no pending.awaitTurn)
+  BreakKeepNativeAuthority, \* holdPendingPane does not delete the pane's server authority (restEpochs)
+  BreakRequeueHeldNative,   \* dispatchRestItem queues again a native message that holdPane marked on its way
+  BreakQueueNativeAfterHold \* sendPane lists a typed-now native message put off after a pane-wide hold as queued
 
 VARIABLES
   \* server/core/terminals.ts and terminal-process.ts: the pane's attachment
@@ -52,11 +56,14 @@ VARIABLES
   req,        \* a frame that took a lease and waits for the lane, or NoReq
   turnWait,   \* PendingInputs.turns has the pane: its queue waits for a turn's end the agent itself tells (awaitTurn)
   toldTurn,   \* the agent runs a turn whose end it will tell, and can still tell it: what turnWait should know of
+  restEpoch,  \* pending.ts restEpochs still holds the epoch the native lane task took (serverAuthority)
   \* what the rules are stated on; no code reads these
   armed,      \* the sender has not left since it queued Q
   pageOk,     \* the page has not left since its request
   laneIntact, \* who types in the lane has not left since the send was asked for
   reqIntact,  \* who sent the waiting frame has not left since
+  restOk,     \* no pane-wide hold (holdPendingPane) since the native lane task began
+  restArmed,  \* no pane-wide hold since R was queued
   pastes, enters,
   typedAfterLoss, firstWithoutPage, wroteUnconfirmed,
   behindTurn  \* the queue itself wrote while a turn's end was awaited
@@ -65,10 +72,13 @@ terminal == <<att, alive, ready, held, members>>
 leases == <<lease, laneLease, reqLease>>
 counts == <<pastes, enters, typedAfterLoss, firstWithoutPage, behindTurn, wroteUnconfirmed>>
 first == <<page, requester, askLeft, askFault>>
+native == <<restEpoch, restOk, restArmed>>
 vars == <<terminal, conn, mode, st, fl, leases, order, first, lane, req, turnWait, toldTurn,
-          armed, pageOk, laneIntact, reqIntact, counts>>
+          armed, pageOk, laneIntact, reqIntact, counts, native>>
 
-Msgs == {"Q", "F"}
+Msgs == {"Q", "F", "R"}
+\* who types for a native lane task: the server's own authority, no connection
+Server == "server"
 (* A lease is a sighting (the attachment and its process as seen, terminals.ts sight) and an authority object.   *)
 (* The code compares identities; the model keeps what each comparison would answer: the attachment seen is still *)
 (* the pane's (a), its process is still the one seen (p), the authority is still the connection's (k). A        *)
@@ -96,6 +106,11 @@ Authorized(c, l) ==
 \* pending.ts pendingLease(owner, pane) succeeds
 CanLease(c) == SocketOk(c) /\ Present(c) /\ ~held /\ FactsNow(c)
 \* whether a first message's failed lease check is one its page may try again (FIRST_MESSAGE_RETRY_CODES)
+\* pending.ts serverAuthority authorize, for a native lane task: the epoch it took is still the pane's, and no other
+\* bridge has the terminal (attach_held). It asks for no attachment, membership or PTY
+RestAuthorized == restEpoch /\ ~held
+\* what the send in the lane is checked against
+LaneAuth == IF lane.by = Server THEN RestAuthorized ELSE Authorized(lane.by, laneLease)
 LeaseFailRetries(c, l) ==
   IF conn[c] = "revoked" THEN FALSE          \* device_revoked
   ELSE IF mode[c] # "interact" THEN TRUE     \* read_only
@@ -161,6 +176,7 @@ Init ==
   /\ fl = [m \in Msgs |-> FALSE]
   /\ lease = Dead /\ laneLease = Dead /\ reqLease = Dead
   /\ lane = NoLane /\ req = NoReq /\ turnWait = FALSE /\ toldTurn = FALSE
+  /\ restEpoch = FALSE /\ restOk = FALSE /\ restArmed = FALSE
   /\ armed = FALSE /\ laneIntact = FALSE /\ reqIntact = FALSE
   /\ pastes = [m \in Msgs |-> 0] /\ enters = [m \in Msgs |-> 0]
   /\ typedAfterLoss = FALSE /\ firstWithoutPage = FALSE /\ behindTurn = FALSE /\ wroteUnconfirmed = FALSE
@@ -177,7 +193,7 @@ Attach(c) ==
             /\ \E mirrored \in BOOLEAN : ready' = mirrored   \* a mirrored pane is ready at once
        ELSE UNCHANGED <<att, alive, held, ready>>
   /\ members' = members \cup {c}
-  /\ UNCHANGED <<conn, mode, st, fl, leases, order, first, lane, req, counts, turnWait, toldTurn>>
+  /\ UNCHANGED <<conn, mode, st, fl, leases, order, first, lane, req, counts, turnWait, toldTurn, native>>
   /\ NoLoss
 
 \* detach(pane, client): holdPending, then the membership, then closeAttachment when it was the last
@@ -190,7 +206,7 @@ Leave(c) ==
 Detach(c) ==
   /\ conn[c] = "open" /\ c \in members
   /\ Leave(c)
-  /\ UNCHANGED <<conn, mode, fl, order, page, askFault, lane, req, counts, turnWait, toldTurn>>
+  /\ UNCHANGED <<conn, mode, fl, order, page, askFault, lane, req, counts, turnWait, toldTurn, native>>
   /\ Lose({c}, TRUE)
 
 \* closeAttachment: the pty or the mirror ended for good, the pane ended or moved, or the server stops
@@ -199,14 +215,14 @@ CloseAttachment ==
   /\ HoldPending(members)
   /\ NoAttachment
   /\ Age(TRUE, FALSE, Unauthorize(members))
-  /\ UNCHANGED <<conn, mode, fl, order, page, askFault, lane, req, counts, turnWait, toldTurn>>
+  /\ UNCHANGED <<conn, mode, fl, order, page, askFault, lane, req, counts, turnWait, toldTurn, native>>
   /\ Lose(members, TRUE)
 
 \* took(): the attach has the terminal
 Took ==
   /\ att /\ alive /\ ~ready
   /\ ready' = TRUE /\ held' = FALSE
-  /\ UNCHANGED <<att, alive, members, conn, mode, st, fl, leases, order, first, lane, req, counts, turnWait, toldTurn>>
+  /\ UNCHANGED <<att, alive, members, conn, mode, st, fl, leases, order, first, lane, req, counts, turnWait, toldTurn, native>>
   /\ NoLoss
 
 \* ended(): the attach process exited; holdPendingPane when it was ready. Another bridge may have the terminal now.
@@ -218,7 +234,10 @@ Ended ==
        THEN /\ st' = Hold(st, Msgs)
             /\ Age(FALSE, FALSE, {c \in Clients : conn[c] = "open"})
             /\ askFault' = (askFault \/ st["F"] = "asked")
-       ELSE UNCHANGED <<st, leases, askFault>>
+            \* and the pane's server authority: restEpochs.delete, then holdPane holds R or marks it on its way
+            /\ restEpoch' = (restEpoch /\ BreakKeepNativeAuthority)
+            /\ restOk' = FALSE /\ restArmed' = FALSE
+       ELSE UNCHANGED <<st, leases, askFault, native>>
   /\ UNCHANGED <<att, members, conn, mode, fl, order, page, requester, askLeft, lane, req, counts, turnWait, toldTurn>>
   /\ Lose(members, FALSE)
 
@@ -227,7 +246,7 @@ Restart ==
   /\ att /\ ~alive /\ members # {}
   /\ alive' = TRUE
   /\ Age(FALSE, TRUE, {})
-  /\ UNCHANGED <<att, ready, held, members, conn, mode, st, fl, order, first, lane, req, counts, turnWait, toldTurn>>
+  /\ UNCHANGED <<att, ready, held, members, conn, mode, st, fl, order, first, lane, req, counts, turnWait, toldTurn, native>>
   /\ NoLoss
 
 ----------------------------------------------------------------------------
@@ -239,13 +258,13 @@ Observe(c) ==
   /\ HoldPending({c})
   /\ Age(FALSE, FALSE, Unauthorize({c}))
   /\ mode' = [mode EXCEPT ![c] = "observe"]
-  /\ UNCHANGED <<terminal, conn, fl, order, page, askFault, lane, req, counts, turnWait, toldTurn>>
+  /\ UNCHANGED <<terminal, conn, fl, order, page, askFault, lane, req, counts, turnWait, toldTurn, native>>
   /\ Lose({c}, TRUE)
 
 Interact(c) ==
   /\ conn[c] = "open" /\ mode[c] = "observe"
   /\ mode' = [mode EXCEPT ![c] = "interact"]
-  /\ UNCHANGED <<terminal, conn, st, fl, leases, order, first, lane, req, counts, turnWait, toldTurn>>
+  /\ UNCHANGED <<terminal, conn, st, fl, leases, order, first, lane, req, counts, turnWait, toldTurn, native>>
   /\ NoLoss
 
 \* end(client, "closed" or "stalled"): closeConnection (pending.close and holdRequested), then detachClaimed
@@ -259,7 +278,7 @@ Close(c) ==
           /\ askLeft' = (askLeft \/ (st["F"] = "asked" /\ page = c))
           /\ UNCHANGED <<terminal, leases>>
   /\ mode' = [mode EXCEPT ![c] = "interact"]   \* nothing reads the mode of a connection that ended
-  /\ UNCHANGED <<fl, order, page, askFault, lane, req, counts, turnWait, toldTurn>>
+  /\ UNCHANGED <<fl, order, page, askFault, lane, req, counts, turnWait, toldTurn, native>>
   /\ Lose({c}, TRUE)
 
 \* end(client, "revoked" or "gated"): no closeConnection, only detachClaimed; its close event comes later (Close)
@@ -269,7 +288,7 @@ Revoke(c) ==
   /\ IF c \in members THEN Leave(c)
      ELSE UNCHANGED <<st, requester, askLeft, terminal, leases>>
   /\ mode' = [mode EXCEPT ![c] = "interact"]
-  /\ UNCHANGED <<fl, order, page, askFault, lane, req, counts, turnWait, toldTurn>>
+  /\ UNCHANGED <<fl, order, page, askFault, lane, req, counts, turnWait, toldTurn, native>>
   /\ Lose({c}, TRUE)
 
 ----------------------------------------------------------------------------
@@ -284,7 +303,7 @@ FirstListed ==
         /\ requester' = IF gone THEN "none" ELSE page
   /\ order' = Append(order, "F")
   /\ askLeft' = FALSE /\ askFault' = FALSE
-  /\ UNCHANGED <<terminal, conn, mode, fl, leases, page, lane, req, counts, turnWait, toldTurn, armed, pageOk, laneIntact, reqIntact>>
+  /\ UNCHANGED <<terminal, conn, mode, fl, leases, page, lane, req, counts, turnWait, toldTurn, armed, pageOk, laneIntact, reqIntact, native>>
 
 ----------------------------------------------------------------------------
 (* Frames that take a lease when they arrive and then wait for the lane: *)
@@ -295,16 +314,17 @@ TakeRequest(kind, m, c) ==
   /\ req' = [kind |-> kind, m |-> m, c |-> c]
   /\ reqLease' = Fresh
   /\ reqIntact' = TRUE
-  /\ UNCHANGED <<terminal, conn, mode, st, fl, lease, laneLease, order, first, lane, counts, turnWait, toldTurn, armed, pageOk, laneIntact>>
+  /\ UNCHANGED <<terminal, conn, mode, st, fl, lease, laneLease, order, first, lane, counts, turnWait, toldTurn, armed, pageOk, laneIntact, native>>
 
 \* the sender queues Q for the agent's next turn, or holds it for its own Send now. A bound of the model: only
 \* once the first message is listed, so that the time before it holds the pages' and the terminal's events alone
-Submit(kind) == st["Q"] = "none" /\ st["F"] # "asked" /\ lane.m # "Q" /\ TakeRequest(kind, "Q", Sender)
+Submit(kind) == st["Q"] = "none" /\ st["R"] = "none" /\ st["F"] # "asked" /\ lane.m \notin {"Q", "R"} /\ TakeRequest(kind, "Q", Sender)
 
-\* Send now on a row: its own message, or the pane's first message from any attached connection
+\* Send now on a row: its own message, or the pane's first message or a native row from any attached connection,
+\* with that connection's own lease (pending-action on a shared row)
 SendNow(m, c) ==
   /\ st[m] \notin Gone
-  /\ (m = "Q" => c = Sender) /\ (m = "F" => c \in members)
+  /\ (m = "Q" => c = Sender) /\ (m \in {"F", "R"} => c \in members)
   /\ TakeRequest("steer", m, c)
 
 \* the frame's task starts in the lane and awaits pendingContext
@@ -314,12 +334,15 @@ RequestRuns ==
               pc |-> IF req.kind = "steer" THEN "steer" ELSE req.kind, extra |-> FALSE, data |-> "untried"]
   /\ laneLease' = reqLease /\ reqLease' = Dead
   /\ req' = NoReq /\ laneIntact' = reqIntact /\ reqIntact' = FALSE
-  /\ UNCHANGED <<terminal, conn, mode, st, fl, lease, order, first, counts, turnWait, toldTurn, armed, pageOk>>
+  /\ UNCHANGED <<terminal, conn, mode, st, fl, lease, order, first, counts, turnWait, toldTurn, armed, pageOk, native>>
 
 \* pending.enqueue adds the record behind those there
-Accepted == order' = Append(order, "Q")
+Accepted == order' = Append(order, lane.m)
+\* what the accepted record's own lease is: a connection's lease for Q, none for R (its authority is the server's)
+AcceptLease == lease' = IF lane.m = "Q" THEN laneLease ELSE lease
 Free == lane' = NoLane /\ laneLease' = Dead /\ laneIntact' = FALSE
-Still == UNCHANGED <<terminal, conn, mode, first, req, reqLease, counts, turnWait, toldTurn, pageOk, reqIntact>>
+Still == UNCHANGED <<terminal, conn, mode, first, req, reqLease, counts, turnWait, toldTurn, pageOk, reqIntact, native>>
+StillNative == UNCHANGED <<terminal, conn, mode, first, req, reqLease, counts, turnWait, toldTurn, pageOk, reqIntact, restEpoch, restOk>>
 
 \* pendingContext refused, the lease check among its reasons: nothing is accepted
 AcceptRefused ==
@@ -327,17 +350,19 @@ AcceptRefused ==
   /\ Free /\ Still /\ UNCHANGED <<st, fl, lease, order, armed>>
 
 \* pending.enqueue, with the authorizePending right after it passing
+\* For R: sendPane's authorize() right before queueCanSendNow and pending.enqueue, with no await between
 AcceptEnqueue ==
-  /\ lane.m # "none" /\ lane.pc \in {"queue", "hold"} /\ Authorized(lane.by, laneLease)
-  /\ st' = [st EXCEPT !["Q"] = IF lane.pc = "queue" THEN "queued" ELSE "held"]
-  /\ lease' = laneLease /\ Accepted
-  /\ armed' = (lane.pc = "queue" /\ laneIntact)
-  /\ Free /\ Still /\ UNCHANGED fl
+  /\ lane.m # "none" /\ lane.pc \in {"queue", "hold"} /\ LaneAuth
+  /\ st' = [st EXCEPT ![lane.m] = IF lane.pc = "queue" THEN "queued" ELSE "held"]
+  /\ AcceptLease /\ Accepted
+  /\ armed' = IF lane.m = "Q" THEN (lane.pc = "queue" /\ laneIntact) ELSE armed
+  /\ restArmed' = IF lane.m = "R" THEN (lane.pc = "queue" /\ restOk) ELSE restArmed
+  /\ Free /\ StillNative /\ UNCHANGED fl
 
 \* pending.enqueue after the lease was lost during the awaits since pendingContext's check (pinPiSession, a send put
 \* off): the authorizePending right after it refuses, and pending.hold holds the row, as holdPending would have
 AcceptHeld ==
-  /\ lane.m # "none" /\ lane.pc \in {"queue", "hold"} /\ ~Authorized(lane.by, laneLease)
+  /\ lane.m = "Q" /\ lane.pc \in {"queue", "hold"} /\ ~Authorized(lane.by, laneLease)
   /\ st' = [st EXCEPT !["Q"] = "held"]
   /\ lease' = laneLease /\ Accepted
   /\ armed' = FALSE
@@ -345,7 +370,7 @@ AcceptHeld ==
 
 \* a queue request that finds the agent ready and nothing waiting is typed at once, with no record
 AcceptTypeNow ==
-  /\ lane.m # "none" /\ lane.pc = "queue" /\ Authorized(lane.by, laneLease)
+  /\ lane.m # "none" /\ lane.pc = "queue" /\ LaneAuth
   /\ ~\E m \in Msgs : fl[m] \/ st[m] = "queued"
   /\ ~turnWait
   /\ lane' = [lane EXCEPT !.pc = "typing", !.direct = TRUE]
@@ -359,7 +384,7 @@ SteerRefused ==
 
 \* pending.claim(item, false) right after pendingContext passed; a first message takes its lease here (dispatchPending)
 SteerClaim ==
-  /\ lane.m # "none" /\ lane.pc = "steer" /\ Authorized(lane.by, laneLease)
+  /\ lane.m # "none" /\ lane.pc = "steer" /\ LaneAuth
   /\ CanClaim(lane.m, FALSE)
   /\ st' = [st EXCEPT ![lane.m] = "sending"] /\ fl' = [fl EXCEPT ![lane.m] = TRUE]
   /\ lease' = IF lane.m = "Q" THEN laneLease ELSE lease
@@ -375,11 +400,13 @@ Typist(c) == Present(c) /\ SocketOk(c) /\ FactsNow(c)
 \* drainPending's task: pending.next(pane) and who types it, then it awaits bindLaunched and awaitsOmp
 DrainPick ==
   /\ lane = NoLane /\ NextUp # "none"
-  /\ \E by \in Clients :
-       /\ IF NextUp = "Q" THEN by = Sender ELSE requester = by /\ Typist(by)
+  /\ \E by \in Clients \cup {Server} :
+       /\ CASE NextUp = "Q" -> by = Sender
+            [] NextUp = "R" -> by = Server   \* dispatchPending gives a native row to dispatchRestItem: no connection
+            [] OTHER -> requester = by /\ Typist(by)
        /\ lane' = [m |-> NextUp, by |-> by, auto |-> TRUE, direct |-> FALSE, pc |-> "picked", extra |-> FALSE, data |-> "untried"]
   /\ laneIntact' = FALSE
-  /\ UNCHANGED <<terminal, conn, mode, st, fl, leases, order, first, req, counts, turnWait, toldTurn, armed, pageOk, reqIntact>>
+  /\ UNCHANGED <<terminal, conn, mode, st, fl, leases, order, first, req, counts, turnWait, toldTurn, armed, pageOk, reqIntact, native>>
 
 \* pending.claim(item, true) fails: the message was held, sent or discarded meanwhile
 DrainSkips ==
@@ -397,7 +424,10 @@ DrainClaim ==
   /\ lane' = [lane EXCEPT !.pc = "typing"]
   /\ laneLease' = IF lane.m = "Q" THEN lease ELSE Fresh
   /\ laneIntact' = (lane.m = "F")
-  /\ UNCHANGED <<terminal, conn, mode, lease, reqLease, order, first, req, counts, turnWait, toldTurn, armed, pageOk, reqIntact>>
+  \* dispatchRestItem's serverAuthority takes the pane's epoch (epochFor) with no await after the claim
+  /\ restEpoch' = (restEpoch \/ lane.m = "R")
+  /\ restOk' = IF lane.m = "R" THEN restArmed ELSE restOk
+  /\ UNCHANGED <<terminal, conn, mode, lease, reqLease, order, first, req, counts, turnWait, toldTurn, armed, pageOk, reqIntact, restArmed>>
 
 \* the same claim for a first message whose typist cannot take a lease any more: pendingLease throws and the
 \* message is settled in the same step, queued again for its page or held
@@ -412,6 +442,7 @@ Settle(outcome) ==
   LET m == lane.m
       again == outcome = "retry" /\ lane.auto /\ ~Unattended
                  /\ (BreakRequeueLostLease \/ ~(m = "Q" /\ st[m] = "uncertain"))
+                 /\ (BreakRequeueHeldNative \/ ~(m = "R" /\ st[m] = "uncertain"))
       new == IF lane.direct
                THEN (IF outcome = "sent" THEN "sent" ELSE IF outcome = "uncertain" THEN "lost" ELSE "none")
                ELSE (IF outcome \in {"sent", "uncertain", "review"} THEN outcome ELSE IF again THEN "queued" ELSE "held")
@@ -421,7 +452,7 @@ Settle(outcome) ==
      /\ Free
 
 Typing == lane.m # "none" /\ lane.pc = "typing"
-Quiet == UNCHANGED <<terminal, conn, mode, lease, reqLease, order, first, req, counts, turnWait, toldTurn, armed, pageOk, reqIntact>>
+Quiet == UNCHANGED <<terminal, conn, mode, lease, reqLease, order, first, req, counts, turnWait, toldTurn, armed, pageOk, reqIntact, native>>
 
 \* agent_blocked or pending_wait before anything was typed. agent_blocked is thrown inside pendingContext, after its
 \* awaits and before its last authorizePending; a queue request typed at once is kept only on pending_wait, which
@@ -431,11 +462,12 @@ RefusedForNow ==
   /\ Settle("retry") /\ Quiet
 
 TypeNowWaits ==
-  /\ Typing /\ lane.direct /\ Authorized(lane.by, laneLease)
-  /\ st' = [st EXCEPT !["Q"] = "queued"] /\ lease' = laneLease /\ Accepted
-  /\ armed' = laneIntact
+  /\ Typing /\ lane.direct /\ LaneAuth
+  /\ st' = [st EXCEPT ![lane.m] = "queued"] /\ AcceptLease /\ Accepted
+  /\ armed' = IF lane.m = "Q" THEN laneIntact ELSE armed
+  /\ restArmed' = IF lane.m = "R" THEN restOk ELSE restArmed
   /\ Free
-  /\ UNCHANGED <<terminal, conn, mode, fl, reqLease, first, req, counts, turnWait, toldTurn, pageOk, reqIntact>>
+  /\ UNCHANGED <<terminal, conn, mode, fl, reqLease, first, req, counts, turnWait, toldTurn, pageOk, reqIntact, restEpoch, restOk>>
 
 \* any other refusal before anything was typed: the target changed, a draft in the box, the deadline
 RefusedForGood ==
@@ -453,18 +485,19 @@ RefusedHoldPane ==
 
 \* authorizePending threw before the paste, or the paste's guard answered false before the first byte
 LeaseFailed ==
-  /\ Typing /\ ~Authorized(lane.by, laneLease)
+  /\ Typing /\ ~LaneAuth
   /\ Settle(IF lane.m = "F" /\ LeaseFailRetries(lane.by, laneLease) THEN "retry" ELSE "held") /\ Quiet
 
 \* what a write is checked against: the sender, or who asked for this send, has not left since
-WriteRight == IF lane.auto /\ lane.m = "Q" THEN armed ELSE laneIntact
+\* (for a native lane task: no pane-wide hold since it began, or for an automatic one, since R was queued)
+WriteRight == IF lane.by = Server THEN restOk ELSE IF lane.auto /\ lane.m = "Q" THEN armed ELSE laneIntact
 PageRight == lane.auto /\ lane.m = "F" => pageOk /\ lane.by = page
 Write(confirmed) ==
   /\ typedAfterLoss' = (typedAfterLoss \/ ~WriteRight)
   /\ wroteUnconfirmed' = (wroteUnconfirmed \/ ~confirmed)
   /\ firstWithoutPage' = (firstWithoutPage \/ ~PageRight)
   /\ behindTurn' = (behindTurn \/ (toldTurn /\ (lane.auto \/ lane.direct)))
-Wrote == UNCHANGED <<terminal, conn, mode, st, fl, leases, order, first, req, turnWait, toldTurn, armed, pageOk, laneIntact, reqIntact>>
+Wrote == UNCHANGED <<terminal, conn, mode, st, fl, leases, order, first, req, turnWait, toldTurn, armed, pageOk, laneIntact, reqIntact, native>>
 
 \* The connected writeRequest can optionally yield to confirm(). During that I/O the
 \* pane can be lost, held or reattached. A drain cannot start a second write in this phase.
@@ -472,7 +505,7 @@ ConfirmPhase(pc) == CASE pc = "typing" -> "confirmPaste" [] pc = "pasted" -> "co
 BeginConfirmation ==
   /\ lane.m # "none" /\ lane.pc \in {"typing", "pasted", "entered"}
   /\ lane.pc = "entered" => (~lane.auto /\ ~lane.direct /\ ~lane.extra)
-  /\ ~BreakStaleWriteGuard \/ Authorized(lane.by, laneLease)
+  /\ ~BreakStaleWriteGuard \/ LaneAuth
   /\ lane' = [lane EXCEPT !.pc = ConfirmPhase(@)]
   /\ Wrote /\ UNCHANGED counts
 
@@ -482,17 +515,17 @@ CancelConfirmation ==
   /\ lane.m # "none" /\ lane.pc \in {"confirmPaste", "confirmEnter", "confirmLater"}
   /\ \/ Settle("uncertain")   \* the connection failed after a partial frame
      \/ /\ lane.pc = "confirmPaste"
-        /\ Settle(IF lane.m = "F" /\ ~Authorized(lane.by, laneLease) /\ LeaseFailRetries(lane.by, laneLease) THEN "retry" ELSE "held")
+        /\ Settle(IF lane.m = "F" /\ ~LaneAuth /\ LeaseFailRetries(lane.by, laneLease) THEN "retry" ELSE "held")
   /\ Quiet
 
 \* No confirm: no yield between the synchronous guard and socket.write.
 \* With confirm: its result is not the lease; ask the synchronous guard *after* the await.
 SocketWrite(pc, ok) ==
   /\ lane.m # "none"
-  /\ \/ /\ lane.pc = pc /\ ok /\ Authorized(lane.by, laneLease)
+  /\ \/ /\ lane.pc = pc /\ ok /\ LaneAuth
      \/ /\ lane.pc = ConfirmPhase(pc)
         /\ ok \/ BreakIgnoreConfirmation
-        /\ Authorized(lane.by, laneLease) \/ BreakStaleWriteGuard
+        /\ LaneAuth \/ BreakStaleWriteGuard
 
 Paste(ok) ==
   /\ SocketWrite("typing", ok)
@@ -506,12 +539,12 @@ Paste(ok) ==
 DataUnsent ==
   /\ Typing /\ lane.data = "untried"
   /\ lane' = [lane EXCEPT !.data = "unsent"]
-  /\ UNCHANGED <<terminal, conn, mode, st, fl, leases, order, first, req, turnWait, toldTurn, armed, pageOk, laneIntact, reqIntact, counts>>
+  /\ UNCHANGED <<terminal, conn, mode, st, fl, leases, order, first, req, turnWait, toldTurn, armed, pageOk, laneIntact, reqIntact, counts, native>>
 
 \* The message goes as data, in one step with `authorizePending` right before the socket write. It counts as its paste
 \* and its Enter: once it went, nothing of it is typed
 SubmitAsData ==
-  /\ Typing /\ lane.data = "untried" /\ Authorized(lane.by, laneLease)
+  /\ Typing /\ lane.data = "untried" /\ LaneAuth
   /\ pastes' = [pastes EXCEPT ![lane.m] = Min(@ + 1, 2)]
   /\ enters' = [enters EXCEPT ![lane.m] = Min(@ + 1, 2)]
   /\ lane' = [lane EXCEPT !.pc = "entered", !.data = "sent"]
@@ -519,18 +552,20 @@ SubmitAsData ==
 
 \* Codex's own server says its thread runs a turn, before anything went (Connection.startTurn "running"): the queue's
 \* send goes behind that turn's own end (pending.awaitTurn) and is put off; a queue request that was to be typed at once
-\* is listed, with the authorizePending right after pending.enqueue as in AcceptEnqueue and AcceptHeld. A Send now is the
-\* user's own: it is typed as before (DataUnsent)
+\* is listed, with the authorizePending right after pending.enqueue as in AcceptEnqueue and AcceptHeld (for R: sendPane's
+\* guard.current() right after it). A Send now is the user's own: it is typed as before (DataUnsent)
 DataBusy ==
   /\ Typing /\ lane.data = "untried" /\ (lane.auto \/ lane.direct)
   /\ turnWait' = TRUE /\ toldTurn' = TRUE
   /\ IF lane.direct
-       THEN /\ st' = [st EXCEPT !["Q"] = IF Authorized(lane.by, laneLease) THEN "queued" ELSE "held"]
-            /\ lease' = laneLease /\ Accepted
-            /\ armed' = (Authorized(lane.by, laneLease) /\ laneIntact)
-            /\ Free /\ UNCHANGED fl
-       ELSE Settle("retry") /\ UNCHANGED <<lease, order, armed>>
-  /\ UNCHANGED <<terminal, conn, mode, reqLease, first, req, counts, pageOk, reqIntact>>
+       THEN LET kept == LaneAuth \/ (lane.m = "R" /\ BreakQueueNativeAfterHold)
+            IN /\ st' = [st EXCEPT ![lane.m] = IF kept THEN "queued" ELSE "held"]
+               /\ AcceptLease /\ Accepted
+               /\ armed' = IF lane.m = "Q" THEN (kept /\ laneIntact) ELSE armed
+               /\ restArmed' = IF lane.m = "R" THEN (kept /\ restOk) ELSE restArmed
+               /\ Free /\ UNCHANGED fl
+       ELSE Settle("retry") /\ UNCHANGED <<lease, order, armed, restArmed>>
+  /\ UNCHANGED <<terminal, conn, mode, reqLease, first, req, counts, pageOk, reqIntact, restEpoch, restOk>>
 
 \* anything that fails after the paste (a check, the lease, herdr): submit_changed or pasted_not_sent, never tried again
 FailedAfterPaste ==
@@ -559,7 +594,7 @@ Sent ==
 SentAsTurn ==
   /\ lane.m # "none" /\ lane.pc = "entered" /\ lane.data = "sent"
   /\ Settle("sent") /\ toldTurn' = TRUE /\ turnWait' = ~BreakNoWaitForTurn
-  /\ UNCHANGED <<terminal, conn, mode, lease, reqLease, order, first, req, counts, armed, pageOk, reqIntact>>
+  /\ UNCHANGED <<terminal, conn, mode, lease, reqLease, order, first, req, counts, armed, pageOk, reqIntact, native>>
 
 \* The data channel did not answer a request that went (startTurn or steer "unknown"): submit_changed. The message is
 \* kept uncertain and is never typed instead, as one that reached nothing is
@@ -575,7 +610,7 @@ DataUnanswered ==
 TurnOver ==
   /\ turnWait \/ toldTurn
   /\ turnWait' = FALSE /\ toldTurn' = FALSE
-  /\ UNCHANGED <<terminal, conn, mode, st, fl, leases, order, first, lane, req, armed, pageOk, laneIntact, reqIntact, counts>>
+  /\ UNCHANGED <<terminal, conn, mode, st, fl, leases, order, first, lane, req, armed, pageOk, laneIntact, reqIntact, counts, native>>
 
 \* a Codex Send now on the terminal whose Enter went, with nothing that proves Codex took this message (codex-steering.ts
 \* "unconfirmed", pending.ts keepTurnGate): settle(…, "preserve-turn") keeps it uncertain for review alone, and holds
@@ -583,6 +618,29 @@ TurnOver ==
 SentUnconfirmed ==
   /\ lane.m # "none" /\ lane.pc = "entered" /\ ~lane.auto /\ ~lane.direct
   /\ Settle("review") /\ Quiet
+
+----------------------------------------------------------------------------
+(* The native HTTP routes: pending.ts sendPane and pendingAction. Bridge-owned (REST_OWNER): no connection, lease, *)
+(* attachment or PTY. Each lane task takes the pane's server authority (serverAuthority: a fresh epoch, kept in   *)
+(* restEpochs until the task ends), which holdPendingPane deletes.                                                 *)
+
+\* POST /api/pane/send with delivery queue or hold: its lane task awaits pendingContext and pinPiSession. The model
+\* bounds it as Submit: one queued message, a connection's or a native one, and only once the first message is listed.
+\* An immediate native send is the user's own, as a WS message sent at once: it is not modelled (SKILL.md)
+RestSubmit(kind) ==
+  /\ st["R"] = "none" /\ st["Q"] = "none" /\ st["F"] # "asked" /\ lane = NoLane /\ ~(req # NoReq /\ req.m = "Q")
+  /\ lane' = [m |-> "R", by |-> Server, auto |-> FALSE, direct |-> FALSE, pc |-> kind, extra |-> FALSE, data |-> "untried"]
+  /\ restEpoch' = TRUE /\ restOk' = TRUE
+  /\ UNCHANGED <<terminal, conn, mode, st, fl, leases, order, first, req, turnWait, toldTurn, armed, pageOk, laneIntact, reqIntact, counts, restArmed>>
+
+\* POST /api/pane/pending/action steer: in the lane, the row is looked up and claimed with no await, then dispatchRestItem
+\* takes the pane's epoch. A Send now on a held row is the user's own, after any hold
+NativeSteer ==
+  /\ lane = NoLane /\ CanClaim("R", FALSE)
+  /\ st' = [st EXCEPT !["R"] = "sending"] /\ fl' = [fl EXCEPT !["R"] = TRUE]
+  /\ lane' = [m |-> "R", by |-> Server, auto |-> FALSE, direct |-> FALSE, pc |-> "typing", extra |-> FALSE, data |-> "untried"]
+  /\ restEpoch' = TRUE /\ restOk' = TRUE
+  /\ UNCHANGED <<terminal, conn, mode, leases, order, first, req, turnWait, toldTurn, armed, pageOk, laneIntact, reqIntact, counts, restArmed>>
 
 \* every connection has closed and nothing runs: the end
 Over ==
@@ -593,7 +651,8 @@ Over ==
 Next ==
   \/ \E c \in Clients : Attach(c) \/ Detach(c) \/ Observe(c) \/ Interact(c) \/ Close(c) \/ Revoke(c)
   \/ CloseAttachment \/ Took \/ Ended \/ Restart
-  \/ \E kind \in {"queue", "hold"} : Submit(kind)
+  \/ \E kind \in {"queue", "hold"} : Submit(kind) \/ RestSubmit(kind)
+  \/ NativeSteer
   \/ \E m \in Msgs, c \in Clients : SendNow(m, c)
   \/ FirstListed \/ RequestRuns \/ AcceptRefused \/ AcceptEnqueue \/ AcceptHeld \/ AcceptTypeNow \/ SteerRefused \/ SteerClaim
   \/ DrainPick \/ DrainSkips \/ DrainClaim \/ DrainClaimNoLease
@@ -625,5 +684,8 @@ LostLeaseStaysHeld == st["Q"] = "queued" => armed
 \* While the queue waits for a turn's end the agent itself tells, it types nothing on its own: no queued message, and
 \* none sent to the queue and typed at once. A Send now is the user's own.
 QueueWaitsForToldTurnEnd == ~behindTurn
+\* A native message is queued only while no pane-wide hold came since it was asked for: one held, or marked on its way,
+\* is never queued again by itself.
+NativeHoldStaysHeld == st["R"] = "queued" => restArmed
 
 =============================================================================

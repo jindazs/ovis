@@ -15,17 +15,21 @@
  * the pane's other messages are not left behind it. It is bound to the agent the launch brought up: the
  * process and session in front when it is queued, and what herdr says of that agent at each event of the
  * pane after, so another session or process of the same kind gets none.
+ *
+ * Native HTTP queue rows are bridge-owned (REST_OWNER): the request explicitly authorizes delivery without a
+ * page connection. They share the dispatch checks and turn gates, are pinned to an agent, and expire to held
+ * after 30 minutes. Their server authority has no terminal sighting, attachment or PTY (docs/DECISIONS.md).
  */
 import type { AcpChildren } from "../acp/children.ts";
 import { servedStatus, type CodexServers } from "../approvals/codex.ts";
 import { codexDisagrees, sendCodexTextAsData } from "../command-data-send.ts";
-import { chatSentThroughFap } from "../agent-tools/launch.ts";
-import { AGENT_PICKER_MESSAGE, CLAUDE_DIALOG_POLL_MS, CLAUDE_DIALOG_WAIT_MS, claudeDialogClosed, ClaudeDialogRefusal, closeBackslash, closeMention, codexTakesAsData, type createSubmitText, freeAgentInput, freeClaudeBox, freeHermesInput, InputDraftError, modelSwitchText, OMP_REPORT_POLL_MS, OMP_STARTUP_MS, ompStartingUntil, pendingFault, pendingIdentity, pendingText, refusedFirstWrite, submitFraming, untilOmpReported } from "./composer.ts";
+import { chatSentThroughFap, personTypedInto } from "../agent-tools/launch.ts";
+import { AGENT_PICKER_MESSAGE, CLAUDE_DIALOG_POLL_MS, CLAUDE_DIALOG_WAIT_MS, claudeDialogClosed, ClaudeDialogRefusal, closeBackslash, closeMention, codexTakesAsData, type createSubmitText, freeAgentInput, freeClaudeBox, freeHermesInput, InputDraftError, maskedPromptAtAnyWidth, modelSwitchText, OMP_REPORT_POLL_MS, OMP_STARTUP_MS, ompStartingUntil, pendingFault, pendingIdentity, pendingText, refusedFirstWrite, submitFraming, untilOmpReported } from "./composer.ts";
 import { grokEcho, grokQueue, sendGrokQueuedNow } from "./grok-queue.ts";
 import { type Client, connectionOf, send } from "./connections.ts";
 import { ATTACH_HELD_MESSAGE } from "./terminal-process.ts";
 import type { AttachmentView, TerminalSighting } from "./terminals.ts";
-import type { AgentStatus, ClientMessage, HerdrPane, PendingMessage, PendingRemoval, SessionSnapshot } from "../../shared/protocol.ts";
+import type { AgentStatus, ClientMessage, HerdrPane, PendingMessage, PendingRemoval, SessionSnapshot, PaneSendRequest, PaneSendResponse, PanePendingActionRequest, PanePendingActionResponse } from "../../shared/protocol.ts";
 import { typingGuards } from "../input-guard.ts";
 import { claudeForegroundSession, isClaudeProcess } from "../claude-store.ts";
 import { HerdrError, type HerdrFailureView, paneGet, paneProcessInfo, paneRead, paneSendKeys, paneSendText, type ProcessInfo } from "../herdr/client.ts";
@@ -41,6 +45,8 @@ import { agentProcesses } from "../conversation.ts";
 import { isShellAgentKind, SHELL_AGENTS } from "../shell-agent.ts";
 import { capturePiDeliveryAnchorRetrying, matchPiDeliveries, PiReceiptCapacity, piRecordText, type PiDeliveryAnchor, type PiReceiptReservation } from "../pi-delivery.ts";
 import { isPiProcess, piTranscriptPath, piUnwrittenHeaderId } from "../pi.ts";
+import { PaneSendBook, PANE_SEND_RETENTION_MS } from "../pane-send-book.ts";
+import { chatSubmit, inSubmitLane, queueCanSendNow, submitDelivery } from "../submit.ts";
 import { PendingRequestBook } from "../pending-requests.ts";
 import { captureCodexDelivery, CodexDeliveries, type CodexDeliveryAnchor } from "../codex-delivery.ts";
 import { codexConsumedReplay, rememberCodexConsumed } from "../codex-consumed.ts";
@@ -57,12 +63,15 @@ type Frame<T extends ClientMessage["type"]> = Extract<ClientMessage, { type: T }
 type PendingLease = { sighting: TerminalSighting; authority: object };
 export type FirstMessageOwner = { readonly firstMessages: true };
 export const FIRST_MESSAGE_OWNER: FirstMessageOwner = { firstMessages: true };
-export type PendingOwner = Client | FirstMessageOwner;
+export const REST_OWNER = { restMessages: true } as const;
+export type PendingOwner = Client | FirstMessageOwner | typeof REST_OWNER;
+/** Delivery knows authority and screen width, never how its transport proves them. */
+interface DeliveryAuthority { client?: Client; authorize(): void; cols(): number | undefined; beforeWrite?(): void; observed?(pane: HerdrPane): void }
 type Asked = FirstMessageAsk & { page: Client | undefined; paneId: string | null; left: boolean; fault: { code: string; message: string } | null;
   /** what happened to a pane before the request knew which pane is its own (herdr may tell of the pane before it answers the create) */
   early: Map<string, { left: boolean; fault: { code: string; message: string } | null }> };
 const PANE_GONE = "pane_not_found";
-const isClient = (owner: PendingOwner): owner is Client => owner !== FIRST_MESSAGE_OWNER;
+const isClient = (owner: PendingOwner): owner is Client => owner !== FIRST_MESSAGE_OWNER && owner !== REST_OWNER;
 const withoutEscapes = (screen: string): string => screen.replace(/\u001b\[[0-?]*[ -/]*[@-~]/gu, "");
 /** a first message's lease is the delivering connection's, taken at each attempt: none is kept on the record */
 type PendingItem = PendingRecord<PendingOwner, PendingLease | null>;
@@ -141,9 +150,11 @@ const LAUNCH_GONE = { code: "first_message_launch_ended", message: "The agent st
 const TYPED_WHILE_WAITING = { code: "typed_while_waiting", message: "Something was typed in this terminal while omp was starting. Check its input line there, then send this message" };
 const FIRST_MESSAGE_RECEIPTS = 8;
 
-export function createPendingDelivery({ options, clients, attachments, sight, serialize, lastTyped, typedInto = () => 0, submitText, authorizeSocket, clientSnapshot, omo, queueHeld = () => false, SUBMIT_DEADLINE_MS, SUBMIT_DELAY_MS, TYPED_SETTLE_MS }: {
+export function createPendingDelivery({ options, clients, attachments, sight, serialize, lastTyped, typedInto = () => 0, submitText, authorizeSocket, clientSnapshot, omo, queueHeld = () => false, SUBMIT_DEADLINE_MS, SUBMIT_DELAY_MS, TYPED_SETTLE_MS, now = Date.now, running = () => true }: {
   options: { acp?: Pick<AcpChildren, "forPane"> | null; pendingStartTimeoutMs?: number; piReceiptLimit?: number; submitDeadlineMs?: number; submitDelayMs?: number; ompReportPollMs?: number; ompStartupMs?: number; claudeDialogPollMs?: number; openCodeStateDir?: string; codexHome?: string;
     codexServers?: Pick<CodexServers, "steerTarget">; stateDir?: string; herdrFailure?: HerdrFailureView };
+  now?: () => number;
+  running?: () => boolean;
   clients: Set<Client>;
   attachments: ReadonlyMap<string, AttachmentView>;
   sight: (client: Client, paneId: string) => TerminalSighting;
@@ -160,6 +171,7 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
   TYPED_SETTLE_MS: number;
 }) {
   const pendingAuthorities = new WeakMap<Client, Map<string, object>>();
+  const restReceipts = new Map<string, { paneId: string; removal: PendingRemoval }>();
   const firstReceipts = new Map<string, Array<{ id: string; outcome: "sent" | "discarded" | "consumed" | "dismissed" }>>();
   /** the connections that could type into the pane now: attached, allowed to type, and with a ready lease */
   const typists = (paneId: string): Client[] => [...clients].filter((client) => {
@@ -173,12 +185,24 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
       keepReceipts(owner, paneId, messages, removed);
       return;
     }
-    if (removed) firstReceipts.set(paneId, [...(firstReceipts.get(paneId) ?? []), ...removed].slice(-FIRST_MESSAGE_RECEIPTS));
-    for (const client of clients) {
-      if (client.data.attached.has(paneId) && connectionOf(client).mode !== "observe") send(client, { type: "pending-messages", pane_id: paneId, messages, ...(removed ? { removed } : {}) });
+    if (removed && owner === REST_OWNER) for (const row of removed) {
+      restPanes.delete(row.id);
+      if (restReceipts.size >= PI_RESUME_LIMIT) restReceipts.delete(restReceipts.keys().next().value!);
+      restReceipts.set(row.id, { paneId, removal: row });
     }
-  }, Date.now, options.pendingStartTimeoutMs, undefined, (owner) => !isClient(owner));
+    if (removed && owner === FIRST_MESSAGE_OWNER) firstReceipts.set(paneId, [...(firstReceipts.get(paneId) ?? []), ...removed].slice(-FIRST_MESSAGE_RECEIPTS));
+    for (const client of clients) {
+      if (client.data.attached.has(paneId) && connectionOf(client).mode !== "observe") send(client, { type: "pending-messages", pane_id: paneId, messages: [...pending.list(FIRST_MESSAGE_OWNER, paneId), ...pending.list(REST_OWNER, paneId)], ...(removed ? { removed } : {}) });
+    }
+  }, now, options.pendingStartTimeoutMs, undefined, (owner) => owner === FIRST_MESSAGE_OWNER);
   let nextFirstRequestId = -1;
+  let nextRestRequestId = -2;
+  const restBook = new PaneSendBook<Omit<PaneSendResponse, "duplicate">>();
+  const restPanes = new Map<string, string>();
+  const restQueuedAt = new WeakMap<PendingItem, number>();
+  const restElapsed = now === Date.now ? () => performance.now() : now;
+  const restEpochs = new Map<string, object>();
+  const epochFor = (paneId: string): object => { let epoch = restEpochs.get(paneId); if (!epoch) { epoch = {}; restEpochs.set(paneId, epoch); } return epoch; };
   const launchBound = new WeakSet<PendingItem>();
   const launchedNames = new WeakMap<PendingItem, string>();
   const processName = (processes: ProcessInfo | undefined, pid: number | null | undefined): string | undefined =>
@@ -523,6 +547,7 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
         ask.early.set(paneId, { left: before?.left === true, fault: before?.fault?.code === PANE_GONE ? before.fault : fault });
       }
     }
+    restEpochs.delete(paneId);
     for (const owner of clients) pendingAuthorities.get(owner)?.delete(paneId);
     pending.holdPane(paneId, fault);
     // A typed Pi receipt is never re-sent. Losing its exact terminal only stops automatic
@@ -530,11 +555,12 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
     failPi(paneId, piTyped.get(paneId) ?? []);
     codexTyped.invalidate(paneId);
     if (fault.code === "pane_not_found") {
-      for (const message of pending.list(FIRST_MESSAGE_OWNER, paneId)) {
-        const item = pending.get(FIRST_MESSAGE_OWNER, paneId, message.id);
+      for (const message of [...pending.list(FIRST_MESSAGE_OWNER, paneId), ...pending.list(REST_OWNER, paneId)]) {
+        const item = sharedItem(paneId, message.id);
         if (item) pending.discard(item);
       }
       firstReceipts.delete(paneId);
+      for (const [id, receipt] of restReceipts) if (receipt.paneId === paneId) restReceipts.delete(id);
       // Its held receipts go with it too: herdr may give the ID to another pane, and a browser that attaches there
       // must not be told the old pane's copy is held, with Send now, for a terminal it was never written for.
       ompUnknown.delete(paneId);
@@ -559,6 +585,8 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
     const fault = { code: "pane_moved", message: "The pane moved to another workspace; review this message and send it again" };
     holdPendingPane(from, fault);
     pending.move(from, to, fault);
+    for (const receipt of restReceipts.values()) if (receipt.paneId === from) receipt.paneId = to;
+    for (const [id, paneId] of restPanes) if (paneId === from) restPanes.set(id, to);
     forgetOmpStart(from);
     ompUnknown.delete(from);
     const receipts = firstReceipts.get(from);
@@ -683,7 +711,7 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
    * its PID during this read is not written to. herdr cannot compare and write in one step, so what changes during the
    * last reads or herdr's write is still not seen: the window is those reads and the write's own call.
    */
-  async function noMaskedPrompt(paneId: string, cols: number | undefined, pinned: PendingIdentity | null): Promise<void> {
+  async function noMaskedPrompt(paneId: string, cols: number | undefined, pinned: PendingIdentity | null, anyWidth = false): Promise<void> {
     const pi = pinned?.piSession;
     if (pinned !== null && pi !== undefined) {
       const now = await piSession(paneId);
@@ -694,7 +722,7 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
       await stillInFront(paneId, pinned.processPid, pinned);
     }
     const screen = (await paneRead({ paneId, source: "detection", format: "text" })).text;
-    if (secretPrompt(screen, cols) !== null) {
+    if (secretPrompt(screen, cols) !== null || (anyWidth && cols === undefined && maskedPromptAtAnyWidth(screen))) {
       throw new HerdrError("agent_blocked", "The terminal is waiting for masked input; answer it with the secret-input form first");
     }
     const own = pinned?.agent === "codex" ? codexScreenRefusal(screen, parseInteractivePrompt("codex", screen, null, true, [], null), "unknown") : null;
@@ -702,8 +730,162 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
     if (pinned?.agent && agentPickerWaits(pinned.agent, screen)) throw agentPickerRefusal();
     await sameStart(pinned);
   }
-  async function pendingContext(owner: Client, paneId: string, lease: PendingLease, identity?: PendingIdentity, pasted = false, agentOnly = false): Promise<{ pane: HerdrPane; identity: PendingIdentity; working: boolean; screen: string; processes: ProcessInfo | undefined; held: { pid: number; started: number | null } | null; collapsed: boolean; agentInFront: boolean }> {
-    authorizePending(owner, paneId, lease);
+  const sharedItem = (paneId: string, id: string): PendingItem | undefined => pending.get(FIRST_MESSAGE_OWNER, paneId, id) ?? pending.get(REST_OWNER, paneId, id);
+  const REST_EXPIRED = { code: "rest_queue_expired", message: "This native message waited for 30 minutes; send it now or discard it" };
+  function expireRest(paneId?: string): void {
+    for (const message of (paneId ? pending.listPane(paneId) : [...new Set(restPanes.values())].flatMap((pane) => pending.list(REST_OWNER, pane)))) {
+      if (message.state !== "queued" || message.client_request_id === undefined) continue;
+      const pane = paneId ?? restPanes.get(message.id);
+      if (!pane) continue;
+      const item = pending.get(REST_OWNER, pane, message.id);
+      if (item && !item.inFlight && restElapsed() - (restQueuedAt.get(item) ?? restElapsed()) >= PANE_SEND_RETENTION_MS) pending.holdItem(item, REST_EXPIRED);
+    }
+  }
+  function serverAuthority(paneId: string, arrivedAt: number, item?: PendingItem, automatic = false) {
+    const epoch = epochFor(paneId);
+    let cols: number | undefined, written = false, handBack: (() => void) | undefined;
+    const begin = (): void => { handBack ??= personTypedInto(paneId); };
+    const authority: DeliveryAuthority = {
+      authorize: () => {
+        if (!running() || restEpochs.get(paneId) !== epoch) throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
+        if (attachments.get(paneId)?.held) throw new HerdrError("attach_held", ATTACH_HELD_MESSAGE);
+        if (item && withdrawn.has(item)) throw new HerdrError("pending_discarded", "This message was discarded before delivery");
+        if (!written && automatic && item && restElapsed() - (restQueuedAt.get(item) ?? restElapsed()) >= PANE_SEND_RETENTION_MS) throw new HerdrError(REST_EXPIRED.code, REST_EXPIRED.message);
+        if (!written && Date.now() - arrivedAt > (options.submitDeadlineMs ?? SUBMIT_DEADLINE_MS)) throw new HerdrError("submit_timeout", "This message waited too long; nothing was typed");
+      },
+      cols: () => cols,
+      observed: (pane) => { cols = pane.grid?.cols; },
+      beforeWrite: () => { begin(); written = true; },
+    };
+    /** the server authority as such (no deadline): no pane-wide hold and no other bridge's attach since it began */
+    const current = (): boolean => running() && restEpochs.get(paneId) === epoch && !attachments.get(paneId)?.held;
+    return { authority, begin, current, written: () => written, finish: (notTyped: boolean) => { if (notTyped) { handBack?.(); handBack = undefined; } }, close: () => { if (restEpochs.get(paneId) === epoch) restEpochs.delete(paneId); } };
+  }
+  async function dispatchRestItem(item: PendingItem, automatic: boolean, arrivedAt: number, steer = false): Promise<SubmitReply> {
+    const guard = serverAuthority(item.paneId, arrivedAt, item, automatic);
+    guard.begin();
+    const reply = await dispatchPendingText(guard.authority, item.paneId, item.message.text, item.identity, automatic, arrivedAt,
+      (working, restarting, readMark) => pending.committing(item, working, restarting, readMark), steer, item.message.request_id, true, false,
+      { withdrawn: () => withdrawn.has(item), waiting: (waits) => pending.sendingWaitsFor(item, waits ? "omp_starting" : undefined) }, item);
+    guard.finish(!guard.written() || (!reply.ok && submitNotTyped(reply.code ?? "")));
+    guard.close();
+    const retry = automatic && !guard.written() && reply.unannounced !== true && ["pending_wait", "agent_blocked"].includes(reply.code ?? "");
+    // a pane-wide hold during the send (PendingInputs.hold marked it) wins over a retry: its server authority is gone
+    const left = retry && item.message.state === "uncertain" ? item.message.error : undefined;
+    const fault = reply.ok ? undefined : left ?? { code: reply.code!, message: reply.message! };
+    const at = Date.parse(item.message.sending_at ?? "");
+    const fap = reply.ok && automatic && item.identity.agent ? chatSentThroughFap(item.paneId, item.identity.agent, item.message.text,
+      "window", Number.isFinite(at) ? at : arrivedAt) : null;
+    pending.settle(item, fault, reply.keepTurnGate ? "preserve-turn" : reply.code === "submit_changed" || reply.code === "pasted_not_sent", retry && left === undefined,
+      fap ? { turn_id: fap.turn_id, receipt: fap.receipt as Record<string, unknown> } : undefined);
+    if (reply.ok) restPanes.delete(item.message.id);
+    if (automatic && reply.unannounced === true && fault) pending.holdPane(item.paneId, fault);
+    void reconcileCodexDeliveries(item.paneId);
+    return reply;
+  }
+  async function sendPane(request: PaneSendRequest): Promise<PaneSendResponse> {
+    const delivery = request.delivery ?? "immediate";
+    const framed = chatSubmit(request.text, delivery);
+    const hash = new Bun.CryptoHasher("sha256").update(JSON.stringify([framed.text, delivery, true])).digest("hex");
+    const arrivedAt = Date.now();
+    const { reply, duplicate } = restBook.run(request.pane_id, request.request_id, hash, () => inSubmitLane(serialize, request.pane_id, async () => {
+      const paneId = request.pane_id;
+      const base = { request_id: request.request_id, pane_id: paneId };
+      let uncertain = false;
+      const guard = serverAuthority(paneId, arrivedAt);
+      try {
+        const initial = await currentIdentity(paneId);
+        if (!initial.identity.session?.startsWith("acp:") && !agentRuns(initial.identity, initial.recognized)) throw new HerdrError(AGENT_NOT_READY.code, AGENT_NOT_READY.message);
+        const identity = initial.identity;
+        guard.authority.observed?.(initial.pane);
+        if (delivery === "immediate" && !identity.session?.startsWith("acp:")) {
+          await pendingContext(guard.authority, paneId, identity, false, true);
+          const sendingAt = new Date().toISOString();
+          guard.begin();
+          const turn = await submitText(paneId, framed.text, framed.payload, arrivedAt, false, guard.authority.authorize,
+            undefined, undefined, false, true, false, () => { uncertain = true; }, {
+              beforeWrite: () => guard.authority.beforeWrite?.(),
+              confirm: async () => { await pendingContext(guard.authority, paneId, identity, false, true); },
+            });
+          if (turn) behindCodexTurn(paneId, turn.over);
+          const fap = identity.agent ? chatSentThroughFap(paneId, identity.agent, framed.text, "window", Date.parse(sendingAt)) : null;
+          return { ...base, ok: true, state: "sent" as const, sending_at: sendingAt, ...(fap ? { turn_id: fap.turn_id, receipt: fap.receipt as Record<string, unknown> } : {}) };
+        }
+        const mark = pending.mark(paneId);
+        const context = await pendingContext(guard.authority, paneId, identity, false, true);
+        const noPiSession = await pinPiSession(paneId, identity);
+        guard.authority.authorize();
+        if (queueCanSendNow(context.working, queueHeld(paneId, false), delivery, pending.waiting(paneId), typedWhileOmpStarted(paneId), noPiSession === undefined)) {
+          const sendingAt = new Date().toISOString();
+          guard.begin();
+          const answer = await dispatchPendingText(guard.authority, paneId, framed.text, identity, false, arrivedAt,
+            (working) => pending.typedAtOnce(paneId, working), false, 0, true, true, { uncertain: () => { uncertain = true; } });
+          if (answer.ok || answer.code !== "pending_wait") {
+            guard.finish(!guard.written() || (!answer.ok && submitNotTyped(answer.code ?? "")));
+            return { ...base, ok: answer.ok, state: answer.ok ? "sent" as const : uncertain || guard.written() ? "uncertain" as const : "refused" as const,
+              ...(answer.ok ? { typed_now: true as const, sending_at: sendingAt } : { code: answer.code, message: answer.message }) };
+          }
+          guard.finish(true);
+        }
+        pending.observe(paneId, queueHeld(paneId, false) && !context.working ? "working" : context.pane.agent_status, mark);
+        const id = nextRestRequestId; nextRestRequestId -= 2;
+        const item = pending.enqueue(REST_OWNER, paneId, id, framed.text, null, identity, delivery === "hold", true, noPiSession, request.request_id);
+        restPanes.set(item.message.id, paneId);
+        restQueuedAt.set(item, restElapsed());
+        // a typed-now send put off by an await (Codex's server says a turn runs) may come back after a pane-wide hold
+        if (!guard.current()) pending.holdItem(item, TARGET_CHANGED);
+        if (typedWhileOmpStarted(paneId)) pending.holdQueued(paneId, TYPED_WHILE_WAITING);
+        return { ...base, ok: true, state: item.message.state === "held" ? "held" as const : "queued" as const, pending_id: item.message.id, pending: { ...item.message } };
+      } catch (error) {
+        const fault = pendingFault(error, options.herdrFailure);
+        const notTyped = !uncertain && (!guard.written() || submitNotTyped(fault.code) || error instanceof HerdrError && error.fromReply);
+        guard.finish(notTyped);
+        return { ...base, ok: false, state: notTyped ? "refused" as const : "uncertain" as const, ...fault };
+      } finally { guard.close(); }
+    }));
+    const answer = await reply;
+    drainPending(request.pane_id);
+    return { ...structuredClone(answer), duplicate };
+  }
+  async function pendingAction(request: PanePendingActionRequest): Promise<PanePendingActionResponse> {
+    const paneId = request.pane_id, arrivedAt = Date.now();
+    const item = sharedItem(paneId, request.pending_id);
+    // Withdrawal may cancel a send already holding the lane, as the WS action does.
+    if (item?.inFlight && request.action === "discard") withdrawn.add(item);
+    try {
+      return await inSubmitLane(serialize, paneId, async () => {
+        const found = sharedItem(paneId, request.pending_id);
+        const fail = (code: string, message: string): PanePendingActionResponse => ({ ok: false, pending_id: request.pending_id, code, message });
+        if (!found) {
+          if (pending.listPane(paneId).some((row) => row.id === request.pending_id)) return fail("pending_not_owned", "This pending message belongs to a WebSocket connection");
+          const outcome = pending.outcome(REST_OWNER, paneId, request.pending_id) ?? pending.outcome(FIRST_MESSAGE_OWNER, paneId, request.pending_id);
+          return outcome === "sent" || outcome === "discarded" ? { ok: true, pending_id: request.pending_id, outcome } : fail("pending_not_found", "This pending message no longer exists");
+        }
+        if (found.message.state === "uncertain") return fail("pending_uncertain", "Check the terminal before changing this message");
+        if (request.action === "discard") {
+          if (!pending.discard(found, request.withdrawal_only)) return fail("pending_busy", "This message is already being sent");
+          restPanes.delete(found.message.id);
+          return { ok: true, pending_id: request.pending_id, outcome: "discarded" as const };
+        }
+        if (found.owner !== REST_OWNER) return fail("pending_not_owned", "Only a native message can be sent now over HTTP");
+        if (!pending.claim(found, false)) return fail("pending_busy", "This message is already being sent");
+        const answer = await dispatchRestItem(found, false, arrivedAt, true);
+        return { ok: answer.ok, pending_id: request.pending_id, ...(answer.ok ? { outcome: "sent" as const } : { code: answer.code, message: answer.message }) };
+      });
+    } finally { if (item) withdrawn.delete(item); drainPending(paneId); }
+  }
+
+  const clientAuthority = (owner: Client, paneId: string, lease: PendingLease): DeliveryAuthority => ({
+    client: owner, authorize: () => authorizePending(owner, paneId, lease), cols: () => lease.sighting.facts().cols,
+  });
+  function clientPendingContext(owner: Client, paneId: string, lease: PendingLease, identity?: PendingIdentity, pasted = false, agentOnly = false) {
+    return pendingContext(clientAuthority(owner, paneId, lease), paneId, identity, pasted, agentOnly);
+  }
+  function clientDispatchPendingText(owner: Client, paneId: string, text: string, lease: PendingLease, ...args: Parameters<typeof dispatchPendingText> extends [DeliveryAuthority, string, string, ...infer Rest] ? Rest : never) {
+    return dispatchPendingText(clientAuthority(owner, paneId, lease), paneId, text, ...args);
+  }
+  async function pendingContext(authority: DeliveryAuthority, paneId: string, identity?: PendingIdentity, pasted = false, agentOnly = false): Promise<{ pane: HerdrPane; identity: PendingIdentity; working: boolean; screen: string; processes: ProcessInfo | undefined; held: { pid: number; started: number | null } | null; collapsed: boolean; agentInFront: boolean }> {
+    authority.authorize();
     let { pane, identity: current, processes, held: holder, recognized } = await currentIdentity(paneId, identity?.processPid ?? null);
     // a Claude session known before and unknown now (its PID record or its job's state cannot be read) may be
     // another one: nothing is typed for it (#2125). It is read once more first, as a record being rewritten
@@ -711,6 +893,7 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
     // may commit the paste in another one, so the message is left uncertain without it (#2279).
     const unknown = (): boolean => identity?.claudeSession != null && current.claudeSession == null;
     if (unknown()) ({ pane, identity: current, processes, held: holder, recognized } = await currentIdentity(paneId, identity?.processPid ?? null));
+    authority.observed?.(pane);
     const lost = unknown();
     const lostPi = identity?.agent === "pi" && identity.piSession === undefined && identity.session !== null && current.session === null;
     if (identity && (!samePendingIdentity(identity, current) || (identity.session?.startsWith("acp:") && identity.session !== current.session) || lost || lostPi)) {
@@ -724,7 +907,7 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
       identity.claudeSession ??= current.claudeSession;
     }
     if (current.session?.startsWith("acp:")) {
-      authorizePending(owner, paneId, lease);
+      authority.authorize();
       if (pane.agent_status === "blocked") throw new HerdrError("agent_blocked", "Answer the approval card first");
       if (pane.agent_status === "unknown") throw new HerdrError("agent_not_ready", "The ACP agent is not ready");
       return { pane, identity: current, working: pane.agent_status === "working", screen: "", processes, held: null, collapsed: false, agentInFront: true };
@@ -732,7 +915,7 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
     // the live screen, not the viewport: a pane scrolled into its history still draws its next
     // menu or password prompt at the bottom (server/prompt.ts liveScreen)
     const screen = (await paneRead({ paneId, source: "detection", format: "text" })).text;
-    if (secretPrompt(screen, lease.sighting.facts().cols) !== null) {
+    if (secretPrompt(screen, authority.cols()) !== null || (!authority.client && authority.cols() === undefined && maskedPromptAtAnyWidth(screen))) {
       throw new HerdrError("agent_blocked", "The terminal is waiting for masked input; answer it with the secret-input form first");
     }
     const collapsed = current.agent === "codex" && codexQuestionsCollapsed(screen);
@@ -755,12 +938,12 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
       throw new HerdrError("agent_not_ready", "The agent's current input state is not known");
     }
     await stillInFront(paneId, current.processPid, identity ?? null, agentOnly);
-    authorizePending(owner, paneId, lease);
+    authority.authorize();
     const agentInFront = agentRuns(current, recognized);
     return { pane, identity: current, working: current.agent !== null && (pane.agent_status === "working" || collapsed), screen, processes, held: holder, collapsed, agentInFront };
   }
 
-  async function dispatchPendingText(owner: Client, paneId: string, text: string, lease: PendingLease, identity: PendingIdentity,
+  async function dispatchPendingText(authority: DeliveryAuthority, paneId: string, text: string, identity: PendingIdentity,
     automatic: boolean, arrivedAt: number, committing: (working: boolean, restarting?: boolean, readMark?: number) => void = () => {}, interruptWorkingCodex = false,
     requestId = 0, agentOnly = false, queued = false,
     row: { withdrawn?: () => boolean; waiting?: (waits: boolean) => void; uncertain?: () => void } = {}, nativeItem?: PendingItem): Promise<SubmitReply> {
@@ -776,7 +959,7 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
       // fixed wait: herdr holds a lone ESC typed into the pty ~150ms, so a Stop tapped just before reaches the pane first
       if (typed < TYPED_SETTLE_MS) await Bun.sleep(TYPED_SETTLE_MS - typed);
       mark = pending.mark(paneId);
-      let context = await pendingContext(owner, paneId, lease, identity);
+      let context = await pendingContext(authority, paneId, identity);
       if (context.identity.session?.startsWith("acp:")) {
         const child = options.acp?.forPane(paneId);
         if (!child || context.identity.session !== `acp:${child.id}:${child.client.session}`) throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
@@ -784,10 +967,10 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
         if (status === "working") { pending.observe(paneId, status, mark); throw new HerdrError("pending_wait", "The ACP turn is still running"); }
         if (status === "blocked") throw new HerdrError("agent_blocked", "Answer the approval card first");
         if (status === "unknown") throw new HerdrError("agent_not_ready", "The ACP agent is not ready");
-        authorizePending(owner, paneId, lease);
+        authority.authorize();
         if (row.withdrawn?.() || Date.now() - arrivedAt > (options.submitDeadlineMs ?? SUBMIT_DEADLINE_MS)) throw new HerdrError("submit_timeout", "The message expired before delivery");
         committing(false, false, mark);
-        wrote = true;
+        authority.beforeWrite?.(); wrote = true;
         await child.client.submit(text);
         return { ok: true };
       }
@@ -805,7 +988,7 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
       } else if (context.identity.agent === "omp") {
         try {
           const inTime = (): void => {
-            authorizePending(owner, paneId, lease);
+            authority.authorize();
             if (row.withdrawn?.()) throw new HerdrError("pending_discarded", "This message was discarded while it waited for omp; nothing was typed");
             if (Date.now() - arrivedAt > (options.submitDeadlineMs ?? SUBMIT_DEADLINE_MS)) throw new HerdrError("submit_timeout", "The pending message waited too long; nothing was typed");
           };
@@ -816,7 +999,7 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
           endsOmpStart = waited.agent_session?.source === "herdr:omp" || !typedSinceStart(paneId);
           if (waited !== context.pane) {
             mark = pending.mark(paneId);
-            context = await pendingContext(owner, paneId, lease, identity);
+            context = await pendingContext(authority, paneId, identity);
           }
         } finally { if (waitedForOmp) row.waiting?.(false); }
       }
@@ -826,7 +1009,7 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
       if (agentOnly && context.collapsed) throw new HerdrError("agent_blocked", "The agent is waiting for an answer in the terminal");
       const sent = closeBackslash(context.identity.agent, modelSwitchText(context.identity.agent, text));
       const piTracked = context.identity.agent !== "pi" || !piRunsCommand(context.pane, text);
-      piReservation = piTracked ? reservePiReceipt(owner, context.identity) : null;
+      piReservation = piTracked && authority.client ? reservePiReceipt(authority.client, context.identity) : null;
       const receiptText = piTracked ? piReceiptText(context.identity, text) : undefined;
       const piTemplate = piTracked && piListsTemplate(context.pane, text);
       if ((automatic || (queued && waitedForOmp)) && (context.working || queueHeld(paneId, false))) {
@@ -843,12 +1026,12 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
         const clientId = crypto.randomUUID(), at = Date.now();
         let stopped: HerdrError | undefined;
         const viaData = await sendCodexTextAsData(context.pane, text, () => {
-          authorizePending(owner, paneId, lease);
+          authority.authorize();
           if (row.withdrawn?.()) stopped = new HerdrError("pending_discarded", "This message was discarded before it went; nothing was sent");
           else if (Date.now() - arrivedAt > (options.submitDeadlineMs ?? SUBMIT_DEADLINE_MS)) stopped = new HerdrError("submit_timeout", "The pending message waited too long; nothing was sent");
           if (stopped !== undefined) return false;
           committing(false, false, pending.mark(paneId));
-          wrote = true;
+          authority.beforeWrite?.(); wrote = true;
           return true;
         }, clientId).catch((error: unknown) => {
           const threadId = servedStatus(paneId)?.threadId;
@@ -871,7 +1054,7 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
       }
       // a draft typed in the terminal is the user's: the paste would join it and the Enter send both (#609).
       // The box is the live screen's; only the viewport read tells Claude's grey text from a draft.
-      if (context.identity.agent === "claude") await freeClaudeBox(paneId, context.working, () => authorizePending(owner, paneId, lease), arrivedAt + (options.submitDeadlineMs ?? SUBMIT_DEADLINE_MS), automatic || queued)
+      if (context.identity.agent === "claude") await freeClaudeBox(paneId, context.working, () => authority.authorize(), arrivedAt + (options.submitDeadlineMs ?? SUBMIT_DEADLINE_MS), automatic || queued)
         .catch((error: unknown) => { throw error instanceof InputDraftError ? new InputDraftError(error.draft, context.identity, error.box, error.message) : error; });
       else if (context.identity.agent === "hermes") context.screen = await freeHermesInput(paneId, context.identity);
       else await freeAgentInput(paneId, context.identity.agent, context.identity);
@@ -894,16 +1077,16 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
           let steerMark = mark;
           const reply = await target.send(text, clientId, async () => {
             steerMark = pending.mark(paneId);
-            const current = await pendingContext(owner, paneId, lease, identity, false, true);
+            const current = await pendingContext(authority, paneId, identity, false, true);
             if (!current.working || current.collapsed || codexDisagrees(current.pane, target.threadId))
               throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
-            await noMaskedPrompt(paneId, lease.sighting.facts().cols, identity);
+            await noMaskedPrompt(paneId, authority.cols(), identity, !authority.client);
           }, () => {
-            authorizePending(owner, paneId, lease);
+            authority.authorize();
             if (row.withdrawn?.() || Date.now() - arrivedAt > (options.submitDeadlineMs ?? SUBMIT_DEADLINE_MS))
               throw new HerdrError("submit_timeout", "The message expired before delivery");
             committing(true, false, steerMark);
-            wrote = true;
+            authority.beforeWrite?.(); wrote = true;
           });
           if (reply === "accepted") { noteSubmitted(paneId, text, command, at); return { ok: true }; }
           if (reply === "unknown") {
@@ -915,27 +1098,27 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
             throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
           }
           // No steer went. Start the terminal path from its first guard, without trying the RPC again.
-          return await dispatchPendingText(owner, paneId, text, lease, identity, automatic, arrivedAt, committing,
+          return await dispatchPendingText(authority, paneId, text, identity, automatic, arrivedAt, committing,
             interruptWorkingCodex, requestId, agentOnly, queued, row);
         }
       }
       if (Date.now() - arrivedAt > (options.submitDeadlineMs ?? SUBMIT_DEADLINE_MS)) throw new HerdrError("submit_timeout", "The pending message waited too long; nothing was typed");
       await stillInFront(paneId, context.identity.processPid, identity, agentOnly);
-      await noMaskedPrompt(paneId, lease.sighting.facts().cols, identity);
+      await noMaskedPrompt(paneId, authority.cols(), identity, !authority.client);
       if (Date.now() - arrivedAt > (options.submitDeadlineMs ?? SUBMIT_DEADLINE_MS)) throw new HerdrError("submit_timeout", "The pending message waited too long; nothing was typed");
-      authorizePending(owner, paneId, lease);
+      authority.authorize();
       if ((automatic || queued) && queueHeld(paneId, true)) {
         pending.observe(paneId, "working", mark);
         throw new HerdrError("pending_wait", "The agent is working again; this message still waits for its next turn");
       }
       const allowed = (): boolean => {
-        try { authorizePending(owner, paneId, lease); return true; } catch { return false; }
+        try { authority.authorize(); return true; } catch { return false; }
       };
       // asked by the first write too, as herdr's connection opens: one that opened past the deadline types nothing.
       // Once something is typed, the rest of the message and its Enter go.
       const inTime = (): boolean => Date.now() - arrivedAt <= (options.submitDeadlineMs ?? SUBMIT_DEADLINE_MS);
       const notTyped = (): void => {
-        authorizePending(owner, paneId, lease);
+        authority.authorize();
         if (!inTime()) throw new HerdrError("submit_timeout", "The pending message waited too long; nothing was typed");
       };
       // Pending input is a guarded literal paste + Enter, never Codex's native Tab queue.
@@ -946,21 +1129,21 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
         const io = herdrSkillAttachIo(paneId);
         const writes: SkillAttachIo = {
           ...io,
-          sendText: (piece, guard) => io.sendText(piece, () => guard() && (wrote = true)),
-          sendKeys: (keys, guard) => io.sendKeys(keys, () => guard() && (wrote = true)),
+          sendText: (piece, guard) => io.sendText(piece, () => guard() && (authority.beforeWrite?.(), wrote = true)),
+          sendKeys: (keys, guard) => io.sendKeys(keys, () => guard() && (authority.beforeWrite?.(), wrote = true)),
         };
         const revalidate = async (): Promise<void> => {
-          const current = await pendingContext(owner, paneId, lease, identity, wrote);
+          const current = await pendingContext(authority, paneId, identity, wrote);
           if (automatic && !wrote && (current.working || queueHeld(paneId, false))) throw new HerdrError("pending_wait", "The agent is working again; this message still waits for its next turn");
           // and the screen last, as before the plain paste: no skill key goes into a masked prompt that came up meanwhile
-          await noMaskedPrompt(paneId, lease.sighting.facts().cols, identity);
+          await noMaskedPrompt(paneId, authority.cols(), identity, !authority.client);
         };
         // the skill-accept key goes on a screen read after revalidate: no masked prompt on it, and still the bound process
         const beforeKey = async (screen: string): Promise<void> => {
-          if (secretPrompt(withoutEscapes(screen), lease.sighting.facts().cols) !== null) {
+          if (secretPrompt(withoutEscapes(screen), authority.cols()) !== null) {
             throw new HerdrError("agent_blocked", "The terminal is waiting for masked input; answer it with the secret-input form first");
           }
-          await noMaskedPrompt(paneId, lease.sighting.facts().cols, identity);
+          await noMaskedPrompt(paneId, authority.cols(), identity, !authority.client);
         };
         const result = await typeWithSkills(text, skills, typing, writes, revalidate, beforeKey).catch((error: unknown) => {
           if (!wrote && error instanceof HerdrError && error.code === "cancelled") notTyped();
@@ -970,12 +1153,12 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
         prompt = result.prompt;
         command = skillsNotAttached(command, result.missed);
       } else {
-        await paneSendText(paneId, `\u001b[200~${closeMention(sent)}\u001b[201~`, undefined, () => allowed() && inTime() && (wrote = true)).catch((error: unknown) => {
+        await paneSendText(paneId, `\u001b[200~${closeMention(sent)}\u001b[201~`, undefined, () => allowed() && inTime() && (authority.beforeWrite?.(), wrote = true)).catch((error: unknown) => {
           if (refusedFirstWrite(error)) wrote = false;
           if (error instanceof HerdrError && error.code === "cancelled") { wrote = false; notTyped(); }
           throw error;
         });
-        wrote = true;
+        authority.beforeWrite?.(); wrote = true;
       }
       // fixed wait: the TUI takes the paste before its Enter, which arriving with it could read as a newline
       await Bun.sleep(options.submitDelayMs ?? SUBMIT_DELAY_MS);
@@ -988,22 +1171,22 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
       };
       // the pane's event count as the read before the Enter began: whether a status came since that read (committing)
       let enterMark = pending.mark(paneId);
-      let beforeEnter = await pendingContext(owner, paneId, lease, identity, true, agentOnly).catch(enterRefused);
+      let beforeEnter = await pendingContext(authority, paneId, identity, true, agentOnly).catch(enterRefused);
       if (automatic && (beforeEnter.working || queueHeld(paneId, false))) enterRefused(new HerdrError("pending_wait", "The agent started another turn before this queued message could be committed"));
-      authorizePending(owner, paneId, lease);
+      authority.authorize();
       // Status is deliberately not evidence: Pi can report idle/done while its TUI is staging an automatic-compaction input.
       const beforeCapturePid = beforeEnter.identity.processPid;
       const piAnchor = piTracked ? await preparePiReceipt(paneId, beforeEnter.identity).catch(() => null) : undefined;
       if (piAnchor !== undefined) {
         enterMark = pending.mark(paneId);
-        beforeEnter = await pendingContext(owner, paneId, lease, identity, true, agentOnly).catch(enterRefused);
+        beforeEnter = await pendingContext(authority, paneId, identity, true, agentOnly).catch(enterRefused);
         if (automatic && (beforeEnter.working || queueHeld(paneId, false))) enterRefused(new HerdrError("pending_wait", "The agent started another turn before this queued message could be committed"));
         await stillInFront(paneId, beforeCapturePid, identity, agentOnly).catch(enterRefused);
       }
       // its Enter only into the agent it was pasted for, never once the shell is in front or Codex's queue collapsed
       if (agentOnly && !beforeEnter.agentInFront) enterRefused(new HerdrError(AGENT_NOT_READY.code, AGENT_NOT_READY.message));
       if (agentOnly && beforeEnter.collapsed) enterRefused(new HerdrError("agent_blocked", "The agent is waiting for an answer in the terminal"));
-      await noMaskedPrompt(paneId, lease.sighting.facts().cols, identity).catch(enterRefused);
+      await noMaskedPrompt(paneId, authority.cols(), identity, !authority.client).catch(enterRefused);
       // a turn Claude resumed by itself since the paste (a /loop wakeup, a scheduled task, a background task's notice,
       // #3494) holds the queue whatever herdr reads the pane as: read from the transcript after the last of those reads,
       // it turns away an automatic send and one queued and typed at once, whose Enter (Ctrl+Enter, once herdr tells that
@@ -1011,7 +1194,7 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
       const resumed = (): boolean => (automatic || queued) && queueHeld(paneId, true);
       const refuseResumed = (): never => enterRefused(new HerdrError("pending_wait", "The agent started another turn before this queued message could be committed"));
       if (resumed()) refuseResumed();
-      authorizePending(owner, paneId, lease);
+      authority.authorize();
       const steering = !automatic && beforeEnter.working;
       committing(steering, false, enterMark);
       // Claude Code queues what Enter commits during a turn; Ctrl+Enter sends it now (#737). herdr
@@ -1035,15 +1218,15 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
           before: { working: beforeEnter.working, queue: grokQueue(beforeEnter.screen), echo: grokEcho(beforeEnter.screen) },
           delayMs: options.submitDelayMs ?? SUBMIT_DELAY_MS,
           look: async () => {
-            const current = await pendingContext(owner, paneId, lease, identity, true, agentOnly);
-            authorizePending(owner, paneId, lease);
+            const current = await pendingContext(authority, paneId, identity, true, agentOnly);
+            authority.authorize();
             return { status: current.pane.agent_status, screen: current.screen };
           },
           // pendingContext's process and /proc reads come after its screen read: a card or a draft that came up during
           // them gets no Enter. The window left is this read and the write's own call (herdr has no compare-and-send)
           lastScreen: async () => (await paneRead({ paneId, source: "detection", format: "text" })).text,
           sendEnter: async () => {
-            authorizePending(owner, paneId, lease);
+            authority.authorize();
             await paneSendKeys(paneId, ["Enter"], undefined, allowed);
           },
         });
@@ -1051,16 +1234,16 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
       if (endsOmpStart) forgetOmpStart(paneId);
       // This proves only that Ovis committed Enter to Pi, not that Pi accepted, queued or recorded
       // the message. Keep a non-resendable receipt until the bound JSONL active branch appends it.
-      if (receiptText !== undefined) {
-        try { recordPiTyped(owner, paneId, requestId, receiptText, beforeEnter.identity, piAnchor, piReservation, piTemplate); } catch {}
+      if (receiptText !== undefined && authority.client) {
+        try { recordPiTyped(authority.client, paneId, requestId, receiptText, beforeEnter.identity, piAnchor, piReservation, piTemplate); } catch {}
       }
       let statusAtRead = pending.current(paneId);
       const steeringOutcome = await interruptCodexSteering(interruptWorkingCodex, closeMention(text), { agent: beforeEnter.identity.agent, working: beforeEnter.working, screen: beforeEnter.screen }, {
         read: async () => {
           const status = pending.current(paneId);
-          const current = await pendingContext(owner, paneId, lease, identity, true);
+          const current = await pendingContext(authority, paneId, identity, true);
           // no key into a masked prompt that came up during the read's last process check
-          await noMaskedPrompt(paneId, lease.sighting.facts().cols, identity);
+          await noMaskedPrompt(paneId, authority.cols(), identity, !authority.client);
           statusAtRead = status;
           return { agent: current.identity.agent, working: current.working, screen: current.screen };
         },
@@ -1095,9 +1278,10 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
   async function dispatchPending(item: PendingItem, automatic: boolean, arrivedAt: number, interruptWorkingCodex = false, by: Client | null = isClient(item.owner) ? item.owner : null): Promise<SubmitReply> {
     let reply: SubmitReply;
     try {
+      if (item.owner === REST_OWNER && by === null) return await dispatchRestItem(item, automatic, arrivedAt, interruptWorkingCodex);
       if (by === null) throw new HerdrError("input_not_ready", "No connection has the pane attached to type the message");
       const lease = item.lease ?? pendingLease(by, item.paneId);
-      reply = await dispatchPendingText(by, item.paneId, item.message.text, lease, item.identity,
+      reply = await clientDispatchPendingText(by, item.paneId, item.message.text, lease, item.identity,
         automatic, arrivedAt, (working, restarting, readMark) => pending.committing(item, working, restarting, readMark), interruptWorkingCodex, item.message.request_id, item.message.agent_only === true, false,
         { withdrawn: () => withdrawn.has(item), waiting: (waits) => pending.sendingWaitsFor(item, waits ? "omp_starting" : undefined) }, item);
     } catch (error) {
@@ -1108,8 +1292,8 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
     // page left or closed during its own automatic send is held as at that leaving, never retried: no page is
     // left to type it, and queued again it would head the pane's queue ahead of the other devices' messages
     const requester = requesters.get(item);
-    const unattended = automatic && !isClient(item.owner) && (requester === undefined || !present(requester));
-    const retryable = (["pending_wait", "agent_blocked"].includes(code) && reply.unannounced !== true) || (!isClient(item.owner) && FIRST_MESSAGE_RETRY_CODES.has(code));
+    const unattended = automatic && item.owner === FIRST_MESSAGE_OWNER && (requester === undefined || !present(requester));
+    const retryable = (["pending_wait", "agent_blocked"].includes(code) && reply.unannounced !== true) || (item.owner === FIRST_MESSAGE_OWNER && FIRST_MESSAGE_RETRY_CODES.has(code));
     const retry = automatic && retryable && !unattended;
     // a connection's message that lost its lease on its way (PendingInputs.hold marked it) and was then only put off is held
     // with that reason: queued again, its row would say it still waits for the agent's turn
@@ -1133,6 +1317,7 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
     return result;
   }
   function drainPending(paneId: string): void {
+    expireRest(paneId);
     const learning = launchBoundIn(paneId).length > 0;
     if (pending.next(paneId) === null && !learning) return;
     if (pendingDrains.has(paneId)) {
@@ -1144,13 +1329,13 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
     // drained again only after a dispatch: a message no connection can type yet waits for the next
     // attach, readiness or status event, where draining again at once would spin the event loop
     let dispatched = false;
-    void serialize(paneId, async () => {
+    void inSubmitLane(serialize, paneId, async () => {
       if (learning) await learnLaunched(paneId);
       const item = pending.next(paneId);
       if (!item) return;
       const requester = requesters.get(item);
       const by = isClient(item.owner) ? item.owner : requester !== undefined && typists(paneId).includes(requester) ? requester : null;
-      if (by === null) return;
+      if (by === null && item.owner !== REST_OWNER) return;
       const bound = await bindLaunched(item);
       if (bound === "wait") return;
       if (bound === "ended") { holdFor(item, LAUNCH_GONE); drainAgain.add(paneId); return; }
@@ -1342,7 +1527,7 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
     ask.at(paneId);
     const page = ask.page;
     const ended = (): void => { if (ask.fault?.code === PANE_GONE) throw new HerdrError(ask.fault.code, ask.fault.message); };
-    const message = await serialize(paneId, async () => {
+    const message = await inSubmitLane(serialize, paneId, async () => {
       ended();
       // bound to the terminal and the kind launched there, and to the process the launch left in front when
       // it runs that kind's program: a replacement of the same kind is not what the message was sent to. Right
@@ -1361,7 +1546,8 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
       // After the last await, a pane that ended has nothing left to discard this message later.
       ended();
       const attended = page !== undefined && present(page) && !ask.left;
-      const item = pending.enqueue(FIRST_MESSAGE_OWNER, paneId, nextFirstRequestId--, text, null,
+      const id = nextFirstRequestId; nextFirstRequestId -= 2;
+      const item = pending.enqueue(FIRST_MESSAGE_OWNER, paneId, id, text, null,
         target, false, false, attended ? ask.fault ?? noPiSession : FIRST_MESSAGE_UNATTENDED);
       launchBound.add(item);
       if (kind === "omp" && !ompStarts.has(paneId)) ompStarts.set(paneId, { typed: typedCount(paneId), until: Date.now() + (options.ompStartupMs ?? OMP_STARTUP_MS) });
@@ -1557,8 +1743,8 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
   function attached(client: Client, paneId: string): void {
     prunePi();
     resumePi(client, paneId);
-    const messages = [...pending.list(FIRST_MESSAGE_OWNER, paneId), ...piMessages(paneId, client)];
-    const removed = firstReceipts.get(paneId) ?? [];
+    const messages = [...pending.list(FIRST_MESSAGE_OWNER, paneId), ...pending.list(REST_OWNER, paneId), ...piMessages(paneId, client)];
+    const removed = [...firstReceipts.get(paneId) ?? [], ...[...restReceipts.values()].filter((receipt) => receipt.paneId === paneId).map((receipt) => receipt.removal)];
     if ((messages.length > 0 || removed.length > 0) && connectionOf(client).mode !== "observe") {
       send(client, { type: "pending-messages", pane_id: paneId, messages, ...(removed.length > 0 ? { removed } : {}) });
     }
@@ -1567,7 +1753,7 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
     void reconcileCodexDeliveries(paneId);
   }
   function replayPendingOutcome(owner: Client, paneId: string, id: string): boolean {
-    const outcome = pending.outcome(owner, paneId, id) ?? pending.outcome(FIRST_MESSAGE_OWNER, paneId, id);
+    const outcome = pending.outcome(owner, paneId, id) ?? pending.outcome(FIRST_MESSAGE_OWNER, paneId, id) ?? pending.outcome(REST_OWNER, paneId, id);
     if (!outcome) return false;
     send(owner, { type: "pending-messages", pane_id: paneId, messages: pending.list(owner, paneId), removed: [{ id, outcome }] });
     return true;
@@ -1608,7 +1794,7 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
         result(false, "invalid_delivery", "Use a command key only for a chat draft, as a UUID");
         return;
       }
-      if ((message.delivery !== undefined && message.delivery !== "immediate" && !waits)
+      if (!submitDelivery(message.delivery)
         || (waits && message.typed !== undefined && message.typed !== false)) {
         result(false, "invalid_delivery", "Use immediate delivery, or queue or hold a chat message");
         return;
@@ -1692,11 +1878,11 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
           const fingerprint = requestFingerprint(message, agentOnly);
           const previous = book.get(message.id, fingerprint);
           const lease = previous ? null : pendingLease(client, message.pane_id);
-          const reply = previous ?? book.run(message.id, fingerprint, () => serialize(message.pane_id, async (): Promise<SubmitReply> => {
+          const reply = previous ?? book.run(message.id, fingerprint, () => inSubmitLane(serialize, message.pane_id, async (): Promise<SubmitReply> => {
             if (child && options.acp?.forPane(message.pane_id) !== child) throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
             const text = pendingText(message.text);
             const mark = pending.mark(message.pane_id);
-            const context = await pendingContext(client, message.pane_id, lease!);
+            const context = await clientPendingContext(client, message.pane_id, lease!);
             if (child && context.identity.session !== `acp:${child.id}:${child.client.session}`) throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
             const noPiSession = await pinPiSession(message.pane_id, context.identity);
             if (Date.now() - arrivedAt > (options.submitDeadlineMs ?? SUBMIT_DEADLINE_MS)) throw new HerdrError("submit_timeout", "This pending message waited too long; nothing was typed");
@@ -1709,9 +1895,9 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
               // paste + Enter; agent.prompt commits its key inside herdr.
               // A held message is never typed by arriving after the turn: it waits for Send now.
               // Queued, it never clears a stopped send Claude put back in its box, as the drain does not (#2546).
-              if (noPiSession === undefined && message.delivery !== "hold" && !pending.waiting(message.pane_id) && !typedWhileOmpStarted(message.pane_id)) {
+              if (queueCanSendNow(context.working, held, message.delivery ?? "immediate", pending.waiting(message.pane_id), typedWhileOmpStarted(message.pane_id), noPiSession === undefined)) {
                 const sendingAt = new Date().toISOString();
-                const typed = await dispatchPendingText(client, message.pane_id, text, lease!, context.identity, false, arrivedAt,
+                const typed = await clientDispatchPendingText(client, message.pane_id, text, lease!, context.identity, false, arrivedAt,
                   (working) => pending.typedAtOnce(message.pane_id, working), false, message.id, agentOnly, true, { uncertain: afterWriteFailure });
                 // typed at once, as a message sent at once is: its FAP turn goes with the answer (result)
                 if (typed.ok) typedAgent = context.identity.agent;
@@ -1766,7 +1952,7 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
           if (queuable && ((ompWaits.has(message.pane_id) && pending.waiting(message.pane_id)) || typedWhileOmpStarted(message.pane_id))) {
             if (way?.left) throw new HerdrError("pending_lease_lost", "This message's page left the pane while it waited its turn; nothing was typed");
             const lease = arrived ?? pendingLease(client, message.pane_id);
-            const context = await pendingContext(client, message.pane_id, lease);
+            const context = await clientPendingContext(client, message.pane_id, lease);
             if (Date.now() - arrivedAt > (options.submitDeadlineMs ?? SUBMIT_DEADLINE_MS)) throw new HerdrError("submit_timeout", "This message waited too long; nothing was typed");
             const queued = await requestBook(client).run(message.id, fingerprint, async (): Promise<SubmitReply> => {
               const noPiSession = await pinPiSession(message.pane_id, context.identity);
@@ -1780,8 +1966,8 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
           if (child) {
             const lease = pendingLease(client, message.pane_id);
             if (options.acp?.forPane(message.pane_id) !== child) throw new HerdrError(TARGET_CHANGED.code, TARGET_CHANGED.message);
-            const context = await pendingContext(client, message.pane_id, lease);
-            const answer = await dispatchPendingText(client, message.pane_id, framed.text, lease, context.identity, false, arrivedAt);
+            const context = await clientPendingContext(client, message.pane_id, lease);
+            const answer = await clientDispatchPendingText(client, message.pane_id, framed.text, lease, context.identity, false, arrivedAt);
             if (!answer.ok) throw new HerdrError(answer.code ?? "submit_changed", answer.message ?? "Delivery could not be confirmed");
             return;
           }
@@ -1810,7 +1996,7 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
           let typedNow = false;
           // Every check and claim on the receipts runs in the pane's serialized turn, by the original ID: two
           // resends of one copy (any generations) see each other's claim, so the text is typed once.
-          const answer = await serialize(pane, async () => {
+          const answer = await inSubmitLane(serialize, pane, async () => {
             if (options.stateDir) {
               let replay: ReturnType<typeof codexConsumedReplay>;
               try { replay = codexConsumedReplay(options.stateDir, id, pane, framed.text); }
@@ -1861,7 +2047,7 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
           result(answer.ok, answer.code, answer.message, undefined, undefined, undefined, answer.ok && typedNow, typedNow ? sendingAt : undefined);
           return;
         }
-        try { await serialize(message.pane_id, dispatch); } finally { way?.end(); }
+        try { await inSubmitLane(serialize, message.pane_id, dispatch); } finally { way?.end(); }
         if (recorded) {
           const answer = await recorded;
           const accepted = answer.pending ? pending.get(client, message.pane_id, answer.pending.id)?.message : undefined;
@@ -1907,10 +2093,10 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
         let marked: PendingItem | undefined;
         if (message.action === "discard") {
           const sending = pending.get(client, message.pane_id, message.pending_id)
-            ?? (client.data.attached.has(message.pane_id) ? pending.get(FIRST_MESSAGE_OWNER, message.pane_id, message.pending_id) : undefined);
+            ?? (client.data.attached.has(message.pane_id) ? sharedItem(message.pane_id, message.pending_id) : undefined);
           if (sending?.inFlight) { marked = sending; withdrawn.add(sending); }
         }
-        const answer = await serialize(message.pane_id, async (): Promise<SubmitReply> => {
+        const answer = await inSubmitLane(serialize, message.pane_id, async (): Promise<SubmitReply> => {
           if (marked) withdrawn.delete(marked);
           authorizeSocket(client);
           if (!clients.has(client) || connectionOf(client).closing) throw new HerdrError("disconnected", "This connection closed");
@@ -1926,7 +2112,7 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
           }
           // a pane's first message is every attached connection's to send now or discard
           const item = pending.get(client, message.pane_id, message.pending_id)
-            ?? (client.data.attached.has(message.pane_id) ? pending.get(FIRST_MESSAGE_OWNER, message.pane_id, message.pending_id) : undefined);
+            ?? (client.data.attached.has(message.pane_id) ? sharedItem(message.pane_id, message.pending_id) : undefined);
           if (!item) return replayPendingOutcome(client, message.pane_id, message.pending_id)
             ? { ok: true } : { ok: false, code: "pending_not_found", message: "This pending message does not belong to this connection" };
           if (message.action === "discard") return pending.discard(item, message.withdrawal_only) ? { ok: true }
@@ -1944,7 +2130,7 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
                 // message. Pin it before checking the dispatch and never change that pin.
                 const noPiSession = await pinPiSession(item.paneId, item.identity);
                 if (noPiSession) return { ok: false, ...noPiSession };
-                await pendingContext(client, item.paneId, lease!, item.identity);
+                await clientPendingContext(client, item.paneId, lease!, item.identity);
                 if (!pending.claim(item, false)) return { ok: false, code: "pending_busy", message: "This message is already being sent" };
                 if (isClient(item.owner)) item.lease = lease!;
                 dispatched = true;
@@ -1965,5 +2151,5 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
     },
   };
 
-  return { listPending: (paneId: string): PendingMessage[] => pending.listPane(paneId), pending, holdPending, holdPendingPane, movePendingPane, drainPending, pendingFrames, queueFirstMessage, askFirstMessage, attached, closeConnection, reconcilePiDeliveries, reconcileCodexDeliveries };
+  return { sendPane, pendingAction, expireRest, listPending: (paneId: string): PendingMessage[] => { expireRest(paneId); return pending.listPane(paneId); }, pending, holdPending, holdPendingPane, movePendingPane, drainPending, pendingFrames, queueFirstMessage, askFirstMessage, attached, closeConnection, reconcilePiDeliveries, reconcileCodexDeliveries };
 }

@@ -11,6 +11,11 @@ lease: it may be typed only while the connection it waits on is still attached t
 terminal and may still type. A break types the user's words into a terminal they have left, types
 them twice, or types them into whatever runs there by then.
 
+A native app's message (`POST /api/pane/send`, queued or held) has no connection and so no lease:
+it is the bridge's own row (`REST_OWNER`), typed under the server's authority over the pane
+(`serverAuthority`: an epoch per pane in `restEpochs` that `holdPendingPane` deletes, and no other
+bridge holding the terminal). docs/DECISIONS.md says why. Its rules are stated on that authority.
+
 The lease is checked at many `await` points, and the events that end it (a detach, a close, a
 switch to watching, the attach restarting) can land between any two of them. Tests cover a few of
 those orders. This check covers every order, in a TLA+ model of the lease, with the TLC model
@@ -20,12 +25,13 @@ checker.
 
 | Rule | What it says | What a break does |
 | --- | --- | --- |
-| `NoTypingAfterLeaseLoss` | Nothing of a message is pasted or entered after the connection it waits on left the pane, closed, switched to watching or lost the terminal's attach, also when that connection has come back since. For a first message, the attach restarting ends the send under way, not the message's turn: its page may type it at a later try. | The message is typed with nobody there who asked for it. |
+| `NoTypingAfterLeaseLoss` | Nothing of a message is pasted or entered after the connection it waits on left the pane, closed, switched to watching or lost the terminal's attach, also when that connection has come back since. For a first message, the attach restarting ends the send under way, not the message's turn: its page may type it at a later try. A native message is typed by its own request or Send now, or automatically, only while no pane-wide hold (`holdPendingPane`) came since that request, that Send now, or its queuing. | The message is typed with nobody there who asked for it. |
 | `ConfirmationHonored` | When a connected socket write asks for asynchronous confirmation, it must receive a positive answer before writing. A positive answer does not replace the live synchronous lease check. | A refused request still reaches the terminal. |
 | `FirstMessageOnlyByItsPage` | A first message is typed on its own only through the page that sent the create request, and never once that page has left the pane, closed or switched to watching since the request came, also while the workspace was made and the agent launched. | Another device, or a page that returned, types it unasked. |
 | `TypedAtMostOnce` | A message is pasted once and gets one Enter of its own, whatever fails in between. One that went to the agent as data (an ACP prompt, Codex's `turn/steer` or `turn/start`) has had both: it is never typed as well, also when no answer to it came. (The keys a Send now presses after that Enter, Codex's Escape, agy's alt+m and Grok's second Enter, are not counted.) | The agent gets the message twice, or a half-typed message is typed again behind itself. |
 | `FirstMessageHeldOncePageLeft` | A first message whose page left is held, not left waiting. | The pane's other queued messages wait behind it for ever. |
 | `LostLeaseStaysHeld` | A queued message whose sender left is held: its row never says it still waits for the agent's turn. | The row looks armed when it is not. |
+| `NativeHoldStaysHeld` | A queued native message that a pane-wide hold held, or marked on its way, is never queued again by itself, and one whose request was overtaken by such a hold is listed held. | A message the hold asked the user to review is typed with no one having looked at it. |
 | `QueueWaitsForToldTurnEnd` | While the queue waits for a turn's end the agent itself tells (a Codex on the server Ovis started: `turn/completed` for the turn `turn/start` answered with, or for one that server says the thread runs), it types nothing on its own: no queued message, and none sent to the queue and typed at once. A Send now is the user's own. | The next message is typed into the turn the one before it started. |
 
 ## Does your change touch it
@@ -45,8 +51,8 @@ skill (`/pstack:statechart` in Claude Code): give it `PendingLease.tla`, the con
 installs TLC and Java itself when `mise` is on the PATH. On this PC give it a `TMPDIR` under
 `~/.cache/ovis-tmp/`, as AGENTS.md says of `/tmp`.
 
-A run that is back where it should be says that the seven rules above and `NoDeadlock` hold.
-TLC exhausted 8,447,570 distinct states (depth 32) on 8 workers. The model has more states than `/statechart` draws, so a
+A run that is back where it should be says that the eight rules above and `NoDeadlock` hold.
+TLC exhausted 27,986,119 distinct states (depth 32) on 12 workers, in about twelve minutes. The model has more states than `/statechart` draws, so a
 passing run has no chart. A rule that breaks comes with its shortest path, in plain words, and a
 chart of that path.
 
@@ -72,6 +78,9 @@ breaking means the model no longer checks that rule.
 | `broken-no-wait-for-turn.cfg` | the queue does not go behind the turn its message became (no `pending.awaitTurn`) | `QueueWaitsForToldTurnEnd` |
 | `broken-stale-write-guard.cfg` | the sender is authorized before `await confirm()`, detaches during the lookup, and the socket writes on the old authorization | `NoTypingAfterLeaseLoss` |
 | `broken-ignore-confirmation.cfg` | the lease is valid but `confirm()` returns false and the socket writes anyway | `ConfirmationHonored` |
+| `broken-keep-native-authority.cfg` | `holdPendingPane` does not delete the pane's server authority (`restEpochs`) | `NoTypingAfterLeaseLoss` |
+| `broken-requeue-held-native.cfg` | `dispatchRestItem` queues again a native message that `holdPane` marked on its way (it was put off by `agent_blocked`) | `NativeHoldStaysHeld` |
+| `broken-queue-native-after-hold.cfg` | `sendPane` lists as queued a native message typed at once and put off (Codex's server says a turn runs) after a pane-wide hold came | `NativeHoldStaysHeld` |
 
 Each of these configs names its rule alone, because `/statechart` checks the other rules after a
 break only up to a bound.
@@ -104,7 +113,7 @@ and every `broken-*` config again.
    pane or the right to type from a connection also calls `Lose`, which is what the rules are
    stated on. A new way to type a pending message goes through `Write`.
 2. Run `PendingLease.cfg`. A break here is your change, or your edit of the model: see above.
-3. Run all eleven `broken-*` configs. Each must break its rule. A new rule gets a `Break…` constant
+3. Run all fourteen `broken-*` configs. Each must break its rule. A new rule gets a `Break…` constant
    and a config of its own.
 4. Update the coverage record, then run `.claude/skills/verify-pending-lease/covered.sh --record`
    and `bun scripts/verify-pending-lease.ts --record`, and commit `covered.blobs` and `pins.json`
@@ -135,7 +144,9 @@ tests (`server/core/pending-left-lease.test.ts`, and one at the create route in
 
 - **Bounds.** One pane. Two connections, `a` and `b`; a reconnect is another connection. One
   message that `a` queues or holds, and at most one first message, asked by `a` or by `b`. `a`
-  sends its message only once the first message is listed. One frame at a time waiting for the
+  sends its message only once the first message is listed. A native message (`R`) is sent instead of
+  `a`'s, never with it, under the same bound; a native lane task takes the lane when it is free. One
+  frame at a time waiting for the
   pane's lane. Attaches, detaches, attach restarts, mode switches
   and retries are not bounded.
 - **One step.** Code between two `await`s on I/O is one step. A chain of `await`s on values that
@@ -188,6 +199,10 @@ tests (`server/core/pending-left-lease.test.ts`, and one at the create route in
   switches to watching and back while the server still reads its create request's body: the
   request counts from when the route has read it. Pi receipts and Codex transcript reconciliation
   (`reconcileCodexDeliveries` / `confirmRecorded`, which only consumes an already-uncertain row).
+  A native message sent at once (`delivery` immediate): like a WS message sent at once, it is the
+  present user's own send, typed under the server's authority alone. A native message's 30 minutes
+  passing (`expireRest`), which only holds it. The idempotency book (`PaneSendBook`), which runs one
+  task per request ID and so adds no send.
   Several panes, several queued messages of one connection, a remote PC's relay connection. What
   herdr or the agent do with the bytes. Whether the model matches code that changed since the sync
   commit.
@@ -216,6 +231,7 @@ against it. A squash merge keeps blob ids, so the record stays right on `main`.
 | `Paste`, `SubmitAsData`, `Enter`, `LaterKey` | `dispatchPendingText`: `paneSendText` and `paneSendKeys` with the guard `allowed`, ACP `child.client.submit`, Codex `steerTarget.send` `writing` and `sendCodexTextAsData` `mayWrite` (turn/start for a Codex at rest) after `authorizePending`; the guarded writes of `server/core/composer.ts` `freeClaudeBox` and `server/opencode-skill-attach.ts` `typeWithSkills`; `server/herdr/client.ts` `herdrRpc` `writeRequest` |
 | `BeginConfirmation`, `CancelConfirmation`, `SocketWrite` | `herdrRpc.writeRequest`: single in-flight check on connect/drain; await optional `confirm`, reject a settled attempt, then require confirmation and the synchronous `guard` before `socket.write`. The direct branch has no confirmation await. |
 | `DataUnsent`, `DataBusy`, `DataUnanswered`, `SentAsTurn`, `TurnOver` | the answers of `server/approvals/codex.ts` `Connection.startTurn` (`unsent`, a `running` turn, `unknown`, a `started` turn) and `steer` (`unsent`, `unknown`), as `server/command-data-send.ts` `sendCodexTextAsData` and `dispatchPendingText` take them: typed as before, `pending_wait` behind the turn for an automatic or queued send, `submit_changed`, sent; `pending.ts` `behindCodexTurn` (`pending.awaitTurn`, and `pending.turnOver` then `drainPending` once the turn's `over` settles); `pending-input.ts` `awaitTurn`, `turnOver`, `waiting` |
+| `RestSubmit`, `NativeSteer`, `RestAuthorized`, `LaneAuth`, `Server`, `restEpoch` | `pending.ts` `sendPane` (queue and hold: `authorize()` right before `queueCanSendNow` and `pending.enqueue`, and `guard.current()` with `pending.holdItem` right after it), `pendingAction` (`steer`: the lookup and `pending.claim` with no await), `serverAuthority`, `dispatchRestItem` (its `retry` and `left`), `dispatchPending`'s hand-off of a native row with no connection, `holdPendingPane`'s `restEpochs.delete`; `server/submit.ts` `inSubmitLane`, `queueCanSendNow` |
 | `Settle`, `Unattended`, `LeaseFailRetries`, `Sent`, `SentUnconfirmed` | `pending.ts` `dispatchPending`, `FIRST_MESSAGE_RETRY_CODES`, `keepTurnGate` (a Codex Send now on the terminal that `interruptCodexSteering` calls `"unconfirmed"`); `pending-input.ts` `settle` (with `"preserve-turn"`: the state `review`, `reviewOnly`, which `blocksQueue` lets the queue pass) |
 | the lane (`lane`, `req`) | `server/core/input.ts` `serialize` |
 | who calls what | `server/core/server-core.ts`, where `createTerminalRegistry`, `createPendingDelivery` and `createConnections` are given each other's functions |

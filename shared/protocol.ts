@@ -1358,10 +1358,12 @@ export interface PendingRemoval {
   turn_id?: string; receipt?: Record<string, unknown>;
 }
 
-/** A follow-up accepted by this bridge, scoped to the connection that submitted it. */
+/** A follow-up accepted by this bridge: connection-owned, or shared for a first/native message. */
 export interface PendingMessage {
   id: string;
   request_id: number;
+  /** Native HTTP correlator; request_id remains the bridge-generated numeric presentation id. */
+  client_request_id?: string;
   text: string;
   state: "queued" | "sending" | "held" | "uncertain";
   created_at: string;
@@ -1382,6 +1384,28 @@ export interface PanePendingResponse { pane_id: string; messages: PendingMessage
 /** POST /api/pane/image/delete: only a retained upload owned by this pane may be removed. */
 export interface PaneImageDeleteRequest { pane_id: string; path: string }
 export interface PaneImageDeleteResponse { ok: true; deleted: boolean }
+
+/** Native chat sends require the pane_send health feature; accepted input is not proof of execution. */
+export interface PaneSendRequest {
+  pane_id: string; text: string; request_id: string;
+  delivery?: "immediate" | "queue" | "hold";
+  agent_only?: true;
+}
+export interface PaneSendResponse {
+  ok: boolean; request_id: string; pane_id: string;
+  state: "sent" | "queued" | "held" | "refused" | "uncertain";
+  duplicate: boolean;
+  pending_id?: string; pending?: PendingMessage; typed_now?: true;
+  sending_at?: string; turn_id?: string; receipt?: Record<string, unknown>;
+  code?: string; message?: string;
+}
+export interface PanePendingActionRequest {
+  pane_id: string; pending_id: string; action: "steer" | "discard"; withdrawal_only?: true;
+}
+export interface PanePendingActionResponse {
+  ok: boolean; pending_id: string; outcome?: "sent" | "discarded";
+  code?: string; message?: string;
+}
 
 export type ClientMessage =
   /** Subscribe to this connection server's authorized machine document; requires machine-events. */
