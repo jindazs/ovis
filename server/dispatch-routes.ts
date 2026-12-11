@@ -17,7 +17,7 @@ export const TAILSCALE_CONTROLS = { serve: "/api/access/tailscale/serve", open: 
 // P5: driving the terminal on this PC, not administering its relay or other PCs.
 export const LOCAL_DRIVE_POSTS: readonly string[] = [
   "kanban/cards", "kanban/update", "kanban/image", "kanban/image/delete", "kanban/delete", "kanban/start", "kanban/close",
-  "pane/input", "pane/keys", "pane/find", "pane/scroll", "pane/rename", "pane/close", "pane/image",
+  "pane/input", "pane/keys", "pane/find", "pane/scroll", "pane/rename", "pane/close", "pane/image", "pane/image/delete",
   "pane/split", "pane/zoom", "pane/swap", "pane/move", "pane/resize", "pane/clear", "pane/focus",
   "pane/prompt/answer", "layout/ratio", "workspace/create", "workspace/rename", "workspace/close",
   "pane/turn/cancel", "pane/turn/release", "pane/turn/cancel-children", "pane/model", "fap",

@@ -206,7 +206,7 @@ export function useHomeChat(socket: HomeSocket | null, paneId: string | null, li
       if (!result?.ok) throw new Error("refused");
       if (result.pending && epoch !== undefined) session?.acceptPending(paneId, result.pending, epoch, result.replayed);
       if (drafts.get(paneId) === retained) { if (provided && draft !== text && draft) drafts.set(paneId, draft); else { drafts.delete(paneId); agentOnlyDrafts.delete(paneId); } }
-      if (provided === undefined) removeHomeAttachments(paneId, attachments.map(({ id }) => id));
+      if (provided === undefined) removeHomeAttachments(paneId, attachments.map(({ id }) => id), "sent");
       if (current !== generation.current) return false;
       if (provided === undefined || draft === text) setDraft("");
       else setDraft(draft);

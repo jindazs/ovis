@@ -20,6 +20,7 @@ import { TAILNET_NODE_ROUTES, type TailnetNodesAnswer } from "../../shared/tailn
 import { otherPcServer } from "./relay/otherPcs.ts";
 import { LOCAL_MACHINE, machinePath, type OwnJoinRequest, type BridgeHealth, type HerdrCoreFacts, type HerdrIdentity, type HerdrRuntimeFacts, type Machine, type MachineRoster, type PcInstallJob, type PcInstallRequest, type PendingKey, type RuntimeName, type SetupAction, type SetupJob, type SetupRequest } from "../../shared/machines.ts";
 import type {
+  PaneImageDeleteRequest,
   WorkspaceMoved,
   HerdrPane,
   AgentKind,
@@ -887,6 +888,8 @@ async function readPaneConversation(paneId: string, machineId: string, page: Con
 }
 
 export interface HealthInfo {
+  /** Optional capabilities; absent from older servers. */
+  features?: string[];
   ok: boolean;
   herdr: HerdrIdentity;
   /** this Ovis server's version (`0.5.3`), authenticated only; absent from an older server */
@@ -1041,6 +1044,17 @@ export async function uploadPaneImage(paneId: string, file: Blob, machineId = "l
   });
   if (!response.ok) throw await errorFrom(machinePath(machineId, "pane/image"), response);
   return ((await response.json()) as { path: string }).path;
+}
+
+/** Older servers have no deletion endpoint; their 404 is a successful best effort. */
+export async function deletePaneImage(paneId: string, path: string, machineId = "local"): Promise<void> {
+  const url = machinePath(machineId, "pane/image/delete");
+  const response = await apiFetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-herdr-machine": "1" },
+    body: JSON.stringify({ pane_id: paneId, path } satisfies PaneImageDeleteRequest),
+  });
+  if (!response.ok && response.status !== 404) throw await errorFrom(url, response);
 }
 
 async function sendJson(url: string, method: "POST" | "PATCH" | "PUT" | "DELETE", body: unknown, keepalive = false): Promise<Response> {

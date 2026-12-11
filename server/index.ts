@@ -124,6 +124,7 @@ import { holdCommandHistory } from "./claude-command-history.ts";
 import { holdFilePool } from "./file-pool.ts";
 import type { MachineHc } from "./herdr-core/machine-files.ts";
 import { handleRequest, type RequestServices, type ServerContext } from "./dispatch.ts";
+import { PastedImages } from "./pasted-images.ts";
 import { catalogLocate, startSideQuestions } from "./side-question.ts";
 import { lanHttpsCertificate, lanHttpsConfig, privateLanAddresses, privateLanPeer, type LanHttpsConfig } from "./lan-https.ts";
 
@@ -898,7 +899,7 @@ export function createServer(
       step2Off: () => accountCatchUp.step2Off() })
     : null;
   const services: RequestServices = {
-    kanban, kanbanStateDir: stateDir, kanbanBoard,
+    kanban, kanbanStateDir: stateDir, kanbanBoard, pastedImages: new PastedImages(stateDir),
     checkAccountFreshness: () => accountCatchUp.checkFreshness(),
     runtimeMove: options.runtimeService ? moveService({
       stateDir, port: server.port ?? DEFAULT_PORT, serving: runtime, facts: () => options.runtimeService?.facts(),

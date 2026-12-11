@@ -1,6 +1,6 @@
 /** The dispatcher in index.ts runs the access gate first. */
 import { withDataRoutes } from "./command-data-send.ts";
-import type { PanePendingResponse, PendingMessage, AgentRenameRequest, PaneDirection, PaneMoved, PaneResized, PaneSplit, PaneSwapped, PaneZoomed, ReadFormat, ReadSource } from "../shared/protocol.ts";
+import type { PaneImageDeleteResponse, PanePendingResponse, PendingMessage, AgentRenameRequest, PaneDirection, PaneMoved, PaneResized, PaneSplit, PaneSwapped, PaneZoomed, ReadFormat, ReadSource } from "../shared/protocol.ts";
 import { mergeCatalogSources } from "./catalog-sources.ts";
 import { rememberPaneCommands, scanPaneCommands } from "./commands.ts";
 import { paneDocuments, paneFiles } from "./files.ts";
@@ -25,6 +25,7 @@ import { expandedDirectory } from "./directories.ts";
 import { ConversationDiagnostics } from "./conversation-diagnostics.ts";
 import type { ApprovalHub } from "./approvals/hub.ts";
 import { personClosedPane, personTypedInto } from "./agent-tools/launch.ts";
+import { PastedImageError, type PastedImages } from "./pasted-images.ts";
 
 const conversationDiagnostics = new ConversationDiagnostics();
 
@@ -62,7 +63,7 @@ async function paneReason(paneId: string, reason: ReturnType<typeof unavailableR
   }
 }
 
-export type PaneStores = { pendingMessages?: (paneId: string) => Promise<PendingMessage[]>; codexHome?: string; grokHome?: string; museData?: string; opencodeDb?: string; devinDbPath?: string; hermesHome?: string; openCodeStateDir?: string; approvals?: Pick<ApprovalHub, "contextOf">; /** the device that asks, as FAP's audit names it */ closer?: string };
+export type PaneStores = { pastedImages?: PastedImages; pendingMessages?: (paneId: string) => Promise<PendingMessage[]>; codexHome?: string; grokHome?: string; museData?: string; opencodeDb?: string; devinDbPath?: string; hermesHome?: string; openCodeStateDir?: string; approvals?: Pick<ApprovalHub, "contextOf">; /** the device that asks, as FAP's audit names it */ closer?: string };
 
 /** the sides herdr's pane.swap and pane.resize take, and a move's side of its target; anything else is refused before the RPC, which would answer invalid_request */
 const isPaneDirection = (value: unknown): value is PaneDirection => value === "left" || value === "right" || value === "up" || value === "down";
@@ -586,6 +587,22 @@ export async function handlePaneRequest(request: Request, url: URL, pathname: st
     }
   }
 
+  if (pathname === "/api/pane/image/delete") {
+    setRequestRoute(pathname);
+    if (request.method !== "POST") return badRequest("method_not_allowed", "use POST");
+    const payload = await readJsonObject<{ pane_id?: unknown; path?: unknown }>(request);
+    if (payload instanceof Response) return payload;
+    if (typeof payload.pane_id !== "string" || !payload.pane_id.trim()) return badRequest("missing_pane_id", "pane_id is required");
+    if (typeof payload.path !== "string" || !payload.path.trim()) return badRequest("invalid_path", "path is required");
+    try {
+      if (!options.pastedImages) throw new PastedImageError("image_not_uploaded", 404);
+      return jsonResponse({ ok: true, deleted: options.pastedImages.delete(payload.pane_id, payload.path) } satisfies PaneImageDeleteResponse);
+    } catch (error) {
+      if (error instanceof PastedImageError) return jsonResponse({ error: { code: error.code, message: error.message } }, error.status);
+      return errorResponse(error);
+    }
+  }
+
   if (pathname === "/api/pane/image") {
     setRequestRoute(pathname);
     if (request.method !== "POST") return badRequest("method_not_allowed", "use POST");
@@ -609,7 +626,7 @@ export async function handlePaneRequest(request: Request, url: URL, pathname: st
         contentType: payload.content_type ?? "",
         dataBase64: payload.data_base64 ?? "",
         name: payload.name,
-      });
+      }, { registry: options.pastedImages });
       return jsonResponse({ ok: true, path });
     } catch (error) {
       if (error instanceof PasteImageError) {

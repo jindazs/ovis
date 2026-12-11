@@ -1,5 +1,6 @@
 /** Memory-only Home drafts; uploads remain owned by their original pane across navigation. */
 import { AttachmentTooLargeError, uploadPaneImage } from "./api.ts";
+import { discardPaneImage } from "./discardPaneImage.ts";
 import { ATTACH_LIMIT, UPLOADS_AT_ONCE } from "./composerAttachments.ts";
 import { composerImageMimeType, normalizeComposerImageFile } from "./composerImageMime.ts";
 import { rememberUploadedImage } from "./uploadedImages.ts";
@@ -44,6 +45,7 @@ function pump() {
         if (!homeAttachments(pane).some(({ id }) => id === attachment.id)) return;
         const file = normalized.type === "image/jpeg" ? attachment.file : normalized;
         const path = await uploadPaneImage(pane, file);
+        if (!homeAttachments(pane).some(({ id }) => id === attachment.id)) { discardPaneImage(pane, path); return; }
         rememberUploadedImage("local", pane, path, file);
         update(pane, homeAttachments(pane).map((item) => item.id === attachment.id ? { ...item, state: "ready", path } : item));
       } catch (error) {
@@ -61,10 +63,11 @@ export function addHomeAttachments(pane: string, files: readonly File[]) {
   pump();
   return { rejected: images.length !== taken.length, limited: files.length > ATTACH_LIMIT };
 }
-export function removeHomeAttachments(pane: string, ids: readonly number[]) {
+export function removeHomeAttachments(pane: string, ids: readonly number[], reason: "removed" | "sent" = "removed") {
   const removed = new Set(ids);
   const kept = homeAttachments(pane).filter((item) => {
     if (!removed.has(item.id)) return true;
+    if (reason === "removed" && item.path) discardPaneImage(pane, item.path);
     URL.revokeObjectURL(item.url);
     return false;
   });

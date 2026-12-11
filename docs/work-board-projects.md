@@ -268,3 +268,42 @@ Native Home sends through the existing WS `submit` with `delivery: "queue"`, ret
 `outcome: "discarded"`, never just an `ok` result. These actions require the original connection's
 ownership; another device cannot change its rows. There are no HTTP mutations. The attach lease,
 turn gate, stable resend IDs and held-receipt rules remain unchanged.
+
+### Delete an unsent pane attachment
+
+`POST /api/pane/image/delete` accepts `{ "pane_id": "w1:p1", "path": "/project/.ovis/paste.png" }`.
+It uses the same authentication, driving role, origin and read-only rules as `POST /api/pane/image`.
+A successful removal returns `{ "ok": true, "deleted": true }`. A recorded file already missing,
+including a repeated delete, returns `{ "ok": true, "deleted": false }`. Removing an attachment
+with x requests cleanup without delaying the UI; sending a message keeps its attachment files.
+An upload that finishes after x is also cleaned up. Cleanup failures only produce a console warning.
+
+Only paths recorded by this server's pane upload endpoint may be deleted. Kanban images and
+terminal-driver uploads are excluded. The recorded pane ID must match; a pane may already have
+closed, so deletion does not query herdr. The absolute, normalized path must have no `..` segments,
+its parent must equal the directory recorded at upload time, and neither that directory nor the
+file may be a symlink. The file must be regular and resolve directly inside the recorded directory.
+`.gitignore` and `progress.md` are always protected. The recorded directory is normally the pane's
+`.ovis/`, or the configured paste directory. Refusals leave files untouched.
+
+Errors use `{ "error": { "code": "…", "message": "…" } }`:
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| 400 | `missing_pane_id` | The pane ID is missing, empty or not a string. |
+| 400 | `invalid_path` | The path is missing, malformed, protected, outside its recorded parent, a symlink or not a regular file. |
+| 400 | `invalid_json`, `invalid_body` | The body is not JSON or not an object. |
+| 400 | `method_not_allowed` | Use POST. |
+| 403 | `image_other_pane` | The upload belongs to another pane. |
+| 404 | `image_not_uploaded` | The path has no retained upload record. |
+
+Authentication and read-only failures follow the existing upload endpoint. The server keeps at
+most 1,000 records, including deletion receipts, for seven days from upload, dropping expired and
+oldest records on load and save. Records live in memory and in an atomically replaced, mode-0600
+`pasted-images.json` in the server state directory. Missing or corrupt registries grant no deletion
+rights. A receipt replaces the active upload record and never authorizes deleting a new file at the
+same path. After a receipt expires or is evicted, another delete returns `image_not_uploaded`.
+
+Full-access callers can detect support through `features: ["pane_image_delete"]` in normal
+`GET /api/health`. A 404 at the new endpoint is also compatible with an older server; web clients
+silently accept it. The existing upload response remains `{ "ok": true, "path": "…" }`.

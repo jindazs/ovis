@@ -87,6 +87,7 @@ import { MicButton, VoiceRecordingPill, useDictation } from "./VoiceInput.tsx";
 import { usePaneCommands } from "../lib/usePaneCommands.ts";
 import { useT } from "../lib/i18n.ts";
 import { failureReason, offersRetry, uploadFailure, type UserFailure } from "../lib/userError.ts";
+import { discardPaneImage } from "../lib/discardPaneImage.ts";
 import { AttachmentTooLargeError } from "../lib/api.ts";
 import { modalOpen } from "../lib/focus.ts";
 import { trackAcceptSwipe, type SwipeMove, type SwipeVerdict } from "../lib/swipeAccept.ts";
@@ -982,7 +983,9 @@ export function Composer({
         .then(
           (path) => {
             unfinished.current.delete(attachment.id);
-            if (path === undefined || !mounted.current || removedAttachments.current.has(attachment.id)) return;
+            if (path === undefined) return;
+            if (removedAttachments.current.has(attachment.id)) { discardPaneImage(paneId, path, machineId); return; }
+            if (!mounted.current) return;
             waitingMentions.current.push({ id: attachment.id, path, name: attachment.file.name });
             placeWaitingMentions();
           },
@@ -1006,7 +1009,7 @@ export function Composer({
           pumpUploads();
         });
     }
-  }, [onUploadImage, placeWaitingMentions]);
+  }, [onUploadImage, placeWaitingMentions, paneId, machineId]);
 
   /** where a paste or pick is made: the caret or the selection's start, or where an IME composition still in progress began */
   const placeHere = useCallback(() => (composingRef.current ? compositionStart.current : readSelection().start), [readSelection]);
@@ -1059,6 +1062,8 @@ export function Composer({
   }, [pumpUploads]);
 
   const removeAttachment = useCallback((attachment: Attachment) => {
+    const uploadedPath = attachment.path ?? waitingMentions.current.find(({ id }) => id === attachment.id)?.path;
+    if (uploadedPath) discardPaneImage(paneId, uploadedPath, machineId);
     syncPlaces(textRef.current);
     // only the path this upload put in, where it is now: a copy the user typed stays
     const inserted = placed.current.get(attachment.id);
@@ -1084,7 +1089,7 @@ export function Composer({
     // its label, typed again, is text: only after the write above, which still reads the draft with it
     const path = attachmentsRef.current.find((item) => item.id === attachment.id)?.path ?? attachment.path;
     if (path !== null) images.current.labels.forget(path);
-  }, [movePlaces, placeWaitingMentions, releasePreview, setText, syncPlaces]);
+  }, [movePlaces, placeWaitingMentions, releasePreview, setText, syncPlaces, paneId, machineId]);
 
   /** `clearDraft`: the terminal draft a DraftRefusal named, which the user asked to clear and send over;
    * `sendAnyway`: the user saw the box a DraftRefusal showed and sends over it; `now`: Ctrl+Enter; `hold`: Alt+Enter. */

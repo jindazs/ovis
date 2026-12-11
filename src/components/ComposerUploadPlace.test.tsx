@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, jest, mock, spyOn } from "bun:test";
 import { act } from "react";
 import { openPage, type Page } from "../lib/page.fixture.ts";
+import * as api from "../lib/api.ts";
 import { Composer, type ComposerProps } from "./Composer.tsx";
 import * as settingsModule from "../lib/settings.ts";
 import * as commandsModule from "../lib/usePaneCommands.ts";
@@ -17,6 +18,7 @@ const saved = new Map<string, PropertyDescriptor | undefined>();
 let page: Page;
 
 beforeEach(() => {
+  spyOn(api, "deletePaneImage").mockResolvedValue();
   page = openPage("https://ovis.test/");
   for (const [key, value] of Object.entries({ languages: ["en"], userAgent: "test", maxTouchPoints: 0 })) {
     Object.defineProperty(page.window.navigator, key, { configurable: true, value });
@@ -1052,4 +1054,31 @@ it("keeps an image's label through an edit of a CRLF draft", async () => {
   expect(draft()).toBe(`one\n@${path("shot")} two!`);
   await act(async () => { button("Send message").click(); });
   expect(sent).toEqual([`one\n@${path("shot")} two!`]);
+});
+
+it("deletes an upload removed with x, including one that completes after removal, and keeps sent uploads", async () => {
+  const remove = spyOn(api, "deletePaneImage").mockResolvedValue();
+  await open();
+  await pick(0, "ready");
+  await act(async () => { uploads.get("ready")!.resolve(path("ready")); });
+  await act(async () => { button("Remove ready.png").click(); });
+  expect(remove).toHaveBeenLastCalledWith(pane, path("ready"), "local");
+  await pick(0, "late");
+  await act(async () => { button("Remove late.png").click(); });
+  await act(async () => { uploads.get("late")!.resolve(path("late")); });
+  expect(remove).toHaveBeenLastCalledWith(pane, path("late"), "local");
+  await pick(0, "sent");
+  await act(async () => { uploads.get("sent")!.resolve(path("sent")); });
+  await act(async () => { button("Send message").click(); });
+  expect(remove).toHaveBeenCalledTimes(2);
+});
+it("removes a tile immediately when deletion fails", async () => {
+  spyOn(api, "deletePaneImage").mockRejectedValue(new Error("fixture failure"));
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  await open();
+  await pick(0, "failure");
+  await act(async () => { uploads.get("failure")!.resolve(path("failure")); });
+  await act(async () => { button("Remove failure.png").click(); });
+  expect(page.container.querySelector('[aria-label="Remove failure.png"]')).toBeNull();
+  expect(warn).toHaveBeenCalledTimes(1);
 });

@@ -19,6 +19,7 @@ import { join, resolve } from "node:path";
 import { imageType } from "./codex-images.ts";
 import { paneGet } from "./herdr/client.ts";
 import { MAX_ATTACHMENT_BYTES } from "../shared/attachments.ts";
+import type { PastedImages } from "./pasted-images.ts";
 
 export const MAX_IMAGE_BYTES = MAX_ATTACHMENT_BYTES;
 
@@ -140,10 +141,12 @@ export async function savePaneImage(options: {
   contentType: string;
   dataBase64: string;
   name?: string;
-}): Promise<string> {
+}, deps: { registry?: PastedImages } = {}): Promise<string> {
   const image = pastedImage(options);
   const pane = await paneGet(options.paneId);
-  return storePastedImage(pane.cwd, image);
+  const path = storePastedImage(pane.cwd, image);
+  deps.registry?.record({ path, pane_id: options.paneId, cwd: pane.cwd ?? null, directory: pasteDirectory(pane.cwd) });
+  return path;
 }
 
 export const pastedImagePath = (cwd: string | null | undefined, image: { name: string }) => join(pasteDirectory(cwd), image.name);

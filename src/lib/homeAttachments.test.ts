@@ -1,8 +1,10 @@
-import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
 import * as api from "./api.ts";
 import { ATTACH_LIMIT, UPLOADS_AT_ONCE } from "./composerAttachments.ts";
 import { addHomeAttachments, homeAttachments, isHomeImage, removeHomeAttachments, watchHomeAttachments } from "./homeAttachments.ts";
 import { uploadedImageUrl } from "./uploadedImages.ts";
+
+beforeEach(() => { spyOn(api, "deletePaneImage").mockResolvedValue(); });
 
 afterEach(() => { mock.restore(); });
 describe("Home attachment queue", () => {
@@ -42,4 +44,29 @@ describe("Home attachment queue", () => {
     expect(uploadedImageUrl("local", pane, "/fake/normalized.png")).not.toBeNull();
     removeHomeAttachments(pane, homeAttachments(pane).map(({ id }) => id));
   });
+});
+
+it("deletes removed uploads, keeps sent uploads, and cleans up an upload that finishes after removal", async () => {
+  const remove = spyOn(api, "deletePaneImage").mockResolvedValue();
+  let finish!: (path: string) => void;
+  spyOn(api, "uploadPaneImage").mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+  const file = new File(["fixture"], "fixture.png", { type: "image/png" });
+  for (const reason of ["removed", "sent"] as const) {
+    const pane = `fixture-cleanup-${reason}`;
+    addHomeAttachments(pane, [file]);
+    await Promise.resolve();
+    finish(`/fake/${reason}.png`);
+    await new Promise((resolve) => queueMicrotask(resolve));
+    expect(homeAttachments(pane)[0]?.state).toBe("ready");
+    removeHomeAttachments(pane, homeAttachments(pane).map(({ id }) => id), reason);
+  }
+  expect(remove.mock.calls).toEqual([["fixture-cleanup-removed", "/fake/removed.png", "local"]]);
+  const pane = "fixture-cleanup-late";
+  addHomeAttachments(pane, [file]);
+  await Promise.resolve();
+  removeHomeAttachments(pane, homeAttachments(pane).map(({ id }) => id));
+  finish("/fake/late.png");
+  await new Promise((resolve) => queueMicrotask(resolve));
+  expect(remove).toHaveBeenLastCalledWith(pane, "/fake/late.png", "local");
+  expect(homeAttachments(pane)).toHaveLength(0);
 });
