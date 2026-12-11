@@ -128,6 +128,7 @@ import { holdFilePool } from "./file-pool.ts";
 import type { MachineHc } from "./herdr-core/machine-files.ts";
 import { handleRequest, type RequestServices, type ServerContext } from "./dispatch.ts";
 import { PastedImages } from "./pasted-images.ts";
+import { ChangeEvents } from "./change-events.ts";
 import { catalogLocate, startSideQuestions } from "./side-question.ts";
 import { lanHttpsCertificate, lanHttpsConfig, privateLanAddresses, privateLanPeer, type LanHttpsConfig } from "./lan-https.ts";
 
@@ -273,6 +274,8 @@ export function createServer(
     /** accept plain-http loopback push endpoints (server/push.ts); only tests delivering to push.fake.ts set it */
     pushLoopbackHttp?: boolean;
     desktopActivity?: boolean;
+    /** GET /api/events' limit, keep-alive and coalescing (server/change-events.ts); only tests shorten them */
+    changeEvents?: { maxStreams?: number; keepAliveMs?: number; coalesceMs?: number };
     /** Step 2 defaults to on unless OVIS_ACCOUNT_OPENS_ALL=0; screen proof (server/account/local-confirm.ts) exists only with it. */
     accountOpensAll?: boolean;
     /** the platform the key confirm is decided by; tests name another than this machine's */
@@ -693,6 +696,7 @@ export function createServer(
   }, devices, preferences, usage, usageLogin, browserSnapshot, TYPED_SETTLE_MS, KEY_SETTLE_MS, SUBMIT_DEADLINE_MS, SUBMIT_DELAY_MS, DRAFT_CLEAR_WAIT_MS, DRAFT_CLEAR_POLL_MS });
   const { machines, collector, queueFirstMessage, push } = core;
   const kanban = new KanbanStore(stateDir);
+  const changeEvents = new ChangeEvents(bootId, { onBoard: (listener) => kanban.onChange(listener), ...core.changeSources }, options.changeEvents);
   const kanbanBoard = kanbanDeps({ queueFirstMessage, sessionChanged: () => core.broadcastAll({ type: "session-changed" }), shellAgents, sessionSnapshot: core.clientSnapshot, usageReport: (refresh) => usage.report(refresh) });
   // a card merged and its branch deleted outside the board closes without the board open, and an agent
   // stopped at its usage limit is resumed or handed over (server/kanban-continue.ts); the prompts to agents
@@ -906,7 +910,7 @@ export function createServer(
       step2Off: () => accountCatchUp.step2Off() })
     : null;
   const services: RequestServices = {
-    kanban, kanbanStateDir: stateDir, kanbanBoard, pastedImages: new PastedImages(stateDir),
+    kanban, kanbanStateDir: stateDir, kanbanBoard, changeEvents, pastedImages: new PastedImages(stateDir),
     checkAccountFreshness: () => accountCatchUp.checkFreshness(),
     runtimeMove: options.runtimeService ? moveService({
       stateDir, port: server.port ?? DEFAULT_PORT, serving: runtime, facts: () => options.runtimeService?.facts(),
@@ -1074,6 +1078,7 @@ export function createServer(
       const stoppingMachines = core.stop(() => {
         clearInterval(draftTimer);
         clearInterval(kanbanTimer);
+        changeEvents.stop();
         openCodeState.clear();
         void options.portal?.shutdown();
         registration?.close();

@@ -402,3 +402,66 @@ Older servers lack the flag and return 404 for `/api/apns/*`.
 These routes use the existing authentication gate; mutations require drive access. Registration
 is accepted before configuration exists. See [APNs setup and API](apns.md) for private key setup,
 environments, request bodies, account-scoped monitoring and delivery policy.
+
+## Change events
+
+Native clients that do not keep a `/ws` attach open can learn when to refetch from one HTTP request,
+instead of polling the dashboard every 30 s and an open chat every 3 s. Support is advertised when
+the `features` array in normal `GET /api/health` contains `"change_events"`; an older server lacks
+the flag and answers 404 at the endpoint, and the client keeps polling. A client that also sends
+over HTTP checks `"pane_send"` in the same array. Clients should keep polling
+as a slower fallback while a stream is open, too.
+
+```
+GET /api/events?topics=dashboard,conversation,pending&pane_id=w1:p1&pane_id=w1:p2
+Accept: text/event-stream
+```
+
+- Authentication is the same as `GET /api/kanban/dashboard` and `GET /api/pane/conversation`
+  (token, device cookie or Bearer). A read-only viewer (a watching device) may subscribe. The route
+  is registered as a dispatch read, so an account's device reads it as it reads the dashboard.
+- Access to each `pane_id` follows the same gate as `GET /api/pane/conversation` and
+  `GET /api/pane/pending`: access is decided per server, not per pane (no per-pane access list
+  exists), so a caller that may read those routes may follow any pane through this stream. A stream ends when what
+  let it in ends: a revoked device, a lock that refuses its grant, a blocked tailnet node.
+- `topics` is a comma-separated list (or repeated) of `dashboard`, `conversation` and `pending`;
+  omitted means all three. Any other value is `400 invalid_topics`.
+- `pane_id` is repeated, at most 16 (`400 too_many_panes`), each nonempty and at most 128
+  characters (`400 invalid_pane_id`). Per-pane topics tell only the listed panes; without a
+  `pane_id` a stream gets only `dashboard-changed`. Following a pane's conversation keeps it
+  watched on the server, as `/ws` `conversation-watch` does, until the stream ends.
+- At most 32 streams are open at once; one more is `503 too_many_event_streams` with
+  `retry-after: 30`.
+- Responses carry `content-type: text/event-stream`, `cache-control: no-store` and
+  `x-accel-buffering: no`, so `tailscale serve` and Cloudflare Access pass events through
+  unbuffered. Bun's idle timeout is lifted for the stream, and a `: keep-alive` comment comes every
+  20 s.
+
+The stream starts with `retry: 3000`, then a `ready` event with the current signatures. Every event
+has an increasing `id:` within its stream. Ids are not replayed: `Last-Event-ID` is ignored, and a
+client that reconnects refetches what it shows, then compares the next signatures with `ready`'s.
+
+| Event | Data | Refetch |
+| --- | --- | --- |
+| `ready` | `{ topics, dashboard: { signature } \| null, conversations: [{ pane_id, signature \| null }], pending: [{ pane_id }] }` | nothing, or everything after a reconnect |
+| `dashboard-changed` | `{ signature }` | `GET /api/kanban/dashboard` |
+| `conversation-changed` | `{ pane_id, signature }` | `GET /api/pane/conversation` |
+| `pending-changed` | `{ pane_id }` | `GET /api/pane/pending` |
+
+Events carry no content. `dashboard-changed` follows every saved board change (a card added,
+changed, moved, closed or deleted, its approval wait, its images, a project request) and every
+session change `/ws` tells as `session-changed`, `pane-status` or `pane-exited`. Its signature is
+`<boot id>:<revision>`: it changes with each of those changes, also while no stream is open, and
+after a restart. `conversation-changed` comes from the same source as the `/ws` frame of that name
+and carries the same signature; a `ready` signature is `null` until the server has read the pane's
+conversation once. `pending-changed` follows each change to the pane's send queue (queued, sent,
+held, edited, discarded), whoever owns the row: a `/ws` connection's rows, a create request's first
+message, and native REST rows (`POST /api/pane/send`, `POST /api/pane/pending/action`, and their
+30-minute expiry to held). An approval answered through the board's approval state is a board
+change, so it arrives as `dashboard-changed`. Changes within 250 ms are told once per event and
+pane, with the latest signature. A client that stops reading is dropped after 64 KiB queue up.
+
+The types are `ChangeEventTopic`, `ChangeEventName` and `ChangeEventPayloads` in
+`shared/protocol.ts`. SSE was chosen over another WebSocket because one plain GET works through
+the HTTP proxies in front of Ovis, needs no attach, and reconnects on its own in every client;
+the existing `/ws` frames are unchanged.

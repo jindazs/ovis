@@ -162,6 +162,30 @@ describe("native pane sends with fake pane input", () => {
     expect((await f.act(row.message.id, "discard")).body).toMatchObject({ outcome: "discarded" });
     expect(f.input).toEqual([]);
   });
+  it("tells change listeners of each native row's queueing, hold, expiry and discard for its pane", async () => {
+    const f = fixture("working");
+    const changed: string[] = [];
+    const unsubscribe = f.core.onPendingChange((paneId) => changed.push(paneId));
+    const queued = await f.send("observed", "queue");
+    expect(queued.body.state).toBe("queued");
+    const afterQueue = changed.length;
+    expect(afterQueue).toBeGreaterThan(0);
+    const held = await f.send("observed-hold", "hold");
+    expect(held.body.state).toBe("held");
+    const afterHold = changed.length;
+    expect(afterHold).toBeGreaterThan(afterQueue);
+    f.setClock(f.clock() + 30 * 60 * 1000); f.core.expireRest();
+    const afterExpiry = changed.length;
+    expect(afterExpiry).toBeGreaterThan(afterHold);
+    expect((await f.act(queued.body.pending_id!, "discard")).body).toMatchObject({ ok: true, outcome: "discarded" });
+    expect(changed.length).toBeGreaterThan(afterExpiry);
+    expect(new Set(changed)).toEqual(new Set([f.pane.pane_id]));
+    unsubscribe();
+    const seen = changed.length;
+    expect((await f.act(held.body.pending_id!, "discard")).body).toMatchObject({ ok: true, outcome: "discarded" });
+    expect(changed).toHaveLength(seen);
+    expect(f.input).toEqual([]);
+  });
   it("expires queued native messages to held after 30 minutes", async () => {
     const f = fixture("working"); const queued = await f.send("expires", "queue");
     f.setClock(f.clock() + 30 * 60 * 1000); f.core.expireRest();

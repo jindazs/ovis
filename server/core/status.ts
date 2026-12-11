@@ -739,9 +739,14 @@ export function createStatusHub<Owner, Lease>({ options, devices, preferences, c
     working: async () => busyPanes((await clientSnapshot()).panes),
   }) : null;
 
+  /** told of what changes the session's panes and agents (GET /api/events dashboard-changed) */
+  const sessionListeners = new Set<() => void>();
   function broadcastAll(message: ServerMessage): void {
     if (message.type === "pane-status") message = sidebarTurns.frame(message);
-    if (message.type === "pane-status" || message.type === "pane-exited" || message.type === "session-changed") desktopActivity?.changed();
+    if (message.type === "pane-status" || message.type === "pane-exited" || message.type === "session-changed") {
+      desktopActivity?.changed();
+      for (const listener of sessionListeners) try { listener(); } catch (error) { console.error("session change listener:", error); }
+    }
     machines?.localMessage(message);
     for (const client of clients) send(client, message);
   }
@@ -1520,5 +1525,6 @@ export function createStatusHub<Owner, Lease>({ options, devices, preferences, c
     const identity = finishes.herdrIdentity();
     return identity === null || identity !== liveHerdr ? undefined : herdrLifetime(identity);
   };
-  return { push, alertWebhook, omo, gjc, letta, claudeAgents, opencodeAgents, taskAgents, plans, cards, cardTick, clientSnapshot, deliverySnapshot, currentHerdrLifetime, queueHeld, countVisit, machines, broadcastAll, logPushError, collector: tracked, waitTimer, hookTurn, contextChanged, codexLooks, sidebarTurns };
+  return { push, alertWebhook, omo, gjc, letta, claudeAgents, opencodeAgents, taskAgents, plans, cards, cardTick, clientSnapshot, deliverySnapshot, currentHerdrLifetime, queueHeld, countVisit, machines, broadcastAll, logPushError, collector: tracked, waitTimer, hookTurn, contextChanged, codexLooks, sidebarTurns,
+    onSessionChange(listener: () => void): () => void { sessionListeners.add(listener); return () => { sessionListeners.delete(listener); }; } };
 }

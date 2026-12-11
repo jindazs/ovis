@@ -233,3 +233,19 @@ it.each([
   await d.rests();
   expect(d.typed).toEqual(["\u001b[200~first words\u001b[201~", "Enter"]);
 });
+
+it("tells a change listener of each change to a pane's queue, whoever owns it, and stops when it unsubscribes", async () => {
+  const d = pane();
+  d.now.status = "idle";
+  d.opens();
+  const changed: string[] = [];
+  const unsubscribe = d.delivery.onPendingChange((paneId) => changed.push(paneId));
+  const message = await d.delivery.queueFirstMessage("p", "first words", "codex", null);
+  expect(changed.length).toBeGreaterThan(0);
+  expect(new Set(changed)).toEqual(new Set(["p"]));
+  expect(d.delivery.listPending("p").map((row) => row.id)).toContain(message.id);
+  unsubscribe();
+  const seen = changed.length;
+  d.delivery.holdPendingPane("p", { code: "fixture", message: "fixture hold" });
+  expect(changed.length).toBe(seen);
+});

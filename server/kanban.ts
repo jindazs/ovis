@@ -170,9 +170,19 @@ export class KanbanStore {
 
   get(id: string): KanbanCard | undefined { return this.cards.find((card) => card.id === id); }
 
+  private readonly listeners = new Set<() => void>();
+
+  /** told after each saved change: a card, its column or approval, its images, a project request (GET /api/events) */
+  onChange(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+
   private save(): void {
     writeStateDocument(this.path, `${JSON.stringify({ cards: this.cards, requests: this.requests }, null, 2)}\n`, this.damaged);
     this.damaged = false;
+    // an observer's fault never fails a saved change
+    for (const listener of this.listeners) try { listener(); } catch (error) { console.error("kanban change listener:", error); }
   }
 
   add(title: string, note: string, sourceWorkspaceId: string | null, origin: string | null = null): KanbanCard {

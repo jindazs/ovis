@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -92,6 +92,24 @@ describe("kanban store", () => {
     expect(store.list()).toEqual([]);
     store.add("New", "", null);
     expect(readFileSync(join(state, "kanban.json.bad"), "utf8")).toBe("not json");
+  });
+
+  it("saves a card and tells the next listener even when a change listener throws", async () => {
+    const { state, store } = await fixture();
+    const errors = spyOn(console, "error").mockImplementation(() => {});
+    const told: string[] = [];
+    store.onChange(() => { throw new Error("listener fault"); });
+    const stop = store.onChange(() => told.push("changed"));
+    try {
+      const card = store.add("Kept", "", null);
+      store.change(card.id, { note: "saved" });
+      expect(new KanbanStore(state).get(card.id)).toMatchObject({ title: "Kept", note: "saved" });
+      expect(told).toEqual(["changed", "changed"]);
+      expect(errors).toHaveBeenCalledTimes(2);
+      stop();
+      store.remove(card.id);
+      expect(told).toHaveLength(2);
+    } finally { errors.mockRestore(); }
   });
 });
 

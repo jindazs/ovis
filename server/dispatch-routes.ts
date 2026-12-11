@@ -71,7 +71,7 @@ export function dispatchMutationRegistered(method: string, pathname: string): bo
 }
 
 export const DISPATCH_READS: ReadonlySet<string> = new Set([
-  "apns/status", "kanban", "kanban/dashboard", "kanban/image",
+  "apns/status", "events", "kanban", "kanban/dashboard", "kanban/image",
   "machines", "preferences", "seen", "session", "sessions/history", "health", "agent-tools/always", "system", "herdr-ui", "devices", "access",
   "account/introduction", "account/status", "push", "relay", "updates", "updates/notes", "updates/installed", "runtime/move",
   "usage", "usage/statusline", "usage/login", "usage/login/prompt", "voice", "fonts", "cliproxy", "cliproxy/login", "telemetry",

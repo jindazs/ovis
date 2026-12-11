@@ -467,6 +467,7 @@ describe("demo transport", () => {
     "/api/apns/test": "native APNs testing: the browser uses Web Push instead",
     "/api/pane/send": "native HTTP clients only; the demo browser sends through WS submit",
     "/api/pane/pending/action": "native HTTP clients only; the demo browser uses WS pending-action",
+    "/api/events": "the native apps' change feed: the browser follows changes over /ws and never opens it",
     "/api/pane/turn/cancel": "only a live ACP keeper has a turn a person can cancel",
     "/api/pane/turn/release": "only a live ACP keeper can be handed back",
     "/api/pane/turn/cancel-children": "only a pane that started live ACP keepers has children a person can stop",

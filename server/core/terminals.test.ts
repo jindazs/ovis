@@ -1005,3 +1005,38 @@ it("makes the new ID's first attach wait for the old ID's process, also while it
     expect(retiring?.has("C")).toBe(false);
   } finally { registry.conversations.stop(); }
 });
+
+it("tells a socketless follower the conversation changes /ws tells, and keeps the pane watched until both let go", () => {
+  const frames: ServerMessage[] = [];
+  const client = {
+    data: connectionData({ deviceId: undefined, readOnly: false }), readyState: WebSocket.OPEN,
+    getBufferedAmount: () => 0, send: (text: string) => { frames.push(JSON.parse(text)); return text.length; },
+    close() {},
+  };
+  const registry = createTerminalRegistry({
+    options: {}, clients: new Set([client]), stopped: () => false, terminalAttach: async () => true,
+    holdFor: 0, heldRetry: 0, retryFor: 0, relookupFor: 0,
+    holdPending() {}, holdPendingPane() {}, attached() {}, inputReady() {}, end() {},
+  });
+  try {
+    const told: Array<[string, string]> = [];
+    const unlisten = registry.conversationFeed.listen((paneId, signature) => told.push([paneId, signature]));
+    registry.terminalFrames["conversation-watch"](client, { type: "conversation-watch", pane_id: "p", enabled: true, detached: true });
+    const release = registry.conversationFeed.hold("p");
+    expect(registry.conversations.size).toBe(1);
+    registry.notifyConversation("p", "sig");
+    expect(frames).toEqual([{ type: "conversation-changed", pane_id: "p", signature: "sig" }]);
+    expect(told).toEqual([["p", "sig"]]);
+    expect(registry.conversationFeed.signature("p")).toBeNull();
+
+    // the socket letting go leaves the pane watched for the hold, and the last release ends the watch
+    registry.terminalFrames["conversation-watch"](client, { type: "conversation-watch", pane_id: "p", enabled: false, detached: true });
+    expect(registry.conversations.size).toBe(1);
+    release();
+    release();
+    expect(registry.conversations.size).toBe(0);
+    unlisten();
+    registry.notifyConversation("p", "later");
+    expect(told).toEqual([["p", "sig"]]);
+  } finally { registry.conversations.stop(); }
+});

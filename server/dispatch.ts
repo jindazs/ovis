@@ -9,6 +9,7 @@ import type { ClientConnectionLog } from "./client-connection-log.ts";
 import type { RequestLog } from "./request-log.ts";
 import { handlePaneRequest } from "./pane-routes.ts";
 import type { PastedImages } from "./pasted-images.ts";
+import type { ChangeEvents } from "./change-events.ts";
 import { alwaysAllowed, personAgentResume, fapDevice, fapRunning, personHeldReceipt, revokeAlways } from "./agent-tools/launch.ts";
 import { handleIntegrationsRequest } from "./integrations-routes.ts";
 import type { OrderSequence } from "./order-sequence.ts";
@@ -127,6 +128,7 @@ export interface RequestServices {
   readonly kanban: KanbanStore;
   readonly kanbanStateDir: string;
   readonly kanbanBoard: ReturnType<typeof kanbanDeps>;
+  readonly changeEvents: ChangeEvents;
   readonly runtimeMove: MoveService | null;
   readonly relay: RelayService;
   readonly relayReceiptIds: RelayReceiptIds;
@@ -647,6 +649,12 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
       return jsonResponse(discover ? { ...identity, found_herdr_sessions: await discoverHerdrSessions() } : identity);
     } catch (error) { return errorResponse(error); }
   }
+  // a stream ends with what let it in: a device's revoke, the gate closing on one the open LAN let in, Portal's recheck,
+  // and a lock, when what let it in is a grant the lock refuses, or a block of the tailnet node it came from
+  const streamEnds = (deviceId: string | undefined, openAccess: boolean): ((close: () => void) => () => void) | undefined => {
+    const endsWith = deviceId ? (close: () => void) => devices.onRevoke(deviceId, close) : openAccess ? (close: () => void) => devices.endWithGate(close) : portalRecheckMs !== undefined ? (close: () => void) => { const timer = setTimeout(close, portalRecheckMs); return () => clearTimeout(timer); } : undefined;
+    return untilRefused === undefined ? endsWith : (close: () => void) => { const stops = [untilRefused(close), endsWith?.(close)]; return () => { for (const stop of stops) stop?.(); }; };
+  };
   if (pathname === "/api/machines" || pathname.startsWith("/api/machines/")) {
     // the machine profile manages no other PC: its list is this machine alone, and every other route here was refused above
     if (options.profile === "machine") {
@@ -697,10 +705,7 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
       const keys = issuedKey === null ? presentedKeys : [issuedKey];
       const openAccess = access.level === "full" && access.via === "open";
       const pairings = machinePairingEvents(ctx, access, keys, joinViewer);
-      // a stream ends with what let it in: a device's revoke, the gate closing on one the open LAN let in, Portal's recheck
-      const endsWith = deviceId ? (close: () => void) => devices.onRevoke(deviceId, close) : openAccess ? (close: () => void) => devices.endWithGate(close) : portalRecheckMs !== undefined ? (close: () => void) => { const timer = setTimeout(close, portalRecheckMs); return () => clearTimeout(timer); } : undefined;
-      // and with a lock, when what let it in is a grant the lock refuses, or with a block of the tailnet node it came from
-      const ends = untilRefused === undefined ? endsWith : (close: () => void) => { const stops = [untilRefused(close), endsWith?.(close)]; return () => { for (const stop of stops) stop?.(); }; };
+      const ends = streamEnds(deviceId, openAccess);
       const response = await handleMachineRequest(request, machines, ends, preferences, readOnly, herdrSidebar, seen, pairings, ctx.relayBodyBudget, ownerAccess(access), ctx.services.safetyLog !== null, devices, relayPeer !== undefined && devices.isAccountRow(relayPeer.id), ctx.port, windowCredential);
       response.headers.set("cache-control", "no-store");
       if (issuedKey !== null && response.ok) response.headers.append("set-cookie", streamCookie(issuedKey, isSecureRequest(request)));
@@ -922,7 +927,7 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
 
   if (pathname === "/api/health") {
     setRequestRoute(pathname);
-    const features = ["pane_image_delete", "apns_usage_alerts", "pane_send"];
+    const features = ["pane_image_delete", "apns_usage_alerts", "pane_send", "change_events"];
     const own = ownWindow && ctx.services.lockRoutes !== undefined ? { own_window: true as const } : {};
     const auth: HealthAuth = access.level === "full"
       ? { required: false, authenticated: true, via: access.via, role: access.role, ...(access.via === "token" && bearerMatches(request, token) ? { bearer: true as const } : {}), ...(access.portal ? { portal: access.portal } : {}), ...own }
@@ -1163,6 +1168,9 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
   const filesResponse = await handleFileRequest(request, url, pathname, { bridgeAuthorized, requestHost, forwarded, client, access });
   if (filesResponse) return filesResponse;
 
+  if (pathname === "/api/events") {
+    return ctx.services.changeEvents.handle(request, url, ctx.timeout, streamEnds(access.level === "full" ? access.device?.id : undefined, access.level === "full" && access.via === "open"));
+  }
   const kanbanResponse = await handleKanbanRequest(request, pathname, ctx.services.kanban, ctx.services.kanbanBoard, ctx, { stateDir: ctx.services.kanbanStateDir, local: loopback && !forwarded });
   if (kanbanResponse) return kanbanResponse;
 

@@ -66,10 +66,15 @@ export function createTerminalRegistry({ options, clients, stopped, terminalAtta
       && ((client.data.attached.has(paneId) && client.data.conversationInterests.has(paneId)) || client.data.conversationWatches.has(paneId));
   }
 
+  /** what follows a pane's conversation outside a socket (GET /api/events): its listeners and how many hold each pane */
+  const conversationListeners = new Set<(paneId: string, signature: string) => void>();
+  const conversationHolds = new Map<string, number>();
+
   function notifyConversation(paneId: string, signature: string): void {
     for (const client of clients) {
       if (follows(client, paneId)) send(client, { type: "conversation-changed", pane_id: paneId, signature });
     }
+    for (const listener of conversationListeners) try { listener(paneId, signature); } catch (error) { console.error("conversation change listener:", error); }
   }
 
   const conversations = new ConversationMonitor((paneId, signature) => {
@@ -78,9 +83,32 @@ export function createTerminalRegistry({ options, clients, stopped, terminalAtta
   }, options.codexHome, options.devinDbPath, options.opencodeDb, options.hermesHome, options.grokHome, options.museData);
 
   function releaseConversation(paneId: string): void {
+    if (conversationHolds.has(paneId)) return;
     for (const client of clients) if (follows(client, paneId)) return;
     conversations.unwatch(paneId);
   }
+
+  /** the conversation changes as /ws tells them, for a follower without a socket: it holds each pane it follows */
+  const conversationFeed = {
+    listen(listener: (paneId: string, signature: string) => void): () => void {
+      conversationListeners.add(listener);
+      return () => { conversationListeners.delete(listener); };
+    },
+    hold(paneId: string): () => void {
+      conversationHolds.set(paneId, (conversationHolds.get(paneId) ?? 0) + 1);
+      conversations.watch(paneId);
+      let held = true;
+      return () => {
+        if (!held) return;
+        held = false;
+        const left = (conversationHolds.get(paneId) ?? 1) - 1;
+        if (left > 0) conversationHolds.set(paneId, left);
+        else conversationHolds.delete(paneId);
+        releaseConversation(paneId);
+      };
+    },
+    signature: (paneId: string): string | null => conversations.signature(paneId),
+  };
 
   function reconcileOutput(paneId: string): void {
     const attachment = attachments.get(paneId);
@@ -787,5 +815,5 @@ export function createTerminalRegistry({ options, clients, stopped, terminalAtta
   };
 
   const views: ReadonlyMap<string, AttachmentView> = attachments;
-  return { attachments: views, conversations, notifyConversation, reconcileOutput, closeAttachment, closeAttachments, paneMoved, detachClaimed, dropClaims, releaseFit, sight, poke, drainOutput, terminalFrames };
+  return { attachments: views, conversations, conversationFeed, notifyConversation, reconcileOutput, closeAttachment, closeAttachments, paneMoved, detachClaimed, dropClaims, releaseFit, sight, poke, drainOutput, terminalFrames };
 }

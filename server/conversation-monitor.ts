@@ -16,6 +16,7 @@ interface WatchedConversation {
   transcript: NativeTranscript | null;
   unavailable?: string;
   observed?: string;
+  signature?: string;
   nextResolve: number;
   resolving: boolean;
 }
@@ -46,6 +47,9 @@ export class ConversationMonitor {
 
   get size(): number { return this.panes.size; }
 
+  /** the last signature published for a watched pane, or null before its first one */
+  signature(paneId: string): string | null { return this.panes.get(paneId)?.signature ?? null; }
+
   watch(paneId: string): void {
     if (this.stopped || this.panes.has(paneId)) return;
     this.panes.set(paneId, { transcript: null, nextResolve: 0, resolving: false });
@@ -75,6 +79,7 @@ export class ConversationMonitor {
     if (this.panes.get(paneId) !== state || observed === state.observed) return;
     state.observed = observed;
     const signature = createHash("sha256").update(`${this.salt}\0${paneId}\0${observed}`).digest("base64url").slice(0, 22);
+    state.signature = signature;
     this.changed(paneId, signature);
   }
 

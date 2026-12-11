@@ -179,7 +179,11 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
     try { authorizeSocket(client); } catch { return false; }
     return typingGuards.pendingLease(sight(client, paneId).facts());
   });
+  /** told of each change to a pane's queue, whoever owns it (GET /api/events pending-changed); they only observe */
+  const pendingListeners = new Set<(paneId: string) => void>();
   const pending = new PendingInputs<PendingOwner, PendingLease | null>((owner, paneId, messages, removed) => {
+    // an observer's fault never reaches delivery
+    for (const listener of pendingListeners) try { listener(paneId); } catch (error) { console.error("pending change listener:", error); }
     if (isClient(owner)) {
       send(owner, { type: "pending-messages", pane_id: paneId, messages, ...(removed ? { removed } : {}) });
       keepReceipts(owner, paneId, messages, removed);
@@ -2151,5 +2155,5 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
     },
   };
 
-  return { sendPane, pendingAction, expireRest, listPending: (paneId: string): PendingMessage[] => { expireRest(paneId); return pending.listPane(paneId); }, pending, holdPending, holdPendingPane, movePendingPane, drainPending, pendingFrames, queueFirstMessage, askFirstMessage, attached, closeConnection, reconcilePiDeliveries, reconcileCodexDeliveries };
+  return { sendPane, pendingAction, expireRest, listPending: (paneId: string): PendingMessage[] => { expireRest(paneId); return pending.listPane(paneId); }, onPendingChange: (listener: (paneId: string) => void): () => void => { pendingListeners.add(listener); return () => { pendingListeners.delete(listener); }; }, pending, holdPending, holdPendingPane, movePendingPane, drainPending, pendingFrames, queueFirstMessage, askFirstMessage, attached, closeConnection, reconcilePiDeliveries, reconcileCodexDeliveries };
 }

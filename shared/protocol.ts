@@ -1407,6 +1407,24 @@ export interface PanePendingActionResponse {
   code?: string; message?: string;
 }
 
+/**
+ * GET /api/events?topics=dashboard,conversation,pending&pane_id=…: a Server-Sent Events stream telling a client
+ * without /ws when to refetch, never what changed (docs/work-board-projects.md). Advertised as "change_events" in
+ * /api/health `features`; an older server answers 404. Ids are not replayed: after a reconnect, refetch everything.
+ */
+export type ChangeEventTopic = "dashboard" | "conversation" | "pending";
+export interface ChangeEventPayloads {
+  /** first on every stream: the current signatures, to compare with the last ones seen */
+  ready: { topics: ChangeEventTopic[]; dashboard: { signature: string } | null; conversations: Array<{ pane_id: string; signature: string | null }>; pending: Array<{ pane_id: string }> };
+  /** refetch GET /api/kanban/dashboard: a card, its column or approval, a project request, or the session changed */
+  "dashboard-changed": { signature: string };
+  /** refetch GET /api/pane/conversation: the same change /ws tells as conversation-changed */
+  "conversation-changed": { pane_id: string; signature: string };
+  /** refetch GET /api/pane/pending: the pane's send queue changed */
+  "pending-changed": { pane_id: string };
+}
+export type ChangeEventName = keyof ChangeEventPayloads;
+
 export type ClientMessage =
   /** Subscribe to this connection server's authorized machine document; requires machine-events. */
   | { type: "machine-events"; enabled: boolean; compact_agents?: boolean }
