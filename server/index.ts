@@ -1,3 +1,6 @@
+import { ApnsMonitor } from "./apns/monitor.ts";
+import type { ApnsConfig } from "./apns/config.ts";
+import type { ApnsSend } from "./apns/client.ts";
 import type { TailnetPcsOptions } from "./tailnet-pcs.ts";
 import type { SshCandidatesOptions } from "./ssh-candidates.ts";
 import "./adopt-legacy-env.ts";
@@ -203,6 +206,8 @@ export function createServer(
     token?: string;
     /** where VAPID keys and push subscriptions persist; tests pass a temp dir */
     stateDir?: string;
+    /** Tests supply a throwaway configuration and a sender that never reaches Apple. */
+    apns?: { config?: ApnsConfig; send?: ApnsSend };
     siblingStateDir?: string | null;
     /** the PC's own Tailscale login, for the identity check; tests set it, otherwise `tailscale status` says */
     tailscaleOwner?: string | null;
@@ -617,6 +622,8 @@ export function createServer(
       catch (error) { console.warn("Could not restore the signed-in account to Ovis", error instanceof Error ? error.message : String(error)); }
     }
   });
+  const apns = new ApnsMonitor({ stateDir, usage, ...options.apns });
+  apns.ownerLive = row => row.device_id === null || devices.has(row.device_id);
   const voice = options.voice ?? new VoiceService({ stateDir, env: process.env, fetch });
   /** a login named here is taken as it is: a tagged node has none of its own to read (OVIS_TAILSCALE_OWNER) */
   const namedOwner = options.tailscaleOwner !== undefined ? options.tailscaleOwner : process.env["OVIS_TAILSCALE_OWNER"]?.trim() || undefined;
@@ -773,7 +780,7 @@ export function createServer(
       });
     } catch (error) {
       server.stop(true);
-      core.stop(() => { clearInterval(draftTimer); clearInterval(kanbanTimer); });
+      core.stop(() => { void apns.stop(); clearInterval(draftTimer); clearInterval(kanbanTimer); });
       piReader.close();
       throw error;
     }
@@ -798,7 +805,7 @@ export function createServer(
     } catch (error) {
       ownerListener?.stop(true);
       server.stop(true);
-      core.stop(() => { clearInterval(draftTimer); clearInterval(kanbanTimer); });
+      core.stop(() => { void apns.stop(); clearInterval(draftTimer); clearInterval(kanbanTimer); });
       piReader.close();
       throw new Error(`The machine profile cannot serve its owner on ${path} (${(error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.message : String(error))})`, { cause: error });
     } finally {
@@ -914,7 +921,7 @@ export function createServer(
       switchRuntime: () => { const answer = options.runtimeService!.request("herdr-core"); return answer.ok ? null : answer.message; },
       ...(options.herdrCoreInstaller ? { installer: options.herdrCoreInstaller } : {}),
     }) : null,
-    options, relay: ovisRelay, relayReceiptIds: new RelayReceiptIds(), hostname, token, windowSecret, bridgeToken, bootId, devices, joins, accountMailbox, accountIntroductions: new AccountIntroductions(Date.now, join(stateDir, "account-introductions.json")), accountHolds, safetyLog, catchUp, accountRows, preferences, herdrSidebar, identityOf, serveOnly, tailnetNodes, whoisNode: (address: string) => tailnet.node(address), portalGuards, shellAgents, agentDetector, agentOffered, agentInstaller, openCodeState, approvals, acp, cliProxyRoutes, usageLogin, usage, usageAccounts, systemSampler, fontsDir: join(stateDir, "fonts"), voice, memory, browserSnapshot, core, seen, piReader, orderSequence, clientConnectionLog, requestLog, portalStartup, recoveryReleases, lockSignal,
+    apns, options, relay: ovisRelay, relayReceiptIds: new RelayReceiptIds(), hostname, token, windowSecret, bridgeToken, bootId, devices, joins, accountMailbox, accountIntroductions: new AccountIntroductions(Date.now, join(stateDir, "account-introductions.json")), accountHolds, safetyLog, catchUp, accountRows, preferences, herdrSidebar, identityOf, serveOnly, tailnetNodes, whoisNode: (address: string) => tailnet.node(address), portalGuards, shellAgents, agentDetector, agentOffered, agentInstaller, openCodeState, approvals, acp, cliProxyRoutes, usageLogin, usage, usageAccounts, systemSampler, fontsDir: join(stateDir, "fonts"), voice, memory, browserSnapshot, core, seen, piReader, orderSequence, clientConnectionLog, requestLog, portalStartup, recoveryReleases, lockSignal,
     accountMove,
     serverBrowser,
     ownBrowsers: () => ownBrowsersStatus(ownBrowsers(process.platform, process.env), agentBrowserChoice(preferences.get().settings.agentBrowser), serverBrowser.attached?.id ?? null),
@@ -1039,6 +1046,7 @@ export function createServer(
   // an agent an earlier run started keeps its hook for its whole life: once the core and the agent tools are here to
   // take what it tells, its launch is taken up again, so its turns still end and its cards still show (resume)
   approvals.resume();
+  apns.changed();
 
   return {
     context: socketContext(server),
@@ -1055,6 +1063,7 @@ export function createServer(
       });
     },
     stop() {
+      const stoppingApns = apns.stop();
       services.runtimeMove?.stop();
       accountMove?.stop();
       accountMailbox.stop();
@@ -1099,7 +1108,7 @@ export function createServer(
       releaseFilePool();
       releaseCommandHistory();
       requestLog.close();
-      return Promise.all([seen.close(), stoppingMachines]).then(() => undefined);
+      return Promise.all([seen.close(), stoppingMachines, stoppingApns]).then(() => undefined);
     },
   };
 }

@@ -38,7 +38,7 @@ export const DISPATCH_MUTATIONS = {
     "/api/devices/tailnet-nodes/block", "/api/devices/tailnet-nodes/answer",
     "/api/account/link", "/api/account/enroll", "/api/account/introduce", "/api/account/records",
     "/api/account/relay-account", "/api/account/one-press", "/api/account/approval", "/api/account/move", "/api/account/pc-proof", "/api/account/ssh-add", "/api/alerts/webhook", "/api/alerts/webhook/test",
-    "/api/push/subscribe", "/api/push/status", "/api/push/test", "/api/runtime",
+    "/api/apns/devices", "/api/apns/test", "/api/push/subscribe", "/api/push/status", "/api/push/test", "/api/runtime",
     "/api/runtime/move", "/api/runtime/move/install", "/api/runtime/move/stop", "/api/runtime/move/stop-all",
     "/api/updates/install", "/api/updates/check", "/api/updates/cancel", "/api/herdr/update",
     "/api/account/lock", "/api/account/unlock", "/api/account/forget", "/api/account/confirm", "/api/account/confirm-page", "/api/account/leave",
@@ -48,7 +48,7 @@ export const DISPATCH_MUTATIONS = {
   ],
   PUT: ["/api/alerts/webhook", "/api/fs/text", "/api/preferences", "/api/cliproxy", "/api/voice/config"],
   PATCH: ["/api/devices/:id"],
-  DELETE: ["/api/devices/:id", "/api/alerts/webhook", "/api/agent-tools/always", "/api/push/subscribe", "/api/runtime/move",
+  DELETE: ["/api/apns/devices", "/api/devices/:id", "/api/alerts/webhook", "/api/agent-tools/always", "/api/push/subscribe", "/api/runtime/move",
     "/api/auth", "/api/usage/accounts", "/api/cliproxy", "/api/cliproxy/login"],
 } as const;
 
@@ -71,7 +71,7 @@ export function dispatchMutationRegistered(method: string, pathname: string): bo
 }
 
 export const DISPATCH_READS: ReadonlySet<string> = new Set([
-  "kanban", "kanban/dashboard", "kanban/image",
+  "apns/status", "kanban", "kanban/dashboard", "kanban/image",
   "machines", "preferences", "seen", "session", "sessions/history", "health", "agent-tools/always", "system", "herdr-ui", "devices", "access",
   "account/introduction", "account/status", "push", "relay", "updates", "updates/notes", "updates/installed", "runtime/move",
   "usage", "usage/statusline", "usage/login", "usage/login/prompt", "voice", "fonts", "cliproxy", "cliproxy/login", "telemetry",

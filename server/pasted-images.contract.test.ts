@@ -165,7 +165,7 @@ it("keeps upload response unchanged, records only pane uploads, exposes health a
   const request = (endpoint: string, headers = owner, body: unknown = { pane_id: "fixture:p1", path }) => handleRequest(new Request(`${base}/api/${endpoint}`, { method: "POST", headers, body: JSON.stringify(body) }), ctx);
   try {
     const health = await handleRequest(new Request(`${base}/api/health`, { headers: owner }), ctx);
-    expect(await health!.json()).toMatchObject({ features: ["pane_image_delete"] });
+    expect(await health!.json()).toMatchObject({ features: expect.arrayContaining(["pane_image_delete"]) });
     const uploaded = await request("pane/image", owner, { pane_id: "fixture:p1", content_type: "text/plain", name: "fixture.txt", data_base64: Buffer.from("fixture").toString("base64") });
     const upload = await uploaded!.json() as { ok: boolean; path: string };
     expect(Object.keys(upload).sort()).toEqual(["ok", "path"]);

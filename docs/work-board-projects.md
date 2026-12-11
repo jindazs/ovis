@@ -304,6 +304,21 @@ oldest records on load and save. Records live in memory and in an atomically rep
 rights. A receipt replaces the active upload record and never authorizes deleting a new file at the
 same path. After a receipt expires or is evicted, another delete returns `image_not_uploaded`.
 
-Full-access callers can detect support through `features: ["pane_image_delete"]` in normal
-`GET /api/health`. A 404 at the new endpoint is also compatible with an older server; web clients
+Full-access callers can detect support by checking that `features` in normal `GET /api/health`
+contains `"pane_image_delete"`. A 404 at the new endpoint is also compatible with an older server; web clients
 silently accept it. The existing upload response remains `{ "ok": true, "path": "…" }`.
+
+## APNs usage notifications
+
+Native clients can detect direct APNs usage alerts when the `features` array in normal
+`GET /api/health` contains `"apns_usage_alerts"`. The flag is present even before APNs is configured.
+Older servers lack the flag and return 404 for `/api/apns/*`.
+
+- `GET /api/apns/status`: read configuration and the caller's registration status.
+- `POST /api/apns/devices`: register a token and usage alert settings.
+- `DELETE /api/apns/devices`: remove a registration.
+- `POST /api/apns/test`: test delivery to a caller-owned registered token.
+
+These routes use the existing authentication gate; mutations require drive access. Registration
+is accepted before configuration exists. See [APNs setup and API](apns.md) for private key setup,
+environments, request bodies, account-scoped monitoring and delivery policy.

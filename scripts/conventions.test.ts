@@ -462,6 +462,9 @@ describe("demo transport", () => {
   const answered = (route: string) => exact.has(route) || prefixes.some((prefix) => route.startsWith(prefix));
 
   const DEMO_404: Record<string, string> = {
+    "/api/apns/status": "native APNs capability detection: the browser uses Web Push and never asks for it",
+    "/api/apns/devices": "native APNs registration: the browser has no APNs token",
+    "/api/apns/test": "native APNs testing: the browser uses Web Push instead",
     "/api/pane/turn/cancel": "only a live ACP keeper has a turn a person can cancel",
     "/api/pane/turn/release": "only a live ACP keeper can be handed back",
     "/api/pane/turn/cancel-children": "only a pane that started live ACP keepers has children a person can stop",

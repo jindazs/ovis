@@ -1,3 +1,5 @@
+import { handleApnsRequest } from "./apns/routes.ts";
+import type { ApnsMonitor } from "./apns/monitor.ts";
 import { handleKanbanRequest, type KanbanStore, type kanbanDeps } from "./kanban.ts";
 import { machineFailure, machineHealth, machineLayoutReason, machineReadError, machineRoster, machineRouteRestricted, machineTcpAnswer, machineUnauthorized } from "./machine-profile.ts";
 import { handleWorkspaceRequest } from "./workspace-routes.ts";
@@ -121,6 +123,7 @@ type PortalStartup = { ok: true } | { ok: false; error: unknown };
 
 export interface RequestServices {
   readonly pastedImages: PastedImages;
+  readonly apns: ApnsMonitor;
   readonly kanban: KanbanStore;
   readonly kanbanStateDir: string;
   readonly kanbanBoard: ReturnType<typeof kanbanDeps>;
@@ -528,6 +531,7 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
   // the owner's app credential.
   const standingAccess = mutating && (
     pathname.startsWith("/api/portal/")
+    || pathname.startsWith("/api/apns/")
     || pathname.startsWith("/api/devices/")
     || pathname === "/api/relay" || pathname.startsWith("/api/relay/")
     || pathname.startsWith("/api/account/")
@@ -795,6 +799,7 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
         for (const id of revoked) {
           // The device registry is the delivery authority even if cleaning the push file fails.
           try { push.revokeDevice(id); } catch (error) { logPushError(error); }
+          try { ctx.services.apns.revokeDevice(id); } catch { console.warn("apns: device cleanup failed"); }
           // and every page media address its renders were given
           forgetPageMedia({ device: id });
         }
@@ -839,6 +844,12 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
 
   if (pathname === "/api/system") { setRequestRoute(pathname); return handleSystemRequest(request, ctx.services.systemSampler); }
   if (pathname === USER_FONTS_PATH || pathname.startsWith(`${USER_FONTS_PATH}/`)) return handleUserFontsRequest(request, pathname, ctx.services.fontsDir, url.search);
+  if (pathname.startsWith("/api/apns/")) {
+    if (pathname === "/api/apns/test" && request.method === "POST") ctx.timeout(request, 60);
+    const owner = access.level !== "full" || access.via === "portal" ? undefined : access.device?.id ?? (access.via === "open" ? undefined : null);
+    try { return await handleApnsRequest(request, pathname, ctx.services.apns, owner); }
+    catch { console.warn("apns: request failed"); return jsonResponse({ error: { code: "apns_state_unavailable", message: "APNs state could not be saved" } }, 503); }
+  }
   if (pathname === "/api/usage") { setRequestRoute(pathname); return handleUsageRequest(request, url, ctx.services.usageAccounts); }
   if (pathname === "/api/usage/accounts") { setRequestRoute(pathname); return ctx.services.usageAccounts.handle(request); }
   // on or off only: the server decides what is installed and where (server/statusline-install.ts)
@@ -965,7 +976,7 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
       // a forced answer (tests) and a runtime without the PTY sidecar are told the way a Windows herdr's own would be
       const herdr = attachableIdentity(info, sidecar);
       // this server's own version (its build's, as Settings shows it), told with the other facts to a client that got in
-      return jsonResponse({ ok: true, features: ["pane_image_delete"], herdr, auth, ...(access.level === "full" ? { version: appBuild.version() } : {}), ...relay, ...exposure, ...(security ? { security } : {}), ...(herdr_core ? { herdr_core } : {}), ...(herdr_runtime ? { herdr_runtime } : {}), ...(account_devices ? { account_devices } : {}),
+      return jsonResponse({ ok: true, features: ["pane_image_delete", "apns_usage_alerts"], herdr, auth, ...(access.level === "full" ? { version: appBuild.version() } : {}), ...relay, ...exposure, ...(security ? { security } : {}), ...(herdr_core ? { herdr_core } : {}), ...(herdr_runtime ? { herdr_runtime } : {}), ...(account_devices ? { account_devices } : {}),
         web_ui: { boot_id: bootId, revision: appBuild.revision() ?? null, ...(serverId ? { server_id: serverId } : {}) } }, 200, securityHeaders);
     } catch (error) {
       const failed = errorResponse(error);

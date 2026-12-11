@@ -18,6 +18,7 @@ import type { BrowserInput } from "./browser-input.ts";
  * defaults; route CSP, framing, MIME, caching and compression policies still win.
  */
 
+export type { ApnsEnvironment, ApnsUsageSettings, ApnsStatus, ApnsRegisterBody, ApnsDeleteBody, ApnsTestBody, ApnsDelivery } from "./apns.ts";
 export type {
   AgentInfo,
   AgentSessionInfo,
@@ -161,6 +162,10 @@ export type { WorkspaceMoved } from "./workspace-lifecycle.ts";
 export type { DevicePairedEvent, DevicePairedSeenEvent, DeviceRemovedEvent, PairingIntent, RelayPairingRequest, RelayPairingsEvent, RemotePairingRequest, RemotePairingsEvent, PendingKey, PendingRedemptionsEvent, Machine, MachineEvent, MachineRoster, PaneTarget, SetupJob, SetupRequest, SetupAction, BridgeIdentity, BridgeHealth } from "./machines.ts";
 
 /** Machine API (same token gate; mutations require X-Herdr-Machine: 1 + same origin)
+ * GET /api/apns/status -> ApnsStatus (configuration; capability: /api/health features; see docs/apns.md)
+ * POST /api/apns/devices (ApnsRegisterBody) -> ApnsStatus
+ * DELETE /api/apns/devices (ApnsDeleteBody) -> 204
+ * POST /api/apns/test (ApnsTestBody) -> ApnsDelivery
  * GET /api/health?scope=bridge -> BridgeHealth, never waits for herdr (a driving owner is told herdr_runtime too)
  * GET /api/bridge -> authenticated BridgeIdentity (socket + runtime compatibility)
  * GET /api/bridge?discover=herdr -> owner/bridge-token only; also found_herdr_sessions on this account.
@@ -192,6 +197,7 @@ export type { DevicePairedEvent, DevicePairedSeenEvent, DeviceRemovedEvent, Pair
  *  GET    /api/health                    -> { ok: true, herdr: HerdrIdentity (shared/machines.ts; terminal_attach false on a
  *                                          Windows herdr and on a bridge that cannot run the PTY sidecar; terminal_mirror: its
  *                                          terminal lens is the pane's screen, repainted; /api/bridge tells the same herdr), auth: HealthAuth,
+ *                                          features: string[] (includes "pane_image_delete" and "apns_usage_alerts"),
  *                                          web_ui: { boot_id: string, revision: string | null, server_id?: string (its relay ID,
  *                                          authenticated only, where it has one: Machine.server_id) },
  *                                          version?: string (this server's own version, package.json's, which the compiled

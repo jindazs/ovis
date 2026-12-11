@@ -5,6 +5,8 @@ what no code or test in the repository shows: how a release is cut, the settings
 the repository (the signing key, the hosted shell's deploy, the growth snapshot's secrets), and the
 rules for changing a stored format.
 
+Direct APNs usage notifications for Ovis Remote: [setup and API](apns.md).
+
 ## Releasing
 
 On the maintainer's PC, where every merge goes through `pr-merge`, a release freezes the other
