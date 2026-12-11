@@ -1845,3 +1845,11 @@ export async function fetchPanePending(paneId: string, signal?: AbortSignal): Pr
   if (!response.ok) throw await errorFrom(url, response);
   return await response.json() as PanePendingResponse;
 }
+
+/** Dedicated approval actions share the native pane delivery lane. */
+export async function approveKanbanCard(body: { id: string; revision: number; decision: "approve" | "hold"; request_id: string; dispatcher_pane_id?: string; locale?: string }): Promise<{ card: KanbanCard; send?: import("../../shared/protocol.ts").PaneSendResponse; duplicate?: true }> {
+  return await (await sendJson("/api/kanban/approval", "POST", body)).json();
+}
+export async function approvePane(body: { pane_id: string; revision: string; decision: "approve" | "hold"; request_id: string; locale?: string }): Promise<{ send: import("../../shared/protocol.ts").PaneSendResponse; approval_request: { text: string; revision: string } | null; duplicate?: true }> {
+  return await (await sendJson("/api/pane/approval", "POST", body)).json();
+}

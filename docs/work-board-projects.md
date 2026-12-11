@@ -270,6 +270,94 @@ ownership; another device cannot change its rows. The attach lease,
 turn gate, stable resend IDs and held-receipt rules remain unchanged. Servers that list `pane_send` also
 accept the HTTP send below; the WS path above is unchanged for clients that keep using it.
 
+### Revision-bound approvals over HTTP
+
+`GET /api/health` advertises `kanban_approval` and `pane_approval` in `features`.
+Older servers lack these capabilities and return 404 on these paths; native clients can fall
+back to their existing text-send flow. Existing board, update, conversation and pane-send
+contracts remain compatible.
+
+Cards add `approval_revision` (a non-negative integer, default 0 for old files) and
+`approval_decision` (default null). The revision increases once whenever a store change actually
+changes `awaiting_approval` or `approval_prompt`, including update, close and sweep. An accepted
+approval records `{decision:"approve"|"hold",revision,decided_at,request_id}`; `decided_at` is epoch
+milliseconds. Recording a decision neither changes the revision nor clears `awaiting_approval`.
+The dispatcher clears it through `kd approval --clear` as before.
+
+```http
+POST /api/kanban/approval
+Content-Type: application/json
+
+{"id":"card-id","revision":3,"decision":"approve","request_id":"phone:43","dispatcher_pane_id":"workspace:p1","locale":"en"}
+```
+
+`id`, integer `revision`, `decision` and `request_id` are required. The request ID has the same
+1–128 character rules as pane/send. Optional `locale` accepts `en` (default), `ja`, `ko` or `zh`.
+Malformed input returns 400; an absent card returns 404 `card_not_found`. A card that is no longer
+awaiting approval or has another revision returns 409 `stale_approval`, without sending.
+
+The dispatcher is resolved with the dashboard's snapshot, canonical paths and project config.
+Configured/detected selection rejects a different `dispatcher_pane_id` with 409
+`dispatcher_mismatch`. Ambiguous selection requires a candidate's pane ID or returns 409
+`dispatcher_ambiguous`. No dispatcher or a missing configured pane returns 409
+`dispatcher_not_found`. The project name uses the dashboard's project assignment and overrides,
+without any extra git or service scans. For an unassigned card it falls back to its source
+workspace label, then repository basename, then source/workspace ID, then an empty name.
+
+The text is the existing translated Web template (`[{project}] Approve {title}` or
+`[{project}] Hold {title}`), followed by the untranslated ` [card:<id>]` suffix. Delivery uses
+pane/send's exact internal queue implementation with `request_id: "kanban-approval:<request_id>"`.
+An accepted `sent`, `queued` or `held` result is recorded. Refused, uncertain and failed sends
+record nothing. A 200 response contains `{card,send,dispatcher_pane_id}` with the native
+`PaneSendResponse`. A replay of the recorded request ID adds `duplicate:true` and uses the
+original send receipt while available. After receipt eviction or restart it returns the recorded
+card decision and `duplicate:true`, omitting `send`: it never invents a delivery receipt or sends
+again. Replay precedes stale-request and dispatcher checks: it still succeeds after kd clears
+`awaiting_approval` or the dispatcher disappears. The original dispatcher target is retained
+with the in-memory decision; after restart, a replay without a supplied target may return
+`dispatcher_pane_id:null`. The recorded decision proves acceptance, not current queue state or execution.
+Approval revision changes and recorded decisions both fire the card store's change listener,
+which reaches native subscribers as `dashboard-changed` on `GET /api/events`.
+
+An approve is final for a revision: another request ID returns 409 `already_decided`. Hold may
+be followed by approve with a new request ID; another hold returns `already_decided`. One
+approval runs per card: the same request ID shares its response, and another gets 409
+`approval_in_flight`. `request_id_conflict` maps to 409 and other pending-input errors to 503.
+
+The newest `GET /api/pane/conversation` answer adds
+`approval_request: {text,revision} | null`. Detection matches the Web's explicit `【承認依頼】`
+marker on the latest assistant turn while the current agent status is idle, done or blocked.
+The revision is FNV-1a 64-bit hex over UTF-8 `${turn.ts ?? ""}\n${turnText(turn)}`; it is
+independent of paging indices. The ETag includes the approval revision or `none`, so status
+changes that hide the request invalidate it too. Requests with `before`, `from` or `history_id`
+omit the field. A nonempty `since` delta contains the newest turn, so approval detection reuses
+that turn and its reader's snapshot without another read. An empty delta uses a separate
+latest-window read with `prompts:1`, so its approval value still reflects the newest turn.
+That fallback is not guaranteed to avoid parsing: file-backed page caches are keyed by source,
+path, bounds and prompt count and invalidated by the transcript signature. The one-prompt
+window can miss the cache on its first read or after changes; a hit reuses parsed turns but
+still does the reader's snapshot, transcript resolution and file checks. Other transcript
+backends use their own reader caches. The extra read is limited to empty deltas.
+
+```http
+POST /api/pane/approval
+Content-Type: application/json
+
+{"pane_id":"workspace:p1","revision":"0123456789abcdef","decision":"hold","request_id":"phone:44","locale":"ja"}
+```
+
+The server first looks up the namespaced pane-send receipt. A retry whose receipt is still
+available returns `{send,approval_request,duplicate:true}` without sending, even if the request
+has disappeared or the agent is working. `approval_request` is the current request or null
+(also null if it cannot currently be read). Without a receipt the server recomputes the latest
+request and returns 409 `stale_approval` without sending if it is absent or its revision differs. Otherwise it sends the translated `I approve ({request})` or
+`Please hold ({request})` through the same queue implementation, namespacing the request ID as
+`pane-approval:<request_id>`. A 200 response is `{send,approval_request}`. Validation, pending-input
+errors and send states follow the card endpoint. Both POST endpoints require authenticated
+drive access, just like pane/send. Clients never resend automatically: on an unknown/failed
+outcome the Web retains the equivalent old text in its draft. On `stale_approval` or
+`already_decided` it refreshes without adding a draft.
+
 ### Native chat send over HTTP
 
 Clients detecting `pane_send` in `GET /api/health` → `features` may send without a WebSocket:
@@ -409,8 +497,10 @@ Native clients that do not keep a `/ws` attach open can learn when to refetch fr
 instead of polling the dashboard every 30 s and an open chat every 3 s. Support is advertised when
 the `features` array in normal `GET /api/health` contains `"change_events"`; an older server lacks
 the flag and answers 404 at the endpoint, and the client keeps polling. A client that also sends
-over HTTP checks `"pane_send"` in the same array. Clients should keep polling
-as a slower fallback while a stream is open, too.
+over HTTP checks `"pane_send"` in the same array, and dedicated card/chat approvals check
+`"kanban_approval"` and `"pane_approval"`. Approval revision and decision changes emit
+`dashboard-changed` through the card store listener. Clients should keep polling as a slower
+fallback while a stream is open, too.
 
 ```
 GET /api/events?topics=dashboard,conversation,pending&pane_id=w1:p1&pane_id=w1:p2

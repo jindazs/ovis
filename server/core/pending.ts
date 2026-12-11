@@ -2155,5 +2155,5 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
     },
   };
 
-  return { sendPane, pendingAction, expireRest, listPending: (paneId: string): PendingMessage[] => { expireRest(paneId); return pending.listPane(paneId); }, onPendingChange: (listener: (paneId: string) => void): () => void => { pendingListeners.add(listener); return () => { pendingListeners.delete(listener); }; }, pending, holdPending, holdPendingPane, movePendingPane, drainPending, pendingFrames, queueFirstMessage, askFirstMessage, attached, closeConnection, reconcilePiDeliveries, reconcileCodexDeliveries };
+  return { peekPaneSend: (paneId: string, requestId: string) => restBook.peek(paneId, requestId)?.then((answer) => ({ ...answer, duplicate: true })), sendPane, pendingAction, expireRest, listPending: (paneId: string): PendingMessage[] => { expireRest(paneId); return pending.listPane(paneId); }, onPendingChange: (listener: (paneId: string) => void): () => void => { pendingListeners.add(listener); return () => { pendingListeners.delete(listener); }; }, pending, holdPending, holdPendingPane, movePendingPane, drainPending, pendingFrames, queueFirstMessage, askFirstMessage, attached, closeConnection, reconcilePiDeliveries, reconcileCodexDeliveries };
 }

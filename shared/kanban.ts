@@ -91,6 +91,8 @@ export interface KanbanCard {
   /** Defaults to false/null when loading cards written before approval tracking. */
   awaiting_approval: boolean;
   approval_prompt: string | null;
+  approval_revision: number;
+  approval_decision: { decision: "approve" | "hold"; revision: number; decided_at: number; request_id: string } | null;
   /** when its worktree was started; null for old cards and parked ideas */
   started_at: number | null;
   created_at: number;

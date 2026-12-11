@@ -3,16 +3,16 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import type { ConversationTurn, ConversationResponse, PanePendingResponse, PendingMessage } from "../../shared/protocol.ts";
 import type { HerdrSocket } from "./ws.ts";
 import { MAX_COMPOSER_CHARS, composerMessage, composerPayload, imageMention } from "./compose.ts";
-import { fetchPaneConversation, fetchPanePending } from "./api.ts";
+import { ApiError, approvePane, fetchPaneConversation, fetchPanePending } from "./api.ts";
 import { usePageVisible } from "./visibility.ts";
-import { assistantRevision, detectApproval } from "./home.ts";
+import { assistantRevision, homeApprovalRequest } from "./home.ts";
 import { addHomeAttachments, homeAttachments, removeHomeAttachments, watchHomeAttachments } from "./homeAttachments.ts";
 import { ATTACH_LIMIT } from "./composerAttachments.ts";
 import { paneStorageId } from "../../shared/machines.ts";
 import { pendingMessages } from "./pendingMessages.ts";
 import { useMachineSessions } from "./machineSessionContext.tsx";
 import { usePendingActions } from "./usePendingActions.ts";
-import { t } from "./i18n.ts";
+import { t, currentLocale } from "./i18n.ts";
 
 // Memory only, per dispatcher: leaving Home or choosing another candidate keeps an unsent draft.
 const drafts = new Map<string, string>();
@@ -20,6 +20,7 @@ const agentOnlyDrafts = new Set<string>();
 const POLL_MS = 3000;
 export type HomeSocket = Pick<HerdrSocket, "attach" | "detach" | "watchConversation" | "on" | "onDisconnect" | "outputAcknowledgement" | "connected" | "canInput" | "canQueueMessages" | "submit" | "pendingAction">;
 export function useHomeChat(socket: HomeSocket | null, paneId: string | null, lifetime: string | undefined, chatVisible: boolean, agentStatus: string | null) {
+  const [refreshApproval, setRefreshApproval] = useState(0);
   const sessions = useMachineSessions();
   const session = sessions?.peek("local") ?? null;
   const owner = paneId === null ? "" : paneStorageId("local", paneId);
@@ -181,9 +182,44 @@ export function useHomeChat(socket: HomeSocket | null, paneId: string | null, li
     void read();
     const timer = window.setInterval(() => void read(), POLL_MS);
     return () => { live = false; abort.abort(); off?.(); window.clearInterval(timer); };
-  }, [paneId, lifetime, socket, visible, session]);
+  }, [paneId, lifetime, socket, visible, session, refreshApproval]);
   const revision = assistantRevision(turns);
-  const approval = dismissed === revision ? null : detectApproval(turns, agentStatus);
+  const approvalRequest = dismissed === revision ? null : homeApprovalRequest(turns, agentStatus);
+  const approval = approvalRequest?.text ?? null;
+  const sendApproval = async (text: string, action: () => Promise<{ send?: import("../../shared/protocol.ts").PaneSendResponse; duplicate?: true }>, reload?: () => void): Promise<boolean> => {
+    if (lock.current || !paneId) return false;
+    lock.current = true; setSending(true); setError(null);
+    const current = generation.current;
+    const target = paneId;
+    const before = drafts.get(target) ?? "";
+    const retained = before ? `${before}\n${text}` : text;
+    // Keep an unknown outcome across navigation, without submitting or retrying it.
+    drafts.set(target, retained); setText(retained);
+    const restore = () => {
+      if (drafts.get(target) === retained) { if (before) drafts.set(target, before); else drafts.delete(target); }
+      if (current === generation.current) setText(before);
+    };
+    try {
+      const result = await action();
+      if (!(result.send?.ok && ["sent", "queued", "held"].includes(result.send.state)) && !(!result.send && result.duplicate)) throw new Error("refused");
+      restore(); reload?.();
+      if (current === generation.current) { setDismissed(revision); setSent(true); }
+      return true;
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409 && ["stale_approval", "already_decided"].includes(error.code ?? "")) {
+        restore(); reload?.(); setRefreshApproval((value) => value + 1);
+      } else {
+        agentOnlyDrafts.add(target);
+        if (current === generation.current) setError(t("Not sent. Your draft is kept."));
+      }
+      return false;
+    } finally { if (current === generation.current) { lock.current = false; setSending(false); } }
+  };
+  const decideApproval = (decision: "approve" | "hold") => {
+    if (!paneId || !approvalRequest) return Promise.resolve(false);
+    const text = decision === "approve" ? t("I approve ({request})", { request: approvalRequest.text }) : t("Please hold ({request})", { request: approvalRequest.text });
+    return sendApproval(text, () => approvePane({ pane_id: paneId, revision: approvalRequest.revision, decision, request_id: crypto.randomUUID(), locale: currentLocale().split("-")[0] }));
+  };
   const send = useCallback(async (provided?: string): Promise<boolean> => {
     const text = provided ?? attachments.map((item) => item.path ? imageMention(item.path) : "").join("") + draft;
     if (provided !== undefined && (!socket || !paneId || !text.trim())) return false;
@@ -219,5 +255,5 @@ export function useHomeChat(socket: HomeSocket | null, paneId: string | null, li
       return false;
     } finally { if (current === generation.current) { lock.current = false; setSending(false); } }
   }, [socket, paneId, draft, revision, setDraft, attachments, session]);
-  return { connected: socket?.connected ?? false, pending, readOnlyIds, actOnPending, queueUnsaved: pendingMessages.isUnsaved(owner), pendingBusy: (id: string) => pendingMessages.isBusy(owner, id), attachments, attachmentNote, addImages, removeImage, draft, setDraft, turns, error: error ?? readError, sending, ready, unread, approval, send, sent };
+  return { connected: socket?.connected ?? false, pending, readOnlyIds, actOnPending, queueUnsaved: pendingMessages.isUnsaved(owner), pendingBusy: (id: string) => pendingMessages.isBusy(owner, id), attachments, attachmentNote, addImages, removeImage, draft, setDraft, turns, error: error ?? readError, sending, ready, unread, approval, decideApproval, sendApproval, send, sent };
 }

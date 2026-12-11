@@ -986,6 +986,7 @@ export interface PlanSummary {
  * A refresh may echo history_id as a query parameter to identify the view it would retain on failure.
  */
 export interface ConversationResponse {
+  approval_request?: { text: string; revision: string } | null;
   /** Grok/Agy latest native turn; display feedback only, never input-delivery authority. */
   activity?: "thinking" | "working" | "idle";
   /** Stable across appends; changes on transcript replacement or native context clear. */

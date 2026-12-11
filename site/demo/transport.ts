@@ -1,4 +1,7 @@
-import type { KanbanDashboard } from "../../shared/kanban.ts";
+import { approvalMessage, type ApprovalDecision, type ApprovalLocale } from "../../shared/approval-messages.ts";
+import { homeApprovalRequest } from "../../shared/home-approval.ts";
+import type { PaneSendResponse } from "../../shared/protocol.ts";
+import type { KanbanCard, KanbanDashboard } from "../../shared/kanban.ts";
 import { NO_AGENT_MESSAGE } from "../../shared/submit-outcome.ts";
 import { resolveHerdrKeys } from "../../shared/herdr-keys.ts";
 import type { AgentIntegration, AgentStatus, CommandForm, CommandOutcome, ConversationTurn, DevicePairedEvent, DevicePairedSeenEvent, DevicesRevokedAll, HealthAuth, IntegrationsResponse, Machine, MachineEvent, OmoActivity, OmoTask, PairedDevice, PairingCode, PaneBackgroundAgentDetail, PaneDirection, PaneFindMatch, PaneFindRequest, PaneMoved, PanePlan, PaneResized, PaneSplit, PaneSwapped, PaneZoomed, PendingMessage, PlanStep, PluginActionResult, PluginActions, PluginActionsResponse, PortalStatus, RelayStatus, SecuritySummary, ServerMessage, SessionSnapshot, SideQuestionAnswer, SlashCommand, TabMoved, TabMovedToWorkspace, UsageReport, WorkspaceCreated, WorkspaceInfo, WorktreeEntry, WorktreeInventory, WorktreeListing, WorktreeOpened, WorktreeRemoved } from "../../shared/protocol.ts";
@@ -859,6 +862,25 @@ const AGENT_TRANSCRIPT_SOURCES: Record<string, string> = {
   pi: "pi-transcript", cmd: "cmd-transcript", devin: "devin-transcript", hermes: "hermes-transcript",
 };
 
+const approvalReceipts = new Map<string, PaneSendResponse>();
+function demoApprovalInput(body: Record<string, unknown>) {
+  if (body["decision"] !== "approve" && body["decision"] !== "hold") return error("invalid_decision", "decision must be approve or hold", 400);
+  if (typeof body["request_id"] !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(body["request_id"])) return error("invalid_request_id", "request_id is required", 400);
+  if (body["locale"] !== undefined && !["en", "ja", "ko", "zh"].includes(body["locale"] as string)) return error("invalid_locale", "unsupported locale", 400);
+  return { decision: body["decision"] as ApprovalDecision, locale: (body["locale"] ?? "en") as ApprovalLocale, requestId: body["request_id"] };
+}
+function demoApprovalSend(paneId: string, requestId: string, text: string): PaneSendResponse {
+  const key = JSON.stringify([paneId, requestId]);
+  const receipt = approvalReceipts.get(key);
+  if (receipt) return { ...receipt, duplicate: true };
+  // Use the same in-memory chat simulation as WS submit; no terminal or real server is involved.
+  submitToChat(paneId, text);
+  const send: PaneSendResponse = { ok: true, pane_id: paneId, request_id: requestId, state: "sent", duplicate: false };
+  approvalReceipts.set(key, send);
+  if (approvalReceipts.size > 1024) approvalReceipts.delete(approvalReceipts.keys().next().value!);
+  return send;
+}
+
 const demoKanban: Record<string, unknown>[] = [];
 function demoKanbanAction(action: string, body: Record<string, unknown> | undefined): Response {
   const card = demoKanban.find((item) => item["id"] === body?.["id"]);
@@ -866,7 +888,7 @@ function demoKanbanAction(action: string, body: Record<string, unknown> | undefi
     const title = typeof body?.["title"] === "string" ? body["title"].trim() : "";
     if (title === "") return error("invalid_title", "title must contain text", 400);
     const at = Date.now();
-    const made = { id: crypto.randomUUID(), title, note: typeof body?.["note"] === "string" ? body["note"].trim() : "", column: "parking", created_at: at, updated_at: at, source_workspace_id: body?.["source_workspace_id"] ?? null,
+    const made = { id: crypto.randomUUID(), title, awaiting_approval: false, approval_prompt: null, approval_revision: 0, approval_decision: null, note: typeof body?.["note"] === "string" ? body["note"].trim() : "", column: "parking", created_at: at, updated_at: at, source_workspace_id: body?.["source_workspace_id"] ?? null,
       repo_root: null, base_branch: null, branch: null, worktree_path: null, workspace_id: null, pane_id: null, agent: null, closed_at: null, merge_commit: null, branch_head: null, closed_outside: false, images: [] };
     demoKanban.push(made);
     return json({ card: made }, 201);
@@ -874,7 +896,30 @@ function demoKanbanAction(action: string, body: Record<string, unknown> | undefi
   if (!card) return error("card_not_found", "no card with that id", 404);
   // an <img> of a card's image is read past this transport, from a server the demo has none of
   if (action === "image") return error("demo", "The demo keeps no images", 409);
+  if (action === "approval") {
+    const input = demoApprovalInput(body ?? {});
+    if (input instanceof Response) return input;
+    if (!Number.isSafeInteger(body?.["revision"]) || (body!["revision"] as number) < 0) return error("invalid_revision", "revision must be a non-negative integer", 400);
+    const recorded = card["approval_decision"] as KanbanCard["approval_decision"];
+    if (recorded && recorded.revision === body?.["revision"] && recorded.request_id === input.requestId) return noStore({ card, duplicate: true });
+    if (!card["awaiting_approval"] || body?.["revision"] !== card["approval_revision"]) return error("stale_approval", "The approval request has changed", 409);
+    if (recorded?.revision === body?.["revision"] && (recorded?.decision === "approve" || input.decision === "hold")) return error("already_decided", "This approval has already been decided", 409);
+    const dispatcher = paneOf(panesFixture.api);
+    if (!dispatcher) return error("dispatcher_not_found", "No dispatcher is available", 409);
+    if (body?.["dispatcher_pane_id"] !== undefined && body["dispatcher_pane_id"] !== dispatcher.pane_id) return error("dispatcher_mismatch", "The dispatcher has changed", 409);
+    const project = snapshot().workspaces.find((workspace) => workspace.workspace_id === card["source_workspace_id"])?.label ?? "";
+    const text = approvalMessage("card", input.decision, input.locale, { project, title: String(card["title"]) }) + ` [card:${card["id"]}]`;
+    const send = demoApprovalSend(dispatcher.pane_id, `kanban-approval:${input.requestId}`, text);
+    card["approval_decision"] = { decision: input.decision, revision: body!["revision"], decided_at: Date.now(), request_id: input.requestId };
+    card["updated_at"] = Date.now();
+    return noStore({ card, send, dispatcher_pane_id: dispatcher.pane_id });
+  }
   if (action === "update") {
+    const before = JSON.stringify([card["awaiting_approval"], card["approval_prompt"]]);
+    if (typeof body?.["awaiting_approval"] === "boolean") card["awaiting_approval"] = body["awaiting_approval"];
+    if (body?.["approval_prompt"] === null || typeof body?.["approval_prompt"] === "string") card["approval_prompt"] = typeof body["approval_prompt"] === "string" ? body["approval_prompt"].trim() || null : null;
+    if (body?.["awaiting_approval"] === false) card["approval_prompt"] = null;
+    if (JSON.stringify([card["awaiting_approval"], card["approval_prompt"]]) !== before) card["approval_revision"] = Number(card["approval_revision"]) + 1;
     for (const key of ["title", "note", "source_workspace_id"]) if (body?.[key] !== undefined) card[key] = body[key];
     return json({ card });
   }
@@ -1354,6 +1399,8 @@ async function route(url: URL, method: string, init: RequestInit | undefined, in
       entries: [], projects, generated_at: Date.now(), client_local: true, config_error: null } satisfies KanbanDashboard);
   }
   if (path === "/api/kanban") return json({ cards: demoKanban }, 200, { "cache-control": "no-store" });
+  if (path === "/api/kanban/approval" && method !== "POST") return error("method_not_allowed", "use POST", 400);
+  if (path === "/api/kanban/approval" && demoAuth.role === "watch") return readOnly();
   if (path.startsWith("/api/kanban/")) return demoKanbanAction(path.slice("/api/kanban/".length), await bodyOf(init, input));
   if (path === "/api/seen") return method === "POST" ? noContent() : noStore({ finishes: [] });
   if (path === "/api/preferences") {
@@ -1619,13 +1666,31 @@ async function route(url: URL, method: string, init: RequestInit | undefined, in
     const messages = [...(first ? [structuredClone(first)] : []), ...followups];
     return noStore({ pane_id: paneId, messages });
   }
+  if (path === "/api/pane/approval") {
+    if (method !== "POST") return error("method_not_allowed", "use POST", 400);
+    if (demoAuth.role === "watch") return readOnly();
+    const body = await bodyOf(init, input);
+    const approval = demoApprovalInput(body);
+    if (approval instanceof Response) return approval;
+    const target = typeof body["pane_id"] === "string" ? body["pane_id"] : "";
+    if (!target) return error("missing_pane_id", "pane_id is required", 400);
+    if (typeof body["revision"] !== "string" || !body["revision"]) return error("invalid_revision", "revision is required", 400);
+    const chat = chats.get(keyOfPane.get(target) ?? "");
+    const request = homeApprovalRequest(chat?.turns ?? [], paneOf(target)?.agent_status);
+    const requestId = `pane-approval:${approval.requestId}`;
+    const receipt = approvalReceipts.get(JSON.stringify([target, requestId]));
+    if (receipt) return noStore({ send: { ...receipt, duplicate: true }, approval_request: request, duplicate: true });
+    if (!request || body["revision"] !== request.revision) return error("stale_approval", "The approval request has changed", 409);
+    return noStore({ send: demoApprovalSend(target, requestId, approvalMessage("pane", approval.decision, approval.locale, { request: request.text })), approval_request: request });
+  }
   if (path === "/api/pane/conversation") {
     const key = keyOfPane.get(paneId);
     const chat = key ? chats.get(key) : undefined;
     const agent = agentOf(paneId);
-    if (!chat) return json({ source: "scrollback", turns: [] });
+    const approval = query.has("before") || query.has("from") || query.has("history_id") ? {} : { approval_request: homeApprovalRequest(chat?.turns ?? [], paneOf(paneId)?.agent_status) };
+    if (!chat) return json({ source: "scrollback", turns: [], ...approval });
     const source = Object.hasOwn(AGENT_TRANSCRIPT_SOURCES, agent) ? AGENT_TRANSCRIPT_SOURCES[agent]! : "omp-transcript";
-    return json({ source, turns: chat.turns, metadata: chat.metadata, cursor: null });
+    return json({ source, turns: chat.turns, metadata: chat.metadata, cursor: null, ...approval });
   }
   if (path === "/api/pane/plan") {
     if (method !== "GET") return error("method_not_allowed", "use GET", 400);

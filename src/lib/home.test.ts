@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { parkingTitle, type DispatcherInfo, type KanbanDashboard, type KanbanDashboardEntry, type KanbanProjectStatus } from "../../shared/kanban.ts";
 import type { ConversationTurn } from "../../shared/protocol.ts";
-import { assistantRevision, buildHomeRows, chosenDispatcher, clampSplit, detectApproval, homeLayout, homeMark, HOME_IDLE_FOLD_MS, isHomeIdle, sortHomeRows, startsAtHome } from "./home.ts";
+import { assistantRevision, buildHomeRows, chosenDispatcher, clampSplit, homeLayout, homeMark, HOME_IDLE_FOLD_MS, isHomeIdle, sortHomeRows, startsAtHome } from "./home.ts";
 const entry = (state: KanbanDashboardEntry["state"], awaiting = false, column: KanbanDashboardEntry["card"]["column"] = "active"): KanbanDashboardEntry => ({ state, updated_at: 0, card: { id: state, title: state, column, awaiting_approval: awaiting } } as KanbanDashboardEntry);
 const turn = (text: string, role: "assistant" | "user" = "assistant"): ConversationTurn => ({ role, ts: null, parts: [{ kind: "text", text }] });
 const project = (name: string, ids: string[]): KanbanProjectStatus => ({ name, key: name, card_ids: ids, request: null, recent_closed: [] } as unknown as KanbanProjectStatus);
@@ -126,30 +126,6 @@ describe("Home dispatcher and approval", () => {
     expect(chosenDispatcher(info, "gone")).toBeNull();
     expect(chosenDispatcher({ ...info, state: "detected", pane_id: "found" }, "fake:p1")).toBe("found");
     expect(chosenDispatcher({ ...info, state: "missing" }, "fake:p1")).toBeNull();
-  });
-  it("returns the explicit request only while the latest assistant is stopped", () => {
-    for (const status of ["idle", "done", "blocked"]) expect(detectApproval([turn("Summary\n【承認依頼】 Merge this？")], status)).toBe("Merge this");
-    for (const status of ["working", "unknown", null, undefined]) expect(detectApproval([turn("【承認依頼】 Merge this")], status)).toBeNull();
-    expect(detectApproval([turn("【承認依頼】 Merge"), turn("Now do it", "user")], "idle")).toBeNull();
-    expect(detectApproval([turn("【承認依頼】 Merge"), turn("Done")], "idle")).toBeNull();
-    expect(detectApproval([], "idle")).toBeNull();
-    expect(detectApproval([{ role: "assistant", ts: null, parts: [{ kind: "thinking", text: "【承認依頼】 Merge" }] }], "idle")).toBeNull();
-  });
-  it("trims request punctuation and cuts only bodies longer than 200 characters", () => {
-    expect(detectApproval([turn("【承認依頼】Merge this ？")], "idle")).toBe("Merge this");
-    expect(detectApproval([turn("【承認依頼】Merge ? !")], "idle")).toBe("Merge");
-    expect(detectApproval([turn("【承認依頼】 \t Merge this？?。.!！ \t")], "idle")).toBe("Merge this");
-    expect(detectApproval([turn("【承認依頼】Merge?")], "idle")).toBe("Merge");
-    expect(detectApproval([turn("【承認依頼】" + "あ".repeat(200))], "idle")).toBe("あ".repeat(200));
-    expect(detectApproval([turn("【承認依頼】" + "あ".repeat(201) + "？")], "idle")).toBe("あ".repeat(200) + "…");
-  });
-  it("uses the last marker line and accepts only spaces and tabs before it", () => {
-    expect(detectApproval([turn("【承認依頼】 First\n \t【承認依頼】 Last？\nOther text")], "idle")).toBe("Last");
-    expect(detectApproval([turn("【承認依頼】 First\n【承認依頼】")], "idle")).toBeNull();
-    for (const text of ["次は【承認依頼】を付けます", "\u00a0【承認依頼】 Merge", "【承認依頼】", "【承認依頼】 \t", "【承認依頼】？?!。！."]) expect(detectApproval([turn(text)], "idle")).toBeNull();
-  });
-  it("ignores approval words and questions without a marker", () => {
-    for (const text of ["承認待ち", "承認しました", "承認待ちの要約も消しました", "よろしいですか？", "Shall I proceed?"]) expect(detectApproval([turn(text)], "idle")).toBeNull();
   });
   it("tracks assistant changes without marking user-only changes as unread", () => {
     expect(assistantRevision([])).toBe("");

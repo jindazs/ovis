@@ -927,7 +927,7 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
 
   if (pathname === "/api/health") {
     setRequestRoute(pathname);
-    const features = ["pane_image_delete", "apns_usage_alerts", "pane_send", "change_events"];
+    const features = ["pane_image_delete", "apns_usage_alerts", "pane_send", "change_events", "kanban_approval", "pane_approval"];
     const own = ownWindow && ctx.services.lockRoutes !== undefined ? { own_window: true as const } : {};
     const auth: HealthAuth = access.level === "full"
       ? { required: false, authenticated: true, via: access.via, role: access.role, ...(access.via === "token" && bearerMatches(request, token) ? { bearer: true as const } : {}), ...(access.portal ? { portal: access.portal } : {}), ...own }
@@ -1171,7 +1171,7 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
   if (pathname === "/api/events") {
     return ctx.services.changeEvents.handle(request, url, ctx.timeout, streamEnds(access.level === "full" ? access.device?.id : undefined, access.level === "full" && access.via === "open"));
   }
-  const kanbanResponse = await handleKanbanRequest(request, pathname, ctx.services.kanban, ctx.services.kanbanBoard, ctx, { stateDir: ctx.services.kanbanStateDir, local: loopback && !forwarded });
+  const kanbanResponse = await handleKanbanRequest(request, pathname, ctx.services.kanban, ctx.services.kanbanBoard, ctx, { stateDir: ctx.services.kanbanStateDir, local: loopback && !forwarded, sendPane: core.sendPane, peekPaneSend: core.peekPaneSend });
   if (kanbanResponse) return kanbanResponse;
 
   const workspaceResponse = await handleWorkspaceRequest(request, url, pathname, ctx, broadcastAll, { ask: askFirstMessage, queue: queueFirstMessage }, () => {
@@ -1205,7 +1205,7 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
     return removed === "removed" ? jsonResponse({ ok: true }) : removed === "owner_only"
       ? jsonResponse({ error: { code: "owner_only", message: "Only the owner can take back an Always allow." } }, 403) : jsonResponse({ error: { code: "not_found", message: "No such pair." } }, 404);
   }
-  const paneResponse = await handlePaneRequest(request, url, pathname, { ...options, pastedImages: ctx.services.pastedImages, approvals, closer: fapWho, pendingMessages: core.listPending, sendPane: core.sendPane, pendingAction: core.pendingAction });
+  const paneResponse = await handlePaneRequest(request, url, pathname, { ...options, pastedImages: ctx.services.pastedImages, approvals, closer: fapWho, pendingMessages: core.listPending, sendPane: core.sendPane, peekPaneSend: core.peekPaneSend, pendingAction: core.pendingAction });
   if (paneResponse) return paneResponse;
 
   const tasksResponse = await handleTasksRequest(request, url, pathname, { omo, claudeAgents, opencodeAgents, taskAgents, gjc });

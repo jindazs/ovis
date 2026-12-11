@@ -6,6 +6,7 @@
  * that cannot go on safely, and each step is skipped when it is already done, so a close that
  * stopped is retried as it is.
  */
+import { kanbanApproval, type KanbanApprovalOptions } from "./kanban-approval.ts";
 import { randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -17,7 +18,6 @@ import { MAX_LABEL_CHARS } from "../shared/labels.ts";
 import { agentFault, agentLaunch, type AgentPayload } from "./agent-launch.ts";
 import { imageType } from "./codex-images.ts";
 import { agentPrompt, paneRead, paneSendKeys, paneSplit, sessionSnapshot, worktreeCreate, worktreeList, worktreeRemove } from "./herdr/client.ts";
-import type { ProjectOptions } from "./kanban-projects.ts";
 import { kanbanDashboard } from "./kanban-dashboard.ts";
 import { leadInstructions } from "./kanban-continue.ts";
 import { badRequest, conflictResponse, errorResponse, isJsonObject, jsonResponse, readJsonObject, setRequestRoute } from "./http.ts";
@@ -65,6 +65,11 @@ function launchArgsOf(value: unknown): Record<string, string[]> {
   return Object.fromEntries(Object.entries(value).filter((entry): entry is [string, string[]] => Array.isArray(entry[1]) && entry[1].every((arg) => typeof arg === "string")));
 }
 
+function approvalDecisionOf(value: unknown): KanbanCard["approval_decision"] {
+  if (!isJsonObject(value) || (value["decision"] !== "approve" && value["decision"] !== "hold") || !Number.isSafeInteger(value["revision"]) || (value["revision"] as number) < 0 || typeof value["decided_at"] !== "number" || !Number.isFinite(value["decided_at"]) || value["decided_at"] < 0 || typeof value["request_id"] !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(value["request_id"])) return null;
+  return value as unknown as NonNullable<KanbanCard["approval_decision"]>;
+}
+
 /** A card as stored, or null when the entry is not one. */
 function cardOf(value: unknown): KanbanCard | null {
   if (!isJsonObject(value) || typeof value["id"] !== "string" || typeof value["title"] !== "string" || !isColumn(value["column"])) return null;
@@ -76,6 +81,8 @@ function cardOf(value: unknown): KanbanCard | null {
     origin: textOrNull(value["origin"]),
     awaiting_approval: value["awaiting_approval"] === true,
     approval_prompt: typeof value["approval_prompt"] === "string" ? Array.from(value["approval_prompt"].trim()).slice(0, MAX_APPROVAL_PROMPT_CHARS).join("") || null : null,
+    approval_revision: Number.isSafeInteger(value["approval_revision"]) && (value["approval_revision"] as number) >= 0 ? value["approval_revision"] as number : 0,
+    approval_decision: approvalDecisionOf(value["approval_decision"]),
     started_at: numberOrNull(value["started_at"]),
     created_at: numberOrNull(value["created_at"]) ?? 0,
     updated_at: numberOrNull(value["updated_at"]) ?? 0,
@@ -188,7 +195,7 @@ export class KanbanStore {
   add(title: string, note: string, sourceWorkspaceId: string | null, origin: string | null = null): KanbanCard {
     const at = this.now();
     const card: KanbanCard = {
-      id: randomUUID(), title, note, origin, awaiting_approval: false, approval_prompt: null, started_at: null, column: "parking", created_at: at, updated_at: at, source_workspace_id: sourceWorkspaceId,
+      id: randomUUID(), title, note, origin, awaiting_approval: false, approval_prompt: null, approval_revision: 0, approval_decision: null, started_at: null, column: "parking", created_at: at, updated_at: at, source_workspace_id: sourceWorkspaceId,
       repo_root: null, base_branch: null, branch: null, worktree_path: null, workspace_id: null, pane_id: null, agent: null, closed_at: null, merge_commit: null,
       branch_head: null, closed_outside: false, images: [],
       implementer_agent: null, implementer_pane_id: null, fallback_agent: null, auto_continue: false, launch_args: {}, limit: null, continued: null,
@@ -201,7 +208,9 @@ export class KanbanStore {
   change(id: string, patch: Partial<Omit<KanbanCard, "id" | "created_at">>): KanbanCard {
     const card = this.get(id);
     if (!card) throw new KanbanConflict("card_not_found", "no card with that id");
-    const next = { ...card, ...patch, updated_at: this.now() };
+    const changed = (patch.awaiting_approval !== undefined && patch.awaiting_approval !== card.awaiting_approval)
+      || (patch.approval_prompt !== undefined && patch.approval_prompt !== card.approval_prompt);
+    const next = { ...card, ...patch, approval_revision: card.approval_revision + (changed ? 1 : 0), updated_at: this.now() };
     this.cards = this.cards.map((item) => (item.id === id ? next : item));
     this.save();
     return next;
@@ -605,7 +614,7 @@ const workspaceIdOf = (value: unknown): string | null | Response => {
 const kanbanError = (error: unknown): Response => error instanceof KanbanConflict ? conflictResponse(error.code, error.message) : errorResponse(error);
 
 /** The board's routes, or null when the path is not one. */
-export async function handleKanbanRequest(request: Request, pathname: string, store: KanbanStore, deps: KanbanDeps, bunServer: { timeout: (request: Request, seconds: number) => void }, options: ProjectOptions = {}): Promise<Response | null> {
+export async function handleKanbanRequest(request: Request, pathname: string, store: KanbanStore, deps: KanbanDeps, bunServer: { timeout: (request: Request, seconds: number) => void }, options: KanbanApprovalOptions = {}): Promise<Response | null> {
   if (pathname !== "/api/kanban" && !pathname.startsWith("/api/kanban/")) return null;
   setRequestRoute(pathname);
   if (pathname === "/api/kanban/dashboard") {
@@ -664,6 +673,8 @@ export async function handleKanbanRequest(request: Request, pathname: string, st
   if (request.method !== "POST") return badRequest("method_not_allowed", "use POST");
   const payload = await readJsonObject<Record<string, unknown>>(request);
   if (payload instanceof Response) return payload;
+
+  if (pathname === "/api/kanban/approval") return kanbanApproval(payload, store, deps, options);
 
   if (pathname === "/api/kanban/cards") {
     const text = cardText(payload, true);

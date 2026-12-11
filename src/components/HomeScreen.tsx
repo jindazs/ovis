@@ -3,7 +3,8 @@ import type { SessionSnapshot } from "../../shared/protocol.ts";
 import { chosenDispatcher, clampSplit, homeLayout } from "../lib/home.ts";
 import { useHomeChat, type HomeSocket } from "../lib/useHomeChat.ts";
 import { useKanbanDashboard } from "../lib/useKanbanDashboard.ts";
-import { useT } from "../lib/i18n.ts";
+import { approveKanbanCard } from "../lib/api.ts";
+import { useLocale, useT } from "../lib/i18n.ts";
 import { MachineContext } from "../lib/machineContext.tsx";
 import { HomeChat } from "./HomeChat.tsx";
 import { HomeDashboard } from "./HomeDashboard.tsx";
@@ -18,6 +19,7 @@ export interface HomeScreenProps { socket: HomeSocket | null; snapshot: SessionS
 export function HomeScreen(props: HomeScreenProps) { return <MachineContext.Provider value="local"><HomeContent {...props} /></MachineContext.Provider>; }
 function HomeContent({ socket, snapshot, onOpenPane, onBoard }: HomeScreenProps) {
   const t = useT();
+  const locale = useLocale();
   const { dashboard, error, reload } = useKanbanDashboard(true);
   const [choice, setChoice] = useState(() => read(CHOICE_KEY));
   const paneId = chosenDispatcher(dashboard?.dispatcher, choice);
@@ -44,7 +46,7 @@ function HomeContent({ socket, snapshot, onOpenPane, onBoard }: HomeScreenProps)
   return <div ref={host} className={`home-screen ${split ? "is-split" : "is-tabs"}`} style={split ? { gridTemplateColumns: `minmax(0, ${ratio}fr) var(--space-2) minmax(0, ${1 - ratio}fr)` } : undefined}>
     <div className="home-dashboard-pane" hidden={!split && tab !== "dashboard"}><HomeDashboard dashboard={dashboard} error={error} sending={chat.sending} canSend={chat.ready}
       onProject={(name) => { chat.setDraft(`[${name}] `); setTab("chat"); setFocus((value) => value + 1); }}
-      onCard={(entry) => entry.card.pane_id ? onOpenPane(entry.card.pane_id) : onBoard()} onParked={(id) => onBoard(id)} onSend={chat.send} onReload={() => void reload()} /></div>
+      onCard={(entry) => entry.card.pane_id ? onOpenPane(entry.card.pane_id) : onBoard()} onParked={(id) => onBoard(id)} onSend={(text, entry, decision) => chat.sendApproval(text, () => approveKanbanCard({ id: entry.card.id, revision: entry.card.approval_revision, decision, request_id: crypto.randomUUID(), ...(paneId ? { dispatcher_pane_id: paneId } : {}), locale: locale.split("-")[0] }), () => void reload())} onReload={() => void reload()} /></div>
     {split && <div className="home-divider" role="separator" aria-label={t("Resize dashboard and chat")} aria-orientation="vertical" aria-valuemin={30} aria-valuemax={70} aria-valuenow={Math.round(ratio * 100)} tabIndex={0}
       onKeyDown={(event) => { if (event.key === "ArrowLeft" || event.key === "ArrowRight") { event.preventDefault(); resize(ratio + (event.key === "ArrowLeft" ? -0.02 : 0.02)); } }}
       onPointerDown={(event) => { event.currentTarget.setPointerCapture(event.pointerId); }}

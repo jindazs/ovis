@@ -5,7 +5,7 @@ import { openPage, type Page } from "../lib/page.fixture.ts";
 import { SettingsProvider } from "../lib/settings.ts";
 import { KanbanBoard } from "./KanbanBoard.tsx";
 
-const card = (id: string, column: KanbanColumn): KanbanCard => ({ id, title: `Card ${id}`, note: `Note of ${id}`, column, images: [], awaiting_approval: false, approval_prompt: null, origin: null,
+const card = (id: string, column: KanbanColumn): KanbanCard => ({ id, title: `Card ${id}`, note: `Note of ${id}`, column, images: [], awaiting_approval: false, approval_prompt: null, approval_revision: 0, approval_decision: null, origin: null,
   started_at: null, created_at: 0, updated_at: 0, closed_at: null, source_workspace_id: null, repo_root: null, base_branch: null, branch: null, worktree_path: null, workspace_id: null,
   pane_id: null, agent: null, merge_commit: null, branch_head: null, closed_outside: false, implementer_agent: null, implementer_pane_id: null, fallback_agent: null, auto_continue: false,
   launch_args: {}, limit: null, continued: null });

@@ -9,6 +9,12 @@ export class PaneSendBook<T> {
   constructor(private readonly now: () => number = () => performance.now(), private readonly ttl = PANE_SEND_RETENTION_MS, private readonly limit = 1024) {}
   get size(): number { return this.entries.size; }
 
+  peek(paneId: string, requestId: string): Promise<T> | undefined {
+    const entry = this.entries.get(JSON.stringify([paneId, requestId]));
+    if (!entry || (entry.settledAt !== null && this.now() - entry.settledAt >= this.ttl)) return undefined;
+    return entry.reply;
+  }
+
   run(paneId: string, requestId: string, fingerprint: string, task: () => Promise<T>): { reply: Promise<T>; duplicate: boolean } {
     for (const [key, entry] of this.entries) if (entry.settledAt !== null && this.now() - entry.settledAt >= this.ttl) this.entries.delete(key);
     const key = JSON.stringify([paneId, requestId]);

@@ -46,7 +46,7 @@ async function gitState(card: KanbanCard, deps: KanbanDeps): Promise<KanbanGitSt
 
 export async function kanbanDashboard(cards: KanbanCard[], deps: KanbanDeps, options: ProjectOptions = {}): Promise<KanbanDashboard> {
   const now = deps.now();
-  const snapshot = await deps.sessionSnapshot();
+  const { snapshot, config, dispatcher } = await dashboardContext(deps, options);
   const entries = await mapCards(cards.filter((card) => card.column === "parking" || card.column === "active" || card.column === "done" || (card.column === "closed" && card.closed_at !== null && card.closed_at >= now - 30 * 86_400_000)), async (card) => {
     const panes = [card.pane_id, card.implementer_pane_id].map((id) => snapshot.panes?.find((pane) => pane.pane_id === id));
     const agent = (kind: string | null, id: string | null, index: number): KanbanAgentState | null => kind ? { agent: kind, pane_id: id, status: panes[index]?.background_wait ? "waiting" : panes[index]?.agent_status ?? null } : null;
@@ -60,11 +60,17 @@ export async function kanbanDashboard(cards: KanbanCard[], deps: KanbanDeps, opt
     const started = card.started_at ?? card.created_at;
     return { card, state, lead: agent(card.agent, card.pane_id, 0), implementer: agent(card.implementer_agent, card.implementer_pane_id, 1), progress, git, started_at: started, elapsed_ms: (card.closed_at ?? now) - started, updated_at: Math.max(card.updated_at, progress?.modified_at ?? 0, git?.last_commit_at ?? 0) };
   });
+  return { dispatcher, entries, generated_at: now,
+    ...await projectDashboard(cards, entries, snapshot.workspaces, deps, options, config) };
+}
+
+/** The dashboard and approval routes resolve the same canonical dispatcher snapshot. */
+export async function dashboardContext(deps: Pick<KanbanDeps, "sessionSnapshot">, options: ProjectOptions = {}) {
+  const snapshot = await deps.sessionSnapshot();
   const config = readProjectConfig(options.stateDir);
   const canonical = async (path: string | null | undefined) => { try { return path ? await realpath(path) : null; } catch { return null; } };
   const panes = await Promise.all((snapshot.panes ?? []).map(async (pane) => ({ ...pane,
     cwd: await canonical(pane.cwd), foreground_cwd: await canonical(pane.foreground_cwd),
   })));
-  return { dispatcher: findDispatcher(panes, config.dispatcher, config.projectsRoot), entries, generated_at: now,
-    ...await projectDashboard(cards, entries, snapshot.workspaces, deps, options, config) };
+  return { snapshot, config, dispatcher: findDispatcher(panes, config.dispatcher, config.projectsRoot) };
 }

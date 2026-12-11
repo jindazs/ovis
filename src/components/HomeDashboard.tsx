@@ -8,7 +8,7 @@ import { DashboardUsage } from "./KanbanDashboard.tsx";
 export interface HomeDashboardProps {
   dashboard: KanbanDashboard | null; error: string | null; sending: boolean; canSend: boolean;
   onProject(name: string): void; onCard(entry: KanbanDashboardEntry): void; onParked(cardId: string): void;
-  onSend(text: string): Promise<boolean>; onReload(): void;
+  onSend(text: string, entry: KanbanDashboardEntry, decision: "approve" | "hold"): Promise<boolean>; onReload(): void;
 }
 export function HomeDashboard({ dashboard, error, sending, canSend, onProject, onCard, onParked, onSend, onReload }: HomeDashboardProps) {
   const t = useT();
@@ -25,12 +25,13 @@ export function HomeDashboard({ dashboard, error, sending, canSend, onProject, o
     {headed && projects[index - 1]?.group !== group && <tr className="home-group"><th colSpan={2} scope="colgroup">{groups[group]}</th></tr>}<tr>
     <th scope="row"><button type="button" className="home-project-name" onClick={() => onProject(project.name)}>{project.name}</button>
     </th><td>{project.request && <p className="home-request">{project.request.summary}</p>}
-      {cards.map(({ entry, mark }) => { const Icon = icons[mark]; return <div key={entry.card.id} className={`home-card home-mark-${mark}`}>
+      {cards.map(({ entry, mark }) => { const Icon = icons[mark]; const decided = entry.card.approval_decision && entry.card.approval_decision.revision === entry.card.approval_revision ? entry.card.approval_decision.decision : null; return <div key={entry.card.id} className={`home-card home-mark-${mark}`}>
         <button type="button" className="home-card-open" onClick={() => onCard(entry)}><span>{entry.card.title}</span><span className="home-state" title={entry.card.approval_prompt ?? label(mark)}><Icon aria-hidden="true" />{label(mark)}</span></button>
         {entry.state === "needs_input" && <small>{t("Needs input")}</small>}{entry.state === "limit" && <small>{t("Usage limit")}</small>}
         {entry.card.awaiting_approval && <div className="home-approval-actions">
-          <button type="button" className="btn" disabled={!canSend || sending} onClick={() => void onSend(t("[{project}] Approve {title}", { project: project.name, title: entry.card.title }))}><Check aria-hidden="true" />{t("Approve")}</button>
-          <button type="button" className="btn" disabled={!canSend || sending} onClick={() => void onSend(t("[{project}] Hold {title}", { project: project.name, title: entry.card.title }))}>{t("Hold")}</button>
+          {decided && <p role="status">{decided === "approve" ? t("Approval sent") : t("Hold sent")}</p>}
+          {decided !== "approve" && <button type="button" className="btn" disabled={!canSend || sending} onClick={() => void onSend(t("[{project}] Approve {title}", { project: project.name, title: entry.card.title }), entry, "approve")}><Check aria-hidden="true" />{t("Approve")}</button>}
+          {!decided && <button type="button" className="btn" disabled={!canSend || sending} onClick={() => void onSend(t("[{project}] Hold {title}", { project: project.name, title: entry.card.title }), entry, "hold")}>{t("Hold")}</button>}
         </div>}
       </div>; })}
       {parked.length > 0 && <div className="home-parked"><span className="home-parked-label">{t("Parked ({n})|home", { n: parked.length })}</span>

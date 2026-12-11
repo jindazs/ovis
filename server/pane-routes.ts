@@ -1,8 +1,11 @@
 /** The dispatcher in index.ts runs the access gate first. */
+import { homeApprovalRequest } from "../shared/home-approval.ts";
+import { approvalMessage } from "../shared/approval-messages.ts";
+import { approvalInput, approvalError } from "./approval-input.ts";
 import { validatePaneSend } from "./submit.ts";
 import { PendingInputError } from "./pending-input.ts";
 import { withDataRoutes } from "./command-data-send.ts";
-import type { PaneImageDeleteResponse, PanePendingResponse, PendingMessage, PaneSendRequest, PaneSendResponse, PanePendingActionRequest, PanePendingActionResponse, AgentRenameRequest, PaneDirection, PaneMoved, PaneResized, PaneSplit, PaneSwapped, PaneZoomed, ReadFormat, ReadSource } from "../shared/protocol.ts";
+import type { ConversationTurn, PaneImageDeleteResponse, PanePendingResponse, PendingMessage, PaneSendRequest, PaneSendResponse, PanePendingActionRequest, PanePendingActionResponse, AgentRenameRequest, PaneDirection, PaneMoved, PaneResized, PaneSplit, PaneSwapped, PaneZoomed, ReadFormat, ReadSource } from "../shared/protocol.ts";
 import { mergeCatalogSources } from "./catalog-sources.ts";
 import { rememberPaneCommands, scanPaneCommands } from "./commands.ts";
 import { paneDocuments, paneFiles } from "./files.ts";
@@ -65,7 +68,24 @@ async function paneReason(paneId: string, reason: ReturnType<typeof unavailableR
   }
 }
 
-export type PaneStores = { pastedImages?: PastedImages; sendPane?: (request: PaneSendRequest) => Promise<PaneSendResponse>; pendingAction?: (request: PanePendingActionRequest) => Promise<PanePendingActionResponse>; pendingMessages?: (paneId: string) => Promise<PendingMessage[]>; codexHome?: string; grokHome?: string; museData?: string; opencodeDb?: string; devinDbPath?: string; hermesHome?: string; openCodeStateDir?: string; approvals?: Pick<ApprovalHub, "contextOf">; /** the device that asks, as FAP's audit names it */ closer?: string };
+export type PaneStores = { readConversation?: typeof paneConversation; peekPaneSend?: (paneId: string, requestId: string) => Promise<PaneSendResponse> | undefined; pastedImages?: PastedImages; sendPane?: (request: PaneSendRequest) => Promise<PaneSendResponse>; pendingAction?: (request: PanePendingActionRequest) => Promise<PanePendingActionResponse>; pendingMessages?: (paneId: string) => Promise<PendingMessage[]>; codexHome?: string; grokHome?: string; museData?: string; opencodeDb?: string; devinDbPath?: string; hermesHome?: string; openCodeStateDir?: string; approvals?: Pick<ApprovalHub, "contextOf">; /** the device that asks, as FAP's audit names it */ closer?: string };
+
+/** Capture the status from the transcript reader's own snapshot, with no second RPC or screen probes. */
+async function approvalConversation(paneId: string, options: PaneStores, page: ConversationPage) {
+  let status: string | null | undefined;
+  const conversation = await (options.readConversation ?? paneConversation)(paneId, options.codexHome, page, options.devinDbPath, options.opencodeDb, options.hermesHome, options.grokHome, options.museData,
+    (snapshot) => { status = snapshot.panes.find((pane) => pane.pane_id === paneId)?.agent_status; });
+  return { conversation, status };
+}
+
+/** Delta requests use a latest-window read, sharing the transcript reader's existing cache. */
+async function currentApproval(paneId: string, options: PaneStores, latest?: { turns: ConversationTurn[]; status: string | null | undefined }) {
+  if (latest) return homeApprovalRequest(latest.turns, latest.status);
+  try {
+    const { conversation, status } = await approvalConversation(paneId, options, { prompts: 1 });
+    return homeApprovalRequest(conversation.turns, status);
+  } catch (error) { if (error instanceof ConversationUnavailable) return null; throw error; }
+}
 
 /** the sides herdr's pane.swap and pane.resize take, and a move's side of its target; anything else is refused before the RPC, which would answer invalid_request */
 const isPaneDirection = (value: unknown): value is PaneDirection => value === "left" || value === "right" || value === "up" || value === "down";
@@ -82,6 +102,31 @@ function pagePromptsOf(raw: string | null): number | undefined {
 }
 
 export async function handlePaneRequest(request: Request, url: URL, pathname: string, options: PaneStores): Promise<Response | null> {
+
+  if (pathname === "/api/pane/approval") {
+    setRequestRoute(pathname);
+    if (request.method !== "POST") return badRequest("method_not_allowed", "use POST");
+    const payload = await readJsonObject<Record<string, unknown>>(request);
+    if (payload instanceof Response) return payload;
+    const input = approvalInput(payload);
+    if (input instanceof Response) return input;
+    const paneId = payload["pane_id"];
+    if (typeof paneId !== "string" || !paneId.trim()) return badRequest("missing_pane_id", "pane_id is required");
+    if (typeof payload["revision"] !== "string" || !payload["revision"].trim()) return badRequest("invalid_revision", "revision is required");
+    try {
+      const requestId = `pane-approval:${input.request_id}`;
+      const receipt = await options.peekPaneSend?.(paneId, requestId);
+      if (receipt) {
+        const approval = await currentApproval(paneId, options).catch(() => null);
+        return jsonResponse({ send: receipt, approval_request: approval, duplicate: true }, 200, { "cache-control": "no-store" });
+      }
+      const approval = await currentApproval(paneId, options);
+      if (!approval || approval.revision !== payload["revision"]) return conflictResponse("stale_approval", "The approval request has changed");
+      if (!options.sendPane) return jsonResponse({ error: { code: "not_found", message: "Native pane sends are unavailable" } }, 404);
+      const send = await options.sendPane({ pane_id: paneId, request_id: requestId, text: approvalMessage("pane", input.decision, input.locale, { request: approval.text }), delivery: "queue", agent_only: true });
+      return jsonResponse({ send, approval_request: approval }, 200, { "cache-control": "no-store" });
+    } catch (error) { return approvalError(error); }
+  }
 
   if (pathname === "/api/pane/send" || pathname === "/api/pane/pending/action") {
     setRequestRoute(pathname);
@@ -438,7 +483,8 @@ export async function handlePaneRequest(request: Request, url: URL, pathname: st
       prompts: pagePromptsOf(url.searchParams.get("prompts")),
     };
     try {
-      const { version, ...conversation } = await paneConversation(paneId, options.codexHome, page, options.devinDbPath, options.opencodeDb, options.hermesHome, options.grokHome, options.museData);
+      const latest = await approvalConversation(paneId, options, page);
+      const { version, ...conversation } = latest.conversation;
       conversationDiagnostics.recovered(paneId, requestIdContext.getStore()?.id);
       // The live extension knows the current window and fill, which the session file does not record together.
       // Only read omp's status bar if its extension has never reported. An unknown sample leaves the file as-is.
@@ -452,14 +498,16 @@ export async function handlePaneRequest(request: Request, url: URL, pathname: st
         context = reported === undefined ? screen : reported;
       }
       context ??= null;
+      const older = page.before !== undefined || page.from !== undefined || page.history_id !== undefined;
+      const approval = older ? undefined : await currentApproval(paneId, options, (page.since === undefined || conversation.turns.length > 0) ? { turns: conversation.turns, status: latest.status } : undefined);
       const answer = context === null ? conversation
         : { ...conversation, metadata: { ...(conversation.metadata ?? { model: null, reasoning_effort: null }), context } };
       // no-store keeps the browser's own cache out of it, so the chat sees the 304.
-      const etag = `W/"${version}${context === null ? "" : `-ctx${context.used}:${context.window}`}"`;
+      const etag = `W/"${version}${older ? "" : `-approval:${approval?.revision ?? "none"}`}${context === null ? "" : `-ctx${context.used}:${context.window}`}"`;
       const serverTime = new Date().toISOString();
       const headers = { etag, "cache-control": "no-store", "x-server-time": serverTime };
       if (request.headers.get("if-none-match")?.replace(/^W\//, "") === etag.slice(2)) return new Response(null, { status: 304, headers });
-      return jsonResponse({ ...answer, server_time: serverTime }, 200, headers);
+      return jsonResponse({ ...answer, ...(older ? {} : { approval_request: approval }), server_time: serverTime }, 200, headers);
     } catch (error) {
       if (error instanceof HistoryChanged || error instanceof DevinHistoryChanged) return jsonResponse({ error: { code: "history_changed", message: error.message } }, 409);
       if (error instanceof ConversationReadPending) {
@@ -470,7 +518,7 @@ export async function handlePaneRequest(request: Request, url: URL, pathname: st
         conversationDiagnostics.unavailable(paneId, error, requestIdContext.getStore()?.id);
         const recovery = page.history_id !== undefined && copilotRecoverable(error.diagnostic) ? { recovery: "waiting" } : {};
         const unavailable = await paneReason(paneId, unavailableReason(error));
-        return jsonResponse({ source: "scrollback", turns: [], ...recovery, ...(error.hint ? { hint: error.hint } : {}), ...(unavailable ? { unavailable } : {}), ...(error.screen ? { metadata: error.screen, screen: true } : {}) });
+        return jsonResponse({ source: "scrollback", turns: [], ...(page.before === undefined && page.from === undefined && page.history_id === undefined ? { approval_request: null } : {}), ...recovery, ...(error.hint ? { hint: error.hint } : {}), ...(unavailable ? { unavailable } : {}), ...(error.screen ? { metadata: error.screen, screen: true } : {}) });
       }
       return errorResponse(error);
     }

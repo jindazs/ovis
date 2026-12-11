@@ -3,6 +3,8 @@
  * Register and fixed terms follow ../i18n.ja.ts; a key another feature also uses goes there.
  */
 export const KANBAN_JA: Record<string, string> = {
+  "Approval sent": "承認を送信しました",
+  "Hold sent": "保留を送信しました",
   "{count} messages waiting to send": "送信待ち {count} 件",
   "Attach images": "画像を添付",
   "Drop images here": "ここに画像をドロップ",

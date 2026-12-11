@@ -41,6 +41,8 @@ afterEach(async () => {
 });
 function setup() {
   page = openPage();
+  spyOn(api, "approvePane").mockImplementation(async (body) => ({ send: { ok: true, state: "queued", duplicate: false, pane_id: body.pane_id, request_id: body.request_id }, approval_request: { text: "", revision: body.revision } }));
+  spyOn(api, "approveKanbanCard").mockImplementation(async () => ({ card: {} as never, send: { ok: true, state: "queued", duplicate: false, pane_id: "fake-home:p1", request_id: "fake" } }));
   spyOn(api, "fetchPaneConversation").mockResolvedValue(conversation());
   spyOn(api, "fetchPanePending").mockResolvedValue(null);
   spyOn(usage, "useUsage").mockReturnValue({ report: null, loading: false, refresh() {} });
@@ -133,6 +135,62 @@ describe("Home screen", () => {
     return page;
   }
   const dashboard = (dispatcher = info): KanbanDashboard => ({ dispatcher, entries: [], projects: [], config_error: null, client_local: false, generated_at: 0 });
+  it.each(["network", "server", "refused", "uncertain"])("keeps the old chat approval text as a draft on %s without resending", async (failure) => {
+    const page = screen(dashboard()), socket = fakeSocket();
+    spyOn(api, "fetchPaneConversation").mockResolvedValue(conversation("【承認依頼】 Merge?"));
+    const send = spyOn(api, "approvePane");
+    if (failure === "network") send.mockRejectedValue(new Error("offline"));
+    else if (failure === "server") send.mockRejectedValue(new api.ApiError("fixture", 503, "fixture", "pending_limit"));
+    else send.mockResolvedValue({ send: { ok: false, state: failure as "refused" | "uncertain", duplicate: false, pane_id: "fake-home:p1", request_id: "fake" }, approval_request: { text: "Merge", revision: "fake" } });
+    await page.render(createElement(SettingsProvider, { children: createElement(HomeScreen, { socket, snapshot: null, onBoard() {}, onOpenPane() {} }) }));
+    await act(async () => { page.one<HTMLButtonElement>(".home-chat .home-approval-actions button:first-of-type").click(); });
+    expect(page.one<HTMLTextAreaElement>("textarea").value).toBe("I approve (Merge)");
+    expect(page.container.textContent).toContain("Not sent. Your draft is kept.");
+    await act(async () => { socket.event({ type: "conversation-changed", pane_id: "fake-home:p1", signature: "same" }); });
+    expect(send).toHaveBeenCalledTimes(1); expect(socket.submit).not.toHaveBeenCalled();
+    await page.type(page.one("textarea"), "");
+  });
+  it.each(["stale_approval", "already_decided"])("refreshes a %s chat request without adding a draft", async (code) => {
+    const page = screen(dashboard()), socket = fakeSocket();
+    const read = spyOn(api, "fetchPaneConversation").mockResolvedValue(conversation("【承認依頼】 Merge?"));
+    spyOn(api, "approvePane").mockRejectedValue(new api.ApiError("fixture", 409, "fixture", code));
+    await page.render(createElement(SettingsProvider, { children: createElement(HomeScreen, { socket, snapshot: null, onBoard() {}, onOpenPane() {} }) }));
+    const before = read.mock.calls.length;
+    await act(async () => { page.one<HTMLButtonElement>(".home-chat .home-approval-actions button:first-of-type").click(); });
+    expect(page.one<HTMLTextAreaElement>("textarea").value).toBe("");
+    expect(read.mock.calls.length).toBeGreaterThan(before); expect(socket.submit).not.toHaveBeenCalled();
+  });
+  const approvalDashboard = () => {
+    const data = dashboard();
+    data.entries = [{ card: { id: "approval-card", title: "Ship Home", column: "active", awaiting_approval: true, approval_revision: 4, approval_decision: null }, state: "review", updated_at: 0 }] as KanbanDashboardEntry[];
+    data.projects = [{ key: "P", name: "Project", card_ids: ["approval-card"] }] as KanbanDashboard["projects"];
+    return data;
+  };
+  it("keeps a failed card approval draft and refreshes conflicts without adding one", async () => {
+    const page = screen(approvalDashboard()), socket = fakeSocket();
+    const send = spyOn(api, "approveKanbanCard").mockRejectedValue(new Error("offline"));
+    const reload = spyOn(api, "fetchKanbanDashboard");
+    await page.render(createElement(SettingsProvider, { children: createElement(HomeScreen, { socket, snapshot: null, onBoard() {}, onOpenPane() {} }) }));
+    const click = () => act(async () => { page.one<HTMLButtonElement>(".home-dashboard .home-approval-actions button:last-child").click(); });
+    await click();
+    expect(page.one<HTMLTextAreaElement>("textarea").value).toBe("[Project] Hold Ship Home");
+    expect(page.container.textContent).toContain("Not sent. Your draft is kept.");
+    expect(send).toHaveBeenLastCalledWith(expect.objectContaining({ id: "approval-card", revision: 4, decision: "hold", dispatcher_pane_id: "fake-home:p1" }));
+    const before = reload.mock.calls.length;
+    send.mockRejectedValue(new api.ApiError("fixture", 409, "fixture", "already_decided"));
+    await click();
+    expect(page.one<HTMLTextAreaElement>("textarea").value).toBe("[Project] Hold Ship Home");
+    expect(reload.mock.calls.length).toBeGreaterThan(before); expect(socket.submit).not.toHaveBeenCalled();
+    await page.type(page.one("textarea"), "");
+  });
+  it.each(["approve", "hold"] as const)("shows the recorded %s status and only the remaining permitted action", async (decision) => {
+    const data = approvalDashboard();
+    data.entries[0]!.card.approval_decision = { decision, revision: 4, request_id: "old", decided_at: 0 };
+    const page = screen(data);
+    await page.render(createElement(SettingsProvider, { children: createElement(HomeScreen, { socket: fakeSocket(), snapshot: null, onBoard() {}, onOpenPane() {} }) }));
+    expect(page.one(".home-dashboard .home-approval-actions [role=status]").textContent).toBe(decision === "approve" ? "Approval sent" : "Hold sent");
+    expect([...page.container.querySelectorAll(".home-dashboard .home-approval-actions button")].map((item) => item.textContent)).toEqual(decision === "approve" ? [] : ["Approve"]);
+  });
   it("keeps the Dashboard section label and exposes icon-only Refresh without a heading row", async () => {
     const page = screen(dashboard());
     const reload = spyOn(api, "fetchKanbanDashboard");
@@ -181,7 +239,8 @@ describe("Home screen", () => {
     expect(page.one(".home-chat .home-approval-request").textContent).toBe(request);
     expect([...page.container.querySelectorAll(".home-chat .home-approval-actions button")].map((item) => item.textContent)).toEqual(["Approve", "Hold"]);
     await act(async () => { page.one<HTMLButtonElement>(".home-chat .home-approval-actions button:first-of-type").click(); });
-    expect(socket.submit.mock.calls.at(-1)?.slice(0, 2)).toEqual(["fake-home:p1", `I approve (${request})`]);
+    expect(api.approvePane).toHaveBeenLastCalledWith({ pane_id: "fake-home:p1", revision: expect.stringMatching(/^[a-f0-9]{16}$/), decision: "approve", request_id: expect.any(String), locale: "en" });
+    expect(socket.submit).not.toHaveBeenCalled();
     expect(page.container.querySelectorAll(".home-attachment")).toHaveLength(1);
     expect(page.container.querySelector(".home-chat .home-approval-actions")).toBeNull();
     await act(async () => { socket.event({ type: "conversation-changed", pane_id: "fake-home:p1", signature: "same" }); });
@@ -190,7 +249,7 @@ describe("Home screen", () => {
     await act(async () => { socket.event({ type: "conversation-changed", pane_id: "fake-home:p1", signature: "next" }); });
     expect(page.one(".home-chat .home-approval-request").textContent).toBe("Next request");
     await act(async () => { page.one<HTMLButtonElement>(".home-chat .home-approval-actions button:last-child").click(); });
-    expect(socket.submit.mock.calls.at(-1)?.slice(0, 2)).toEqual(["fake-home:p1", "Please hold (Next request)"]);
+    expect(api.approvePane).toHaveBeenLastCalledWith(expect.objectContaining({ decision: "hold" }));
     expect(page.container.querySelectorAll(".home-attachment")).toHaveLength(1);
     await act(async () => { page.one<HTMLButtonElement>('[aria-label="Remove approval.png"]').click(); });
     expect(page.container.querySelector(".home-chat .home-approval-actions")).toBeNull();
@@ -219,7 +278,7 @@ describe("Home screen", () => {
   });
   it("prefills chat on a narrow screen, opens cards, and collapses inactive projects", async () => {
     const data = dashboard();
-    data.entries = [{ card: { id: "card", title: "Ship Home", column: "active", awaiting_approval: true, pane_id: "fake-card:p1" }, state: "review", updated_at: 0 }] as KanbanDashboardEntry[];
+    data.entries = [{ card: { id: "card", title: "Ship Home", column: "active", awaiting_approval: true, approval_revision: 0, approval_decision: null, pane_id: "fake-card:p1" }, state: "review", updated_at: 0 }] as KanbanDashboardEntry[];
     data.projects = [{ key: "P", name: "Project", card_ids: ["card"], request: { summary: "Current goal", updated_at: 0 }, recent_closed: [{ id: "closed", title: "Previously shipped", closed_at: 1 }] }, { key: "Q", name: "Quiet", card_ids: [], request: null, recent_closed: [] }] as KanbanDashboard["projects"];
     data.entries.push({ card: { id: "done-card", title: "Ready to close", column: "done", awaiting_approval: false, pane_id: null }, state: "done", updated_at: 20 } as KanbanDashboardEntry);
     data.projects.push({ ...data.projects[1]!, key: "D", name: "Finished project", card_ids: ["done-card"] });
@@ -241,7 +300,8 @@ describe("Home screen", () => {
     await act(async () => { page.one<HTMLButtonElement>(".home-mark-approval .home-card-open").click(); });
     expect(open).toHaveBeenCalledWith("fake-card:p1");
     await act(async () => { page.one<HTMLButtonElement>(".home-approval-actions button:first-child").click(); });
-    expect(socket.submit.mock.calls.at(-1)?.slice(0, 2)).toEqual(["fake-home:p1", "[Project] Approve Ship Home"]);
+    expect(api.approveKanbanCard).toHaveBeenLastCalledWith(expect.objectContaining({ id: "card", decision: "approve", dispatcher_pane_id: "fake-home:p1", locale: "en", request_id: expect.any(String) }));
+    expect(socket.submit).not.toHaveBeenCalled();
   });
   it("lists parked cards after open cards, shortens them to three plus n more, and opens one on the board", async () => {
     const data = dashboard();

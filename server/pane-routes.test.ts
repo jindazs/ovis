@@ -87,10 +87,10 @@ it("diagnoses fallback and recovery without changing the conversation or 304 res
   try {
     const fallback = (await ask())!;
     expect(fallback.status).toBe(200);
-    expect(await fallback.json()).toEqual({ source: "scrollback", turns: [] });
-    const recovered = (await ask({ "if-none-match": 'W/"fixture"' }))!;
+    expect(await fallback.json()).toEqual({ source: "scrollback", turns: [], approval_request: null });
+    const recovered = (await ask({ "if-none-match": 'W/"fixture-approval:none"' }))!;
     expect(recovered.status).toBe(304);
-    expect(recovered.headers.get("etag")).toBe('W/"fixture"');
+    expect(recovered.headers.get("etag")).toBe('W/"fixture-approval:none"');
     const records = lines.map((line) => JSON.parse(line));
     expect(records[0]).toMatchObject({ event: "conversation.failed", operation: "conversation.copilot_process_lookup_failed", request_id: id });
     expect(records[1]).toMatchObject({ event: "conversation.recovered", episode_id: records[0].episode_id, request_id: id });
@@ -113,7 +113,7 @@ it("answers a conversation with the PC's clock, which its turns' times are on", 
     expect(Date.parse(body.server_time ?? "")).toBeLessThanOrEqual(Date.now());
     expect(answered.headers.get("x-server-time")).toBe(body.server_time!);
     const after = Date.now();
-    const unchanged = (await ask({ "if-none-match": 'W/"clock-fixture"' }))!;
+    const unchanged = (await ask({ "if-none-match": 'W/"clock-fixture-approval:none"' }))!;
     expect(unchanged.status).toBe(304);
     expect(Date.parse(unchanged.headers.get("x-server-time") ?? "")).toBeGreaterThanOrEqual(after);
     expect(Date.parse(unchanged.headers.get("x-server-time") ?? "")).toBeLessThanOrEqual(Date.now());
@@ -196,7 +196,7 @@ it("asks a chat showing a history to wait only when Copilot's rejection may be w
   const warn = spyOn(console, "warn").mockImplementation(() => {});
   try {
     expect(await ask("copilot_log_truncated", true)).toEqual({ source: "scrollback", turns: [], recovery: "waiting" });
-    expect(await ask("copilot_log_truncated", false)).toEqual({ source: "scrollback", turns: [] });
+    expect(await ask("copilot_log_truncated", false)).toEqual({ source: "scrollback", turns: [], approval_request: null });
     expect(await ask("copilot_session_unregistered", true)).toEqual({ source: "scrollback", turns: [] });
     expect(await ask("copilot_api_rpc_timeout", true)).toEqual({ source: "scrollback", turns: [], recovery: "waiting" });
     expect(await ask("copilot_api_unsupported_protocol", true)).toEqual({ source: "scrollback", turns: [] });
@@ -228,24 +228,24 @@ it("says why a conversation could not be read, in the few words the chat can exp
   const warn = spyOn(console, "warn").mockImplementation(() => {});
   try {
     const { ConversationUnavailable: Unavailable } = conversation;
-    expect(await ask(new Unavailable("no_session_id"))).toEqual({ source: "scrollback", turns: [], unavailable: "not_found" });
-    expect(await ask(new Unavailable("no_session_path"))).toEqual({ source: "scrollback", turns: [], unavailable: "not_found" });
-    expect(await ask(new Unavailable("transcript_missing"))).toEqual({ source: "scrollback", turns: [], unavailable: "unreadable" });
-    expect(await ask(new Unavailable("transcript_unreadable"))).toEqual({ source: "scrollback", turns: [], unavailable: "unreadable" });
-    expect(await ask(new Unavailable("branch_unreadable"))).toEqual({ source: "scrollback", turns: [], unavailable: "unreadable" });
-    expect(await ask(new Unavailable("no_recognized_transcript", undefined, "agent_cwd_missing"))).toEqual({ source: "scrollback", turns: [], unavailable: "no_folder" });
-    expect(await ask(new Unavailable("no_recognized_transcript"))).toEqual({ source: "scrollback", turns: [] });
+    expect(await ask(new Unavailable("no_session_id"))).toEqual({ source: "scrollback", turns: [], approval_request: null, unavailable: "not_found" });
+    expect(await ask(new Unavailable("no_session_path"))).toEqual({ source: "scrollback", turns: [], approval_request: null, unavailable: "not_found" });
+    expect(await ask(new Unavailable("transcript_missing"))).toEqual({ source: "scrollback", turns: [], approval_request: null, unavailable: "unreadable" });
+    expect(await ask(new Unavailable("transcript_unreadable"))).toEqual({ source: "scrollback", turns: [], approval_request: null, unavailable: "unreadable" });
+    expect(await ask(new Unavailable("branch_unreadable"))).toEqual({ source: "scrollback", turns: [], approval_request: null, unavailable: "unreadable" });
+    expect(await ask(new Unavailable("no_recognized_transcript", undefined, "agent_cwd_missing"))).toEqual({ source: "scrollback", turns: [], approval_request: null, unavailable: "no_folder" });
+    expect(await ask(new Unavailable("no_recognized_transcript"))).toEqual({ source: "scrollback", turns: [], approval_request: null });
     panes[pane] = { agent: "droid", process: [] };
-    expect(await ask(new Unavailable("no_recognized_transcript"))).toEqual({ source: "scrollback", turns: [], unavailable: "no_reader" });
+    expect(await ask(new Unavailable("no_recognized_transcript"))).toEqual({ source: "scrollback", turns: [], approval_request: null, unavailable: "no_reader" });
     panes[pane] = { agent: "devin", process: [] };
-    expect(await ask(new Unavailable("no_recognized_transcript"))).toEqual({ source: "scrollback", turns: [] });
+    expect(await ask(new Unavailable("no_recognized_transcript"))).toEqual({ source: "scrollback", turns: [], approval_request: null });
     panes[pane] = { agent: "copilot", process: [] };
-    expect(await ask(new Unavailable("transcript_missing"))).toEqual({ source: "scrollback", turns: [] });
-    expect(await ask(new Unavailable("no_session_id"))).toEqual({ source: "scrollback", turns: [] });
+    expect(await ask(new Unavailable("transcript_missing"))).toEqual({ source: "scrollback", turns: [], approval_request: null });
+    expect(await ask(new Unavailable("no_session_id"))).toEqual({ source: "scrollback", turns: [], approval_request: null });
     delete panes[pane];
-    expect(await ask(new Unavailable("no_session_path", undefined, "copilot_log_truncated"))).toEqual({ source: "scrollback", turns: [] });
-    expect(await ask(new Unavailable("pane_not_found"))).toEqual({ source: "scrollback", turns: [] });
-    expect(await ask(new Unavailable("dsh_transcript_unavailable"))).toEqual({ source: "scrollback", turns: [] });
+    expect(await ask(new Unavailable("no_session_path", undefined, "copilot_log_truncated"))).toEqual({ source: "scrollback", turns: [], approval_request: null });
+    expect(await ask(new Unavailable("pane_not_found"))).toEqual({ source: "scrollback", turns: [], approval_request: null });
+    expect(await ask(new Unavailable("dsh_transcript_unavailable"))).toEqual({ source: "scrollback", turns: [], approval_request: null });
   } finally { warn.mockRestore(); }
 });
 
@@ -261,9 +261,9 @@ it("names herdr's missing integration as the reason an OpenCode or Grok pane has
   integrations = [integration("opencode", "not_installed"), integration("grok", "current"), integration("claude", "not_installed")];
   const warn = spyOn(console, "warn").mockImplementation(() => {});
   try {
-    expect(await ask("opencode")).toEqual({ source: "scrollback", turns: [], unavailable: "no_integration" });
-    expect(await ask("grok")).toEqual({ source: "scrollback", turns: [], unavailable: "not_found" });
-    expect(await ask("claude")).toEqual({ source: "scrollback", turns: [], unavailable: "not_found" });
+    expect(await ask("opencode")).toEqual({ source: "scrollback", turns: [], approval_request: null, unavailable: "no_integration" });
+    expect(await ask("grok")).toEqual({ source: "scrollback", turns: [], approval_request: null, unavailable: "not_found" });
+    expect(await ask("claude")).toEqual({ source: "scrollback", turns: [], approval_request: null, unavailable: "not_found" });
   } finally { warn.mockRestore(); }
 });
 
@@ -291,7 +291,7 @@ it("does not report a plain shell's scrollback view as a conversation failure", 
   try {
     for (let i = 0; i < 3; i++) {
       const response = (await handlePaneRequest(new Request(url), url, "/api/pane/conversation", {}))!;
-      expect(await response.json()).toMatchObject({ source: "scrollback", turns: [] });
+      expect(await response.json()).toMatchObject({ source: "scrollback", turns: [], approval_request: null });
     }
     expect(lines.filter((line) => line.includes("conversation."))).toEqual([]);
   } finally { warn.mockRestore(); }
@@ -304,7 +304,7 @@ it("still reports an agent pane herdr gives no folder, and does not count it as 
   const warn = spyOn(console, "warn").mockImplementation((line: unknown) => { lines.push(String(line)); });
   try {
     const response = (await handlePaneRequest(new Request(url), url, "/api/pane/conversation", {}))!;
-    expect(await response.json()).toMatchObject({ source: "scrollback", turns: [] });
+    expect(await response.json()).toMatchObject({ source: "scrollback", turns: [], approval_request: null });
     const records = lines.filter((line) => line.includes("conversation.")).map((line) => JSON.parse(line));
     expect(records).toEqual([expect.objectContaining({ event: "conversation.failed", operation: "conversation.agent_cwd_missing" })]);
   } finally { warn.mockRestore(); }

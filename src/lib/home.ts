@@ -1,5 +1,7 @@
 /** Pure Home projection and responsive layout, shared by the screen and its tests. */
 import type { DispatcherInfo, KanbanDashboard, KanbanDashboardEntry, KanbanParkedCard, KanbanProjectStatus } from "../../shared/kanban.ts";
+import { turnText } from "../../shared/home-approval.ts";
+export { turnText, APPROVAL_MARKER, detectApproval, homeApprovalRequest } from "../../shared/home-approval.ts";
 import type { ConversationTurn } from "../../shared/protocol.ts";
 import { linksSomewhere } from "./deepLink.ts";
 
@@ -42,22 +44,11 @@ export function buildHomeRows(dashboard: KanbanDashboard, now = dashboard.genera
       updated_at: Math.max(project.last_activity_at ?? 0, project.request?.updated_at ?? 0, ...(project.recent_closed ?? []).map((card) => card.closed_at), ...cards.map(({ entry }) => entry.updated_at)) };
   }));
 }
-export const turnText = (turn: ConversationTurn): string => turn.parts.flatMap((part) => part.kind === "text" ? [part.text] : []).join("\n");
 export function assistantRevision(turns: readonly ConversationTurn[]): string {
   let index = turns.length - 1;
   while (index >= 0 && turns[index]!.role !== "assistant") index--;
   const turn = turns[index];
   return turn ? `${index}:${turn.ts ?? ""}:${turnText(turn)}` : "";
-}
-export const APPROVAL_MARKER = "【承認依頼】";
-export function detectApproval(turns: readonly ConversationTurn[], agentStatus: string | null | undefined): string | null {
-  if (!["idle", "done", "blocked"].includes(agentStatus ?? "")) return null;
-  const latest = turns.at(-1);
-  if (!latest || latest.role !== "assistant") return null;
-  const markerLine = turnText(latest).split("\n").map((line) => line.replace(/^[ \t]*/, "")).reverse().find((line) => line.startsWith(APPROVAL_MARKER));
-  if (markerLine === undefined) return null;
-  const body = markerLine.slice(APPROVAL_MARKER.length).trim().replace(/[\s？?。.!！]+$/, "");
-  return body ? (body.length > 200 ? `${body.slice(0, 200)}…` : body) : null;
 }
 export function chosenDispatcher(info: DispatcherInfo | null | undefined, remembered: string | null): string | null {
   if (!info) return null;

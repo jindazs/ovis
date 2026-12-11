@@ -45,3 +45,14 @@ it("never evicts in-flight entries, even beyond TTL", async () => {
   finish(); await first.reply;
   expect(book.run("p", "b", "hash", async () => {}).duplicate).toBe(false);
 });
+
+it("looks up approval receipts without booking or refreshing their lifetime", async () => {
+  let now = 0;
+  const book = new PaneSendBook<number>(() => now, 10);
+  expect(book.peek("p", "id")).toBeUndefined();
+  const first = book.run("p", "id", "hash", async () => 7);
+  expect(book.peek("p", "id")).toBe(first.reply);
+  expect(await book.peek("p", "id")).toBe(7);
+  now = 9; expect(await book.peek("p", "id")).toBe(7);
+  now = 10; expect(book.peek("p", "id")).toBeUndefined();
+});

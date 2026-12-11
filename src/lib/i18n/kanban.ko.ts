@@ -3,6 +3,8 @@
  * Register and fixed terms follow ../i18n.ko.ts; a key another feature also uses goes there.
  */
 export const KANBAN_KO: Record<string, string> = {
+  "Approval sent": "승인을 보냈습니다",
+  "Hold sent": "보류를 보냈습니다",
   "{count} messages waiting to send": "전송 대기 중인 메시지 {count}개",
   "Attach images": "이미지 첨부",
   "Drop images here": "여기에 이미지 놓기",
