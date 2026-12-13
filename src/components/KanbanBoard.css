@@ -399,4 +399,25 @@ li.kanban-active-row + li.kanban-active-row, li.kanban-idle-row + li.kanban-idle
 .kanban-active-projects > .kanban-column-title { display: block; }
 .kanban-active-rows { min-width: 0; }
 
-.kanban-usage-account { display: grid; gap: var(--space-1); padding: var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-md); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+/* Shared by Home and the work board: four accounts fit in a small phone's first screen. */
+.kanban-usage { min-width: 0; }
+.kanban-usage-list { display: grid; min-width: 0; }
+.kanban-usage-account { min-width: 0; font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.kanban-usage-toggle { display: grid; grid-template-columns: minmax(0, 1fr) minmax(20px, 0.35fr) auto auto auto 12px; align-items: center; gap: var(--space-1); width: 100%; min-height: var(--touch-target); padding: 0; border: 0; background: transparent; color: var(--text); font: inherit; text-align: start; cursor: pointer; }
+@media (hover: hover) {
+  .kanban-usage-toggle:hover { background: var(--bg-hover); }
+}
+.kanban-usage-toggle:focus-visible { outline: var(--ring); outline-offset: var(--ring-inset-offset); }
+.kanban-usage-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.kanban-usage-bar { height: 4px; overflow: hidden; border-radius: var(--radius-pill); background: var(--border-strong); }
+.kanban-usage-bar > span { display: block; height: 100%; background: var(--text-dim); border-radius: inherit; }
+.kanban-usage-value { font-family: var(--font-mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.kanban-usage-reset { color: var(--text-dim); white-space: nowrap; font-size: var(--fs-xs); }
+.kanban-usage-credits { padding: 0 var(--space-1); border-radius: var(--radius-pill); background: var(--bg-hover); color: var(--text); font-size: var(--fs-xs); }
+.kanban-usage-toggle > svg { width: 12px; height: 12px; color: var(--text-dim); }
+.kanban-usage-toggle[aria-expanded="true"] > svg { transform: rotate(180deg); }
+.kanban-usage-toggle.is-warning .kanban-usage-value { color: var(--notice); }
+.kanban-usage-toggle.is-warning .kanban-usage-bar > span { background: var(--notice); }
+.kanban-usage-toggle.is-danger .kanban-usage-value { color: var(--status-blocked); }
+.kanban-usage-toggle.is-danger .kanban-usage-bar > span { background: var(--status-blocked); }
+.kanban-usage-details { padding: var(--space-1) 0 var(--space-2); color: var(--text-dim); }

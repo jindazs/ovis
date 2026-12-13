@@ -1,14 +1,14 @@
 import { ExternalLink } from "../lib/externalLink.ts";
 /** Status sections follow Conductor's grouped workspaces, with Ovis's pane and usage-limit states. */
-import { useState } from "react";
-import { Circle, CircleAlert, CircleCheck, CircleDot, Eye, Hourglass, OctagonX } from "lucide-react";
+import { useId, useState } from "react";
+import { ChevronDown, Circle, CircleAlert, CircleCheck, CircleDot, Eye, Hourglass, OctagonX } from "lucide-react";
 import type { KanbanDashboard as Dashboard, KanbanDashboardState, KanbanDashboardEntry, KanbanProjectStatus, KanbanServiceStatus } from "../../shared/kanban.ts";
-import type { SessionSnapshot } from "../../shared/protocol.ts";
+import type { ProviderUsage, SessionSnapshot } from "../../shared/protocol.ts";
 import { useT } from "../lib/i18n.ts";
 import { agentLabel } from "../lib/kanban.ts";
 import { DASHBOARD_GROUPS, entryProject, filterByOrigin, formatElapsed, groupEntries, progressSummary, titleWithoutProject, splitProjects, serviceTally, projectOpenLink, projectSummary, type ActiveProject, type ActiveRow, type DashboardGroup } from "../lib/kanbanDashboard.ts";
 import { useSettings } from "../lib/settings.ts";
-import { formatPercent, formatResetIn, orderProviders, resetCreditsSummary, statusWindows, usageName, useUsage, windowLabel } from "../lib/usage.ts";
+import { formatResetIn, formatResetShort, glanceWindow, HIGH_PERCENT, meterPercent, meterText, orderProviders, resetCreditsSummary, usageName, useUsage, windowLabel } from "../lib/usage.ts";
 
 const GROUP_LABEL: Record<DashboardGroup, string> = {
   attention: "Needs attention",
@@ -118,23 +118,45 @@ export function DashboardUsage({ compact = false }: { compact?: boolean }) {
     .filter((usage) => (usage.id === "claude" || usage.id === "codex") && !settings.usageHidden.includes(usage.key));
   if (!settings.showUsage || shown.length === 0) return null;
   return <section className={`kanban-usage${compact ? " home-usage" : ""}`} aria-label={t("Usage")}>
-    <h3 className="kanban-column-title">{t("Usage")}</h3>
-    <div className="kanban-project-grid">{shown.map((usage) => {
-      const summary = resetCreditsSummary(usage);
-      const expiry = (value: string | null) => value === null ? t("expires unknown") : t("expires {date}", { date: new Date(value).toLocaleString() });
-      const title = (usage.id === "codex" || usage.id === "claude") ? usage.resets?.credits?.map((credit) => `${[credit.title, credit.type].filter(Boolean).join(" · ")} · ${expiry(credit.expires_at)}`).join("\n") : undefined;
-      return <div key={usage.key} className="kanban-usage-account">
-        <strong>{usageName(usage)}</strong>
-        {statusWindows(usage).map((window) => {
-          const reset = formatResetIn(window.resets_at, Date.now());
-          return <div key={window.kind} className={`kanban-card-meta${compact ? window.used_percent >= 95 ? " home-usage-danger" : window.used_percent >= 80 ? " home-usage-warning" : "" : ""}`}>{windowLabel(window)} · {formatPercent(window.used_percent)}{reset && ` · ${t("Resets in {time}", { time: reset })}`}</div>;
-        })}
-        <div title={title}>{summary.state === "some"
-          ? t("Reset credits: {n} available · {expiry}", { n: summary.count, expiry: expiry(summary.earliest) })
-          : summary.state === "none" ? t("Reset credits: none") : t("Reset credits: unknown")}</div>
-      </div>;
-    })}</div>
+    <h3 className="visually-hidden">{t("Usage")}</h3>
+    <div className="kanban-usage-list">{shown.map((usage) => <DashboardUsageAccount key={usage.key} usage={usage} />)}</div>
   </section>;
+}
+
+function DashboardUsageAccount({ usage }: { usage: ProviderUsage }) {
+  const t = useT();
+  const { settings } = useSettings();
+  const [expanded, setExpanded] = useState(false);
+  const detailsId = useId();
+  const now = Date.now();
+  const window = glanceWindow(usage, settings.usageGlance);
+  const summary = resetCreditsSummary(usage);
+  const expiry = (value: string | null) => value === null ? t("expires unknown") : t("expires {date}", { date: new Date(value).toLocaleString() });
+  const creditDetails = usage.resets?.credits?.map((credit) => `${[credit.title, credit.type].filter(Boolean).join(" · ")} · ${expiry(credit.expires_at)}`) ?? [];
+  const creditText = summary.state === "some"
+    ? t("Reset credits: {n} available · {expiry}", { n: summary.count, expiry: expiry(summary.earliest) })
+    : summary.state === "none" ? t("Reset credits: none") : t("Reset credits: unknown");
+  const reset = window && formatResetIn(window.resets_at, now);
+  const level = window && window.used_percent >= 95 ? " is-danger" : window && window.used_percent >= HIGH_PERCENT ? " is-warning" : "";
+  return <div className="kanban-usage-account">
+    <button type="button" className={`kanban-usage-toggle${level}`} aria-expanded={expanded} aria-controls={detailsId} onClick={() => setExpanded(!expanded)}>
+      <strong className="kanban-usage-name" title={usageName(usage)}>{usageName(usage)}</strong>
+      <span className="kanban-usage-bar" aria-hidden="true"><span style={{ width: `${window ? meterPercent(window, settings.usageCount) : 0}%` }} /></span>
+      <span className="kanban-usage-value">{window ? meterText(window, settings.usageCount) : "—"}</span>
+      <span className="kanban-usage-reset" title={reset ? t("Resets in {time}", { time: reset }) : undefined}>{window ? formatResetShort(window.resets_at, now) ?? "—" : "—"}</span>
+      <span className="kanban-usage-credits" aria-label={creditText} title={[creditText, ...creditDetails].join("\n")}>{summary.state === "some" ? summary.count : summary.state === "none" ? 0 : "?"}</span>
+      <ChevronDown aria-hidden="true" />
+    </button>
+    <div id={detailsId} className="kanban-usage-details" hidden={!expanded}>
+      <strong>{usageName(usage)}</strong>
+      {usage.windows.map((window, index) => {
+        const reset = formatResetIn(window.resets_at, now);
+        return <div key={index}>{windowLabel(window)} · {meterText(window, settings.usageCount)}{reset && ` · ${t("Resets in {time}", { time: reset })}`}</div>;
+      })}
+      <div title={creditDetails.join("\n")}>{creditText}</div>
+      {creditDetails.map((detail, index) => <div key={index}>{detail}</div>)}
+    </div>
+  </div>;
 }
 
 type RowProps = Pick<Props, "projects" | "snapshot" | "onOpenPane">;

@@ -106,4 +106,6 @@ export const USAGE_JA: Record<string, string> = {
   "Read on {pc}, {when}": "{pc} で読み取り、{when}",
   "It may have changed since.": "その後変わった可能性があります。",
   "Open terminal": "ターミナルを開く",
+  "{h}h": "{h}時間",
+  "{d}d": "{d}日",
 };

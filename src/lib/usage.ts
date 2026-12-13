@@ -197,6 +197,16 @@ export function formatResetIn(resetsAt: string | null, now: number): string | nu
   return t("{d}d {h}h", { d: Math.floor(hours / 24), h: hours % 24 });
 }
 
+/** One unit for a dashboard row; the expanded view keeps the precise reset time. */
+export function formatResetShort(resetsAt: string | null, now: number): string | null {
+  if (resetsAt === null) return null;
+  const minutes = Math.ceil((Date.parse(resetsAt) - now) / 60_000);
+  if (!Number.isFinite(minutes) || minutes <= 0) return null;
+  if (minutes < 60) return t("{m}m", { m: minutes });
+  const hours = Math.floor(minutes / 60);
+  return hours < 24 ? t("{h}h", { h: hours }) : t("{d}d", { d: Math.floor(hours / 24) });
+}
+
 export function creditsText(credits: UsageCredits): string {
   const locale = currentLocale();
   const money = (amount: number, currency: string): string => {

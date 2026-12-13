@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { ProviderUsage, UsageWindow } from "../../shared/protocol.ts";
-import { resetCreditsSummary, agedReport, canSignInAgain, composerUsage, creditsText, formatPercent, formatResetIn, glanceWindow, goneBy, heldReport, isCurrent, isSignIn, meterPercent, meterText, moveInOrder, orderProviders, planForPane, providerForAgent, recordedBy, recordedNote, statusWindows, tightestWindow, usageName, windowLabel, type DeviceTime, type HeldReport } from "./usage.ts";
+import { resetCreditsSummary, agedReport, canSignInAgain, composerUsage, creditsText, formatPercent, formatResetIn, formatResetShort, glanceWindow, goneBy, heldReport, isCurrent, isSignIn, meterPercent, meterText, moveInOrder, orderProviders, planForPane, providerForAgent, recordedBy, recordedNote, statusWindows, tightestWindow, usageName, windowLabel, type DeviceTime, type HeldReport } from "./usage.ts";
 
 const NOW = Date.parse("2026-09-29T12:00:00Z");
 const window = (used_percent: number, kind: UsageWindow["kind"] = "week", scope: string | null = null): UsageWindow => ({ kind, scope, used_percent, resets_at: null, starts_at: null });
@@ -208,6 +208,21 @@ describe("usage meters", () => {
     expect(formatResetIn(null, NOW)).toBeNull();
   });
 
+  it("keeps dashboard resets to one unit at minute, hour and day boundaries", () => {
+    const at = (minutes: number) => new Date(NOW + minutes * 60_000).toISOString();
+    expect(formatResetShort(null, NOW)).toBeNull();
+    expect(formatResetShort("invalid", NOW)).toBeNull();
+    expect(formatResetShort(at(-1), NOW)).toBeNull();
+    expect(formatResetShort(at(0), NOW)).toBeNull();
+    expect(formatResetShort(at(0.1), NOW)).toBe("1m");
+    expect(formatResetShort(at(59), NOW)).toBe("59m");
+    expect(formatResetShort(at(60), NOW)).toBe("1h");
+    expect(formatResetShort(at(132), NOW)).toBe("2h");
+    expect(formatResetShort(at(1439), NOW)).toBe("23h");
+    expect(formatResetShort(at(1440), NOW)).toBe("1d");
+    expect(formatResetShort(at(5000), NOW)).toBe("3d");
+  });
+
   it("keeps a sliver above zero visible and rounds the rest", () => {
     expect(formatPercent(0)).toBe("0%");
     expect(formatPercent(0.4)).toBe("0.4%");
@@ -222,7 +237,6 @@ describe("usage meters", () => {
     expect(windowLabel(window(1, "month", "Cursor models"))).toBe("Monthly · Cursor models");
   });
 });
-
 
 describe("reset credits", () => {
   const codex = provider("codex", []);
