@@ -147,6 +147,21 @@ export const percent = (value: number): number => Math.round(Math.min(100, Math.
 const extras = (from: { resets?: UsageResets | null; credits?: UsageCredits | null }): { resets?: UsageResets | null; credits?: UsageCredits } =>
   ({ ...(from.resets !== undefined ? { resets: from.resets } : {}), ...(from.credits ? { credits: from.credits } : {}) });
 
+/** Roles describe CLI homes, never the identity or contents of their sign-ins. */
+function signInSlots(ctx: UsageContext, id: UsageProviderId, found: readonly Found[]): Map<string, NonNullable<ProviderUsage["slot"]>> {
+  if (id !== "claude" && id !== "codex") return new Map();
+  const defaultDir = join(ctx.home, id === "claude" ? ".claude" : ".codex");
+  let preferred = defaultDir;
+  if (id === "codex") {
+    try { statSync(defaultDir); } catch { preferred = join(ctx.home, ".config", "codex"); }
+  }
+  const main = resolve(ctx.env[id === "claude" ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME"] || preferred);
+  const place = (entry: Found) => entry.source === "default" || entry.source === "keychain" ? defaultDir : entry.source;
+  const isMain = (entry: Found) => entry.source === "keychain" || resolve(place(entry)) === main;
+  const subs = [...new Set(found.filter((entry) => !isMain(entry)).map((entry) => resolve(place(entry))))].sort();
+  return new Map(found.map((entry) => [entry.source, isMain(entry) ? { role: "main", index: 0 } : { role: "sub", index: subs.indexOf(resolve(place(entry))) + 1 }]));
+}
+
 function siblingDirs(home: string, prefix: string): string[] {
   try {
     return readdirSync(home, { withFileTypes: true })
@@ -1404,6 +1419,7 @@ export class UsageService {
     let found: Found[];
     let searched = true;
     try { found = await provider.signIns(this.ctx); } catch { found = []; searched = false; }
+    const slots = signInSlots(this.ctx, provider.id, found);
     const tokens = new Set<string>();
     found = found.filter((signIn) => "locked" in signIn || (!tokens.has(signIn.token) && Boolean(tokens.add(signIn.token))));
     // a hidden account its sign-in names keeps its last reading wherever it is found now, so its credentials are not used (#3333)
@@ -1475,7 +1491,11 @@ export class UsageService {
       }
       for (const key of named) this.dropped.delete(key);
     }
-    for (const [source, entry] of read) this.entries.set(source, entry);
+    for (const [source, entry] of read) {
+      const slot = slots.get(source.slice(provider.id.length + 1));
+      if (entry.usage && slot) entry.usage = { ...entry.usage, slot };
+      this.entries.set(source, entry);
+    }
     const sources = read.map(([source]) => source);
     const timed = read.filter(([, entry]) => !(entry.usage && this.lastSkipped.has(entry.usage.key)));
     this.searches.set(provider.id, { readAt: now, nextAt: Math.min(now + FRESH_MS, ...timed.map(([, entry]) => entry.nextAt)), sources });
@@ -1564,7 +1584,7 @@ function ownStands(own: ProviderUsage, recorded: RecordedUsage, now: number): bo
 
 function standingIn(own: ProviderUsage, record: RecordedUsage): ProviderUsage {
   return {
-    id: own.id, key: own.key, account: own.account ?? record.account, plan: own.plan, windows: record.windows, problem: own.problem,
+    id: own.id, ...(own.slot ? { slot: own.slot } : {}), key: own.key, account: own.account ?? record.account, plan: own.plan, windows: record.windows, problem: own.problem,
     checked_at: record.checked_at, recorded: { ...record.recorded, signed_in: true }, ...(own.failure ? { failure: own.failure } : {}),
     ...(own.statusline_offer ? { statusline_offer: true as const } : {}),
   };

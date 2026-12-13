@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { ProviderUsage, UsageWindow } from "../../shared/protocol.ts";
-import { resetCreditsSummary, agedReport, canSignInAgain, composerUsage, creditsText, formatPercent, formatResetIn, formatResetShort, glanceWindow, goneBy, heldReport, isCurrent, isSignIn, meterPercent, meterText, moveInOrder, orderProviders, planForPane, providerForAgent, recordedBy, recordedNote, statusWindows, tightestWindow, usageName, windowLabel, type DeviceTime, type HeldReport } from "./usage.ts";
+import { usageSlotLabel, resetCreditsSummary, agedReport, canSignInAgain, composerUsage, creditsText, formatPercent, formatResetIn, formatResetShort, glanceWindow, goneBy, heldReport, isCurrent, isSignIn, meterPercent, meterText, moveInOrder, orderProviders, planForPane, providerForAgent, recordedBy, recordedNote, statusWindows, tightestWindow, usageName, windowLabel, type DeviceTime, type HeldReport } from "./usage.ts";
 
 const NOW = Date.parse("2026-09-29T12:00:00Z");
 const window = (used_percent: number, kind: UsageWindow["kind"] = "week", scope: string | null = null): UsageWindow => ({ kind, scope, used_percent, resets_at: null, starts_at: null });
@@ -264,5 +264,22 @@ describe("reset credits", () => {
     const resets = { available: 7, credits };
     expect(resetCreditsSummary({ ...codex, resets })).toEqual({ state: "some", count: 7, earliest: "2026-12-09T01:00:00+02:00" });
     expect(resetCreditsSummary({ ...provider("claude", []), resets })).toEqual({ state: "some", count: 7, earliest: "2026-12-09T01:00:00+02:00" });
+  });
+});
+
+describe("dashboard slot labels", () => {
+  it("labels main and subs without exposing the account", () => {
+    const usage = provider("claude", [], "private@example.com");
+    expect(usageSlotLabel({ ...usage, slot: { role: "main", index: 0 } }, [])).toBe("Main");
+    expect(usageSlotLabel({ ...usage, slot: { role: "sub", index: 1 } }, [])).toBe("Sub");
+    expect(usageSlotLabel({ ...usage, slot: { role: "sub", index: 2 } }, [])).toBe("Sub 2");
+  });
+  it("numbers only shown slotless accounts of the same provider in visible order", () => {
+    const a = provider("codex", [], "a@example.com");
+    const b = provider("codex", [], "b@example.com");
+    const shown = [provider("claude", []), { ...a, key: "main", slot: { role: "main" as const, index: 0 } }, b, a];
+    expect(usageSlotLabel(b, shown)).toBe("Account 1");
+    expect(usageSlotLabel(a, shown)).toBe("Account 2");
+    expect(usageSlotLabel(a, [a])).toBe("Account 1");
   });
 });

@@ -106,6 +106,8 @@ export interface ProviderUsage {
   readonly key: string;
   /** whose plan this is, as its owner knows the account: an email, or a GitHub login; null when unknown */
   readonly account: string | null;
+  /** No secrets: derived only from where the CLI sign-in was found. */
+  readonly slot?: { readonly role: "main" | "sub"; readonly index: number };
   /** the plan's name as the provider states it ("max", "pro"), when it does */
   readonly plan: string | null;
   /** the last numbers read; kept through a later failure, which `problem` then names */

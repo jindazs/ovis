@@ -417,3 +417,11 @@ export function useStatuslineSwitch(watch: boolean) {
   }, []);
   return { state, busy, error, set };
 }
+
+/** A dashboard label independent of account identity; fallback numbering follows visible order. */
+export function usageSlotLabel(usage: ProviderUsage, shown: readonly ProviderUsage[]): string {
+  if (usage.slot?.role === "main") return t("Main");
+  if (usage.slot?.role === "sub") return usage.slot.index <= 1 ? t("Sub") : t("Sub {n}", { n: usage.slot.index });
+  const accounts = shown.filter((entry) => entry.id === usage.id && !entry.slot);
+  return t("Account {n}", { n: accounts.findIndex((entry) => entry.key === usage.key) + 1 });
+}

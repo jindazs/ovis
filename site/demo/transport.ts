@@ -1105,17 +1105,17 @@ function usageReport(): UsageReport {
   const checked = new Date(now).toISOString();
   const report: UsageReport = { providers: [
     USAGE_STATE === "refused" && !demoStatusline
-      ? { id: "claude", key: "claude:demo-claude", account: "sam@example.com", plan: "max", problem: "expired", checked_at: null, windows: [], statusline_offer: true }
-      : { id: "claude", key: "claude:demo-claude", account: "sam@example.com", plan: "max", problem: null, checked_at: checked, windows: [
+      ? { id: "claude", key: "claude:demo-claude", slot: { role: "main", index: 0 }, account: "sam@example.com", plan: "max", problem: "expired", checked_at: null, windows: [], statusline_offer: true }
+      : { id: "claude", key: "claude:demo-claude", slot: { role: "main", index: 0 }, account: "sam@example.com", plan: "max", problem: null, checked_at: checked, windows: [
         { kind: "session", scope: null, used_percent: 38, ...session(2.4) },
         { kind: "week", scope: null, used_percent: 61, ...week(78) },
         ...(demoStatusline ? [] : [{ kind: "week" as const, scope: "Sonnet", used_percent: 12, ...week(78) }]),
       ], credits: { kind: "spend", currency: "USD", used: 12.19, limit: 15.39, used_percent: 79.2 } },
-    { id: "codex", key: "codex:demo-codex-work", account: "sam@work.example", plan: "pro", problem: null, checked_at: checked, windows: [
+    { id: "codex", key: "codex:demo-codex-work", slot: { role: "main", index: 0 }, account: "sam@work.example", plan: "pro", problem: null, checked_at: checked, windows: [
       { kind: "session", scope: null, used_percent: 22, ...session(1.2) },
       { kind: "week", scope: null, used_percent: 84, ...week(97) },
     ], credits: { kind: "balance", balance: 1232, unlimited: false }, resets: { available: 1, expires_at: at(52) } },
-    { id: "codex", key: "codex:demo-codex-home", account: "sam@example.com", plan: "plus", problem: null, checked_at: checked, windows: [
+    { id: "codex", key: "codex:demo-codex-home", slot: { role: "sub", index: 1 }, account: "sam@example.com", plan: "plus", problem: null, checked_at: checked, windows: [
       { kind: "session", scope: null, used_percent: 5, ...session(3.1) },
       { kind: "week", scope: null, used_percent: 31, ...week(140) },
     ] },

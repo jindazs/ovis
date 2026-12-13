@@ -403,7 +403,7 @@ li.kanban-active-row + li.kanban-active-row, li.kanban-idle-row + li.kanban-idle
 .kanban-usage { min-width: 0; }
 .kanban-usage-list { display: grid; min-width: 0; }
 .kanban-usage-account { min-width: 0; font-size: var(--fs-sm); overflow-wrap: anywhere; }
-.kanban-usage-toggle { display: grid; grid-template-columns: minmax(0, 1fr) minmax(20px, 0.35fr) auto auto auto 12px; align-items: center; gap: var(--space-1); width: 100%; min-height: var(--touch-target); padding: 0; border: 0; background: transparent; color: var(--text); font: inherit; text-align: start; cursor: pointer; }
+.kanban-usage-toggle { display: grid; grid-template-columns: 16px minmax(0, 1fr) minmax(20px, 0.35fr) auto auto auto 12px; align-items: center; gap: var(--space-1); width: 100%; min-height: var(--space-8); padding: 0; border: 0; background: transparent; color: var(--text); font: inherit; text-align: start; cursor: pointer; }
 @media (hover: hover) {
   .kanban-usage-toggle:hover { background: var(--bg-hover); }
 }
@@ -421,3 +421,7 @@ li.kanban-active-row + li.kanban-active-row, li.kanban-idle-row + li.kanban-idle
 .kanban-usage-toggle.is-danger .kanban-usage-value { color: var(--status-blocked); }
 .kanban-usage-toggle.is-danger .kanban-usage-bar > span { background: var(--status-blocked); }
 .kanban-usage-details { padding: var(--space-1) 0 var(--space-2); color: var(--text-dim); }
+
+.kanban-usage-icon { display: flex; color: var(--text); }
+.kanban-usage-icon .agent-mark-tile { display: none; }
+.kanban-usage-icon .agent-mark-glyph { fill: currentColor; }

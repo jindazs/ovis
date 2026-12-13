@@ -8,7 +8,8 @@ import { useT } from "../lib/i18n.ts";
 import { agentLabel } from "../lib/kanban.ts";
 import { DASHBOARD_GROUPS, entryProject, filterByOrigin, formatElapsed, groupEntries, progressSummary, titleWithoutProject, splitProjects, serviceTally, projectOpenLink, projectSummary, type ActiveProject, type ActiveRow, type DashboardGroup } from "../lib/kanbanDashboard.ts";
 import { useSettings } from "../lib/settings.ts";
-import { formatResetIn, formatResetShort, glanceWindow, HIGH_PERCENT, meterPercent, meterText, orderProviders, resetCreditsSummary, usageName, useUsage, windowLabel } from "../lib/usage.ts";
+import { AgentMark } from "./AgentMark.tsx";
+import { formatResetIn, formatResetShort, glanceWindow, HIGH_PERCENT, meterPercent, meterText, orderProviders, resetCreditsSummary, usageSlotLabel, PROVIDER_NAME, useUsage, windowLabel } from "../lib/usage.ts";
 
 const GROUP_LABEL: Record<DashboardGroup, string> = {
   attention: "Needs attention",
@@ -119,11 +120,11 @@ export function DashboardUsage({ compact = false }: { compact?: boolean }) {
   if (!settings.showUsage || shown.length === 0) return null;
   return <section className={`kanban-usage${compact ? " home-usage" : ""}`} aria-label={t("Usage")}>
     <h3 className="visually-hidden">{t("Usage")}</h3>
-    <div className="kanban-usage-list">{shown.map((usage) => <DashboardUsageAccount key={usage.key} usage={usage} />)}</div>
+    <div className="kanban-usage-list">{shown.map((usage) => <DashboardUsageAccount key={usage.key} usage={usage} label={usageSlotLabel(usage, shown)} />)}</div>
   </section>;
 }
 
-function DashboardUsageAccount({ usage }: { usage: ProviderUsage }) {
+function DashboardUsageAccount({ usage, label }: { usage: ProviderUsage; label: string }) {
   const t = useT();
   const { settings } = useSettings();
   const [expanded, setExpanded] = useState(false);
@@ -139,8 +140,9 @@ function DashboardUsageAccount({ usage }: { usage: ProviderUsage }) {
   const reset = window && formatResetIn(window.resets_at, now);
   const level = window && window.used_percent >= 95 ? " is-danger" : window && window.used_percent >= HIGH_PERCENT ? " is-warning" : "";
   return <div className="kanban-usage-account">
-    <button type="button" className={`kanban-usage-toggle${level}`} aria-expanded={expanded} aria-controls={detailsId} onClick={() => setExpanded(!expanded)}>
-      <strong className="kanban-usage-name" title={usageName(usage)}>{usageName(usage)}</strong>
+    <button type="button" className={`kanban-usage-toggle${level}`} aria-label={`${PROVIDER_NAME[usage.id]} ${label}`} aria-expanded={expanded} aria-controls={detailsId} onClick={() => setExpanded(!expanded)}>
+      <span className="kanban-usage-icon" aria-hidden="true"><AgentMark agent={usage.id} size={16} /></span>
+      <strong className="kanban-usage-name">{label}</strong>
       <span className="kanban-usage-bar" aria-hidden="true"><span style={{ width: `${window ? meterPercent(window, settings.usageCount) : 0}%` }} /></span>
       <span className="kanban-usage-value">{window ? meterText(window, settings.usageCount) : "—"}</span>
       <span className="kanban-usage-reset" title={reset ? t("Resets in {time}", { time: reset }) : undefined}>{window ? formatResetShort(window.resets_at, now) ?? "—" : "—"}</span>
@@ -148,7 +150,7 @@ function DashboardUsageAccount({ usage }: { usage: ProviderUsage }) {
       <ChevronDown aria-hidden="true" />
     </button>
     <div id={detailsId} className="kanban-usage-details" hidden={!expanded}>
-      <strong>{usageName(usage)}</strong>
+      <strong>{PROVIDER_NAME[usage.id]} {label}</strong>
       {usage.windows.map((window, index) => {
         const reset = formatResetIn(window.resets_at, now);
         return <div key={index}>{windowLabel(window)} · {meterText(window, settings.usageCount)}{reset && ` · ${t("Resets in {time}", { time: reset })}`}</div>;

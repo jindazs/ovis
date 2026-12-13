@@ -109,7 +109,7 @@ describe("providers", () => {
     replies.set(CODEX_USAGE, codexReply());
     const report = await new UsageService(context(), only("codex")).report();
     expect(report.providers).toEqual([{
-      id: "codex", key: "codex:user-1__acct-1", account: "me@example.com", plan: "pro", resets: null, problem: null, checked_at: new Date(NOW).toISOString(),
+      id: "codex", key: "codex:user-1__acct-1", account: "me@example.com", slot: { role: "main", index: 0 }, plan: "pro", resets: null, problem: null, checked_at: new Date(NOW).toISOString(),
       windows: [
         { kind: "session", scope: null, used_percent: 12, resets_at: new Date(NOW + HOUR).toISOString(), starts_at: new Date(NOW - 4 * HOUR).toISOString() },
         { kind: "week", scope: null, used_percent: 77, resets_at: new Date(NOW + 2 * HOUR).toISOString(), starts_at: new Date(NOW + 2 * HOUR - 7 * 24 * HOUR).toISOString() },
@@ -1702,7 +1702,7 @@ describe("the service", () => {
   it("never sends an expired token, and says the sign-in expired", async () => {
     signInCodex(NOW / 1000 - 60);
     const [usage] = (await new UsageService(context(), only("codex")).report()).providers;
-    expect(usage).toEqual({ id: "codex", key: "codex:user-1__acct-1", account: "me@example.com", plan: "plus", windows: [], problem: "expired", checked_at: null });
+    expect(usage).toEqual({ id: "codex", key: "codex:user-1__acct-1", account: "me@example.com", slot: { role: "main", index: 0 }, plan: "plus", windows: [], problem: "expired", checked_at: null });
     expect(requests).toEqual([]);
   });
 
@@ -2325,5 +2325,75 @@ describe("accounts across reads (review fixes)", () => {
     } }, only("copilot"));
     const keys = (await service.report()).providers.map((u) => u.key).sort();
     expect(keys).toEqual(["copilot:alice", "copilot:bob"]);
+  });
+});
+
+describe("CLI home usage slots", () => {
+  it("keeps sorted siblings sub when no main is signed in", async () => {
+    signInCodex(NOW / 1000 + 3600, ".codex-z", "z");
+    signInCodex(NOW / 1000 + 3600, ".codex-a", "a");
+    replies.set(CODEX_USAGE, codexReply());
+    const service = new UsageService(context(), only("codex"));
+    const usages = (await service.report()).providers;
+    expect(usages.map((usage) => usage.slot)).toEqual([{ role: "sub", index: 1 }, { role: "sub", index: 2 }]);
+    service.invalidate("codex");
+    expect((await service.report()).providers.map((usage) => usage.slot)).toEqual(usages.map((usage) => usage.slot));
+  });
+  it("keeps a sub slot with the last numbers after a failed read and while hidden", async () => {
+    signInCodex(NOW / 1000 + 24 * 3600, ".codex-work");
+    replies.set(CODEX_USAGE, codexReply());
+    let hidden = new Set<string>();
+    const service = new UsageService(context(), only("codex"));
+    service.skipAccounts(() => hidden);
+    const first = (await service.report()).providers[0]!;
+    now += FRESH_MS;
+    replies.set(CODEX_USAGE, { status: 429 });
+    expect((await service.report()).providers[0]).toMatchObject({ slot: { role: "sub", index: 1 }, windows: first.windows, problem: "rate_limited" });
+    hidden = new Set([first.key]);
+    service.invalidate("codex");
+    expect((await service.report()).providers[0]?.slot).toEqual({ role: "sub", index: 1 });
+  });
+  it("labels the Codex keychain main when no file is present", async () => {
+    keychain.set("Codex Auth|", { status: "found", value: JSON.stringify({ tokens: { access_token: jwt({ exp: NOW / 1000 + 3600 }) } }) });
+    replies.set(CODEX_USAGE, codexReply());
+    expect((await new UsageService(context("darwin"), only("codex")).report()).providers[0]?.slot).toEqual({ role: "main", index: 0 });
+  });
+  it("uses CODEX_HOME as main and keeps the ordinary home sub", async () => {
+    signInCodex();
+    signInCodex(NOW / 1000 + 3600, ".codex-work", "work");
+    replies.set(CODEX_USAGE, codexReply());
+    const ctx = context();
+    ctx.env["CODEX_HOME"] = join(home, ".codex-work");
+    const usages = (await new UsageService(ctx, only("codex")).report()).providers;
+    expect(usages.find((usage) => usage.key.includes("work"))?.slot).toEqual({ role: "main", index: 0 });
+    expect(usages.find((usage) => usage.key.includes("user-1"))?.slot).toEqual({ role: "sub", index: 1 });
+  });
+  it("prefers .codex over the legacy config home when both exist", async () => {
+    signInCodex();
+    signInCodex(NOW / 1000 + 3600, ".config/codex", "legacy");
+    replies.set(CODEX_USAGE, codexReply());
+    const usages = (await new UsageService(context(), only("codex")).report()).providers;
+    expect(usages.find((usage) => usage.key.includes("user-1"))?.slot).toEqual({ role: "main", index: 0 });
+    expect(usages.find((usage) => usage.key.includes("legacy"))?.slot?.role).toBe("sub");
+  });
+  it("uses the legacy Codex home when the default directory is absent", async () => {
+    signInCodex(NOW / 1000 + 3600, ".config/codex");
+    replies.set(CODEX_USAGE, codexReply());
+    expect((await new UsageService(context(), only("codex")).report()).providers[0]?.slot).toEqual({ role: "main", index: 0 });
+  });
+  it("uses CLAUDE_CONFIG_DIR as main and sorts the remaining homes", async () => {
+    for (const dir of [".claude", ".claude-z", ".claude-a"]) {
+      write(join(home, dir, ".credentials.json"), { claudeAiOauth: { accessToken: dir, expiresAt: NOW + HOUR, subscriptionType: "max" } });
+    }
+    replies.set(CLAUDE_USAGE, { body: { five_hour: { utilization: 30, resets_at: null } } });
+    const ctx = context();
+    ctx.env["CLAUDE_CONFIG_DIR"] = join(home, ".claude-z");
+    const usages = (await new UsageService(ctx, only("claude")).report()).providers;
+    expect(usages.map((usage) => usage.slot)).toEqual([{ role: "sub", index: 1 }, { role: "main", index: 0 }, { role: "sub", index: 2 }]);
+  });
+  it("labels the default Claude home main", async () => {
+    write(join(home, ".claude", ".credentials.json"), { claudeAiOauth: { accessToken: "fixture", expiresAt: NOW + HOUR } });
+    replies.set(CLAUDE_USAGE, { body: { five_hour: { utilization: 30, resets_at: null } } });
+    expect((await new UsageService(context(), only("claude")).report()).providers[0]?.slot).toEqual({ role: "main", index: 0 });
   });
 });

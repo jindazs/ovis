@@ -131,3 +131,11 @@ cancel a booked send. An uncertain outcome is retained, never automatically retr
 Capability detection uses `pane_send` in the existing `/api/health` `features` array, alongside
 other HTTP capabilities such as `pane_image_delete`.
 It adds no WS ServerFeature; native clients need no WebSocket for discovery or sending.
+
+## 2026-12-13: Dashboard account roles follow the server's CLI homes
+
+Main/sub comes from the server's sign-in place: the CLI's default home (or its configured
+home under the server environment) is main, sibling directories are subs in sorted path order,
+and hub accounts have no slot. Accounts without a slot use Account N among the shown accounts
+of that provider. Ovis does not read kd.accounts.json: it must not depend on kanban-dispatch.
+Account keys and identities stay unchanged for visibility and ordering settings.
