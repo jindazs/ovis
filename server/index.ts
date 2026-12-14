@@ -1,3 +1,6 @@
+import { ChatAlerts } from "./apns/chat-alerts.ts";
+import { dashboardContext } from "./kanban-dashboard.ts";
+import { approvalConversation } from "./pane-routes.ts";
 import { ApnsMonitor } from "./apns/monitor.ts";
 import type { ApnsConfig } from "./apns/config.ts";
 import type { ApnsSend } from "./apns/client.ts";
@@ -626,6 +629,19 @@ export function createServer(
     }
   });
   const apns = new ApnsMonitor({ stateDir, usage, ...options.apns });
+  const chat = apns.config.configured ? new ChatAlerts({
+    stateDir, apns,
+    async resolve() {
+      const { snapshot, dispatcher } = await dashboardContext(kanbanBoard, { stateDir });
+      if (dispatcher.state !== "configured" && dispatcher.state !== "detected") return null;
+      const pane = snapshot.panes?.find(row => row.pane_id === dispatcher.pane_id);
+      return pane ? { pane: pane.pane_id, status: pane.agent_status } : null;
+    },
+    async read(pane) {
+      const { conversation, status } = await approvalConversation(pane, options, { prompts: 1 });
+      return { turns: conversation.turns, status };
+    },
+  }) : undefined;
   apns.ownerLive = row => row.device_id === null || devices.has(row.device_id);
   const voice = options.voice ?? new VoiceService({ stateDir, env: process.env, fetch });
   /** a login named here is taken as it is: a tagged node has none of its own to read (OVIS_TAILSCALE_OWNER) */
@@ -1050,6 +1066,8 @@ export function createServer(
   // an agent an earlier run started keeps its hook for its whole life: once the core and the agent tools are here to
   // take what it tells, its launch is taken up again, so its turns still end and its cards still show (resume)
   approvals.resume();
+  const unsubscribeChat = chat && core.changeSources.onSession(() => { void chat.changed(); });
+  void chat?.changed();
   apns.changed();
 
   return {
@@ -1067,6 +1085,7 @@ export function createServer(
       });
     },
     stop() {
+      unsubscribeChat?.(); chat?.stop();
       const stoppingApns = apns.stop();
       services.runtimeMove?.stop();
       accountMove?.stop();

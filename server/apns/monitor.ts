@@ -5,7 +5,7 @@ import { writePrivateState } from "../private-state.ts";
 import { ApnsDevices, readPrivateDocument, type ApnsDevice } from "./devices.ts";
 import { loadApnsConfig, type ApnsConfig } from "./config.ts";
 import { ApnsClient, invalidDevice, type ApnsSend } from "./client.ts";
-import { notification } from "./notifications.ts";
+import { notification, type ApnsNotification } from "./notifications.ts";
 import { emptyUsageState, evaluateUsage, markDelivered, deviceMark, type UsageState } from "./usage-alerts.ts";
 
 export class ApnsMonitor {
@@ -30,7 +30,8 @@ export class ApnsMonitor {
   private now = () => (this.options.now ?? Date.now)();
   status(owner: string | null | undefined, token?: string | null): ApnsStatus {
     const rows = this.devices.list().filter(row => owner !== undefined && row.device_id === owner);
-    return { configured: this.config.configured, ...(this.config.configured ? { topic: this.config.topic } : { reason: this.config.reason }),
+    const settings = rows.find(row => row.token === token)?.settings;
+    return { ...(settings && { settings }), configured: this.config.configured, ...(this.config.configured ? { topic: this.config.topic } : { reason: this.config.reason }),
       environments: ["production", "sandbox"], ...(owner === undefined ? {} : { registered: token ? rows.some(row => row.token === token) : rows.length > 0, devices: rows.length }) };
   }
   changed(): void {
@@ -73,7 +74,13 @@ export class ApnsMonitor {
   }
   /** Rechecked against the authoritative Ovis registry immediately before every delivery. */
   ownerLive: (device: ApnsDevice) => boolean = () => true;
-  private async deliver(row: ApnsDevice, message: ReturnType<typeof notification>): Promise<ApnsDelivery> {
+  async deliverChat(message: (settings: ApnsDevice["settings"]) => ApnsNotification): Promise<void> {
+    for (const row of this.devices.list()) {
+      if (!this.send || this.stopped) return;
+      if (row.settings.chat_enabled && this.devices.get(row.token) === row && this.ownerLive(row)) await this.deliver(row, message(row.settings));
+    }
+  }
+  private async deliver(row: ApnsDevice, message: ApnsNotification): Promise<ApnsDelivery> {
     let result: ApnsDelivery;
     try { result = await this.send!(row, message); } catch { result = { delivered: false, reason: "network" }; }
     if (invalidDevice(result) && this.devices.get(row.token) === row) { this.devices.remove(row.token); this.changed(); }
@@ -95,7 +102,17 @@ export class ApnsMonitor {
 /** Provider-wide records cannot be attributed to an account; keep only the account-scoped format. */
 function loadUsageState(value: unknown): UsageState {
   if (!value || typeof value !== "object" || !("windows" in value) || !value.windows || typeof value.windows !== "object" || Array.isArray(value.windows)) throw new Error("apns: invalid usage state");
-  const state = { windows: Object.fromEntries(Object.entries(value.windows).filter(([key]) => !/^(claude|codex):(session|week)$/.test(key))) };
+  if ("version" in value && value.version !== 2) throw new Error("apns: invalid usage state");
+  const state = { version: 2, windows: Object.fromEntries(Object.entries(value.windows).filter(([key]) => !/^(claude|codex):(session|week)$/.test(key))) };
+  if (!("version" in value)) {
+    for (const row of Object.values(state.windows)) {
+      for (const [id, events] of Object.entries(row?.notified ?? {})) {
+        if (!Array.isArray(events) || !events.every(event => ["warning", "limit", "reset"].includes(event))) throw new Error("apns: invalid usage state");
+        const level = events.includes("limit") ? 100 : events.includes("warning") ? Math.min(99, Math.floor(row.used)) : 0;
+        row.notified[id] = { level, cycle: row.cycle };
+      }
+    }
+  }
   if (!validUsageState(state)) throw new Error("apns: invalid usage state");
   return state;
 }
@@ -104,7 +121,9 @@ function validUsageState(value: unknown): value is UsageState {
   const windows = value.windows;
   return windows !== null && typeof windows === "object" && !Array.isArray(windows) && Object.entries(windows).every(([key, row]) =>
     /^(claude|codex):(session|week):[a-f0-9]{16}$/.test(key) && row && typeof row === "object" && (row.resetsAt === null || Number.isFinite(row.resetsAt))
+    && (row.missingReset === undefined || typeof row.missingReset === "boolean")
     && Number.isFinite(row.used) && Number.isFinite(row.observedAt) && typeof row.reachedLimit === "boolean" && Number.isSafeInteger(row.cycle) && row.cycle > 0
-    && row.notified && typeof row.notified === "object" && !Array.isArray(row.notified) && Object.entries(row.notified).every(([mark, events]) => /^[a-f0-9]{64}$/.test(mark)
-      && Array.isArray(events) && events.every(event => ["warning", "limit", "reset"].includes(event))));
+    && row.notified && typeof row.notified === "object" && !Array.isArray(row.notified) && Object.entries(row.notified).every(([mark, delivery]) => /^[a-f0-9]{64}$/.test(mark)
+      && delivery && typeof delivery === "object" && "level" in delivery && typeof delivery.level === "number" && Number.isInteger(delivery.level) && delivery.level <= 100
+      && "cycle" in delivery && typeof delivery.cycle === "number" && Number.isSafeInteger(delivery.cycle) && delivery.cycle > 0 && delivery.cycle <= row.cycle));
 }

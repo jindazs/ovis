@@ -4,6 +4,10 @@ export interface ApnsUsageSettings {
   enabled: boolean;
   warning_enabled: boolean;
   warning_percent: number;
+  warning_percents: number[];
+  all_accounts_only: boolean;
+  chat_enabled: boolean;
+  chat_preview: boolean;
   limit_enabled: boolean;
   reset_enabled: boolean;
   language: "ja" | "en";
@@ -16,6 +20,7 @@ export interface ApnsStatus {
   environments: ApnsEnvironment[];
   registered?: boolean;
   devices?: number;
+  settings?: ApnsUsageSettings;
 }
 export interface ApnsRegisterBody {
   token: string;
@@ -26,3 +31,4 @@ export interface ApnsRegisterBody {
 export interface ApnsDeleteBody { token: string }
 export interface ApnsTestBody { token: string }
 export interface ApnsDelivery { delivered: boolean; status?: number; reason?: string }
+export interface ApnsSettingsBody { token: string; settings: Partial<ApnsUsageSettings> }

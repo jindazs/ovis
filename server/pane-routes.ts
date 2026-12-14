@@ -71,7 +71,7 @@ async function paneReason(paneId: string, reason: ReturnType<typeof unavailableR
 export type PaneStores = { readConversation?: typeof paneConversation; peekPaneSend?: (paneId: string, requestId: string) => Promise<PaneSendResponse> | undefined; pastedImages?: PastedImages; sendPane?: (request: PaneSendRequest) => Promise<PaneSendResponse>; pendingAction?: (request: PanePendingActionRequest) => Promise<PanePendingActionResponse>; pendingMessages?: (paneId: string) => Promise<PendingMessage[]>; codexHome?: string; grokHome?: string; museData?: string; opencodeDb?: string; devinDbPath?: string; hermesHome?: string; openCodeStateDir?: string; approvals?: Pick<ApprovalHub, "contextOf">; /** the device that asks, as FAP's audit names it */ closer?: string };
 
 /** Capture the status from the transcript reader's own snapshot, with no second RPC or screen probes. */
-async function approvalConversation(paneId: string, options: PaneStores, page: ConversationPage) {
+export async function approvalConversation(paneId: string, options: PaneStores, page: ConversationPage) {
   let status: string | null | undefined;
   const conversation = await (options.readConversation ?? paneConversation)(paneId, options.codexHome, page, options.devinDbPath, options.opencodeDb, options.hermesHome, options.grokHome, options.museData,
     (snapshot) => { status = snapshot.panes.find((pane) => pane.pane_id === paneId)?.agent_status; });

@@ -16,7 +16,7 @@ function engine(settings = {}, initial: UsageState = emptyUsageState()) {
 describe("D-027 cycle and delivery semantics", () => {
   it("notifies on first observation, dedupes and jumps straight to limit", () => {
     const e = engine();
-    expect(e.run(90)).toEqual(["warning"]);
+    expect(e.run(95)).toEqual(["warning"]);
     expect(e.run(95)).toEqual([]);
     expect(e.run(100)).toEqual(["limit"]);
     expect(e.run(100)).toEqual([]);
@@ -39,20 +39,20 @@ describe("D-027 cycle and delivery semantics", () => {
     const limit = engine({ warning_enabled: false });
     expect(limit.run(100)).toEqual(["limit"]);
     limit.row.settings.warning_enabled = true;
-    expect(limit.run(99)).toEqual(["warning"]);
+    expect(limit.run(99)).toEqual([]);
   });
   it("retries undelivered warning/limit and dedupes separately per token", () => {
     const e = engine();
-    expect(e.run(90, 0, null, false)).toEqual(["warning"]);
-    expect(e.run(90, 1, null)).toEqual(["warning"]);
-    const next = evaluateUsage(e.state, report(90, null), [e.row, device({}, "cd".repeat(32))], 2);
+    expect(e.run(95, 0, null, false)).toEqual(["warning"]);
+    expect(e.run(95, 1, null)).toEqual(["warning"]);
+    const next = evaluateUsage(e.state, report(95, null), [e.row, device({}, "cd".repeat(32))], 2);
     expect(next.events.map(event => event.token)).toEqual(["cd".repeat(32)]);
   });
   it("detects a drop of ten points, preserving baseline while notifications are off", () => {
-    const e = engine({ enabled: false, reset_enabled: true });
+    const e = engine({ enabled: false, reset_enabled: true, warning_percent: 90 });
     e.run(100);
     e.row.settings.enabled = true;
-    expect(e.run(90, 1)).toEqual(["reset", "warning"]);
+    expect(e.run(90, 1, null)).toEqual(["reset", "warning"]);
     expect(e.run(90, 2)).toEqual([]);
     const noLimit = engine({ reset_enabled: true });
     noLimit.run(99);
@@ -61,7 +61,7 @@ describe("D-027 cycle and delivery semantics", () => {
   it("consumes deadline crossings once, even with repeated expired timestamps", () => {
     const e = engine({ reset_enabled: true });
     e.run(100, 0, 1000);
-    expect(e.run(100, 1000, 1000)).toEqual(["reset", "limit"]);
+    expect(e.run(100, 1000, 1000)).toEqual(["reset"]);
     expect(e.run(100, 1001, 1000)).toEqual([]);
   });
   it("preserves anchors through jitter, but treats an extension >=30min as a cycle", () => {
@@ -69,7 +69,7 @@ describe("D-027 cycle and delivery semantics", () => {
     e.run(100, 0, 1000);
     expect(e.run(100, 1001, 2000)).toEqual([]);
     expect(e.state.windows[usageKey(report(0).providers[0]!, "session")]!.resetsAt).toBe(1000);
-    expect(e.run(100, 1002, 1_801_000)).toEqual(["reset", "limit"]);
+    expect(e.run(100, 1002, 1_801_000)).toEqual(["reset"]);
     expect(e.run(100, 1003, 1_801_001)).toEqual([]);
   });
   it("does not defer a reset missed through settings or failed delivery", () => {
@@ -96,11 +96,11 @@ describe("D-027 cycle and delivery semantics", () => {
     expect(e.run(0, 2)).toEqual(["reset"]);
   });
   it("matches Swift report order and the first unscoped session/week of each account", () => {
-    const first = report(90).providers[0]!;
+    const first = report(95).providers[0]!;
     const second = report(100).providers[0]!;
     const result = evaluateUsage(emptyUsageState(), { providers: [{ ...first, windows: [{ ...first.windows[0]!, scope: "model", used_percent: 100 }, ...first.windows, { ...first.windows[0]!, used_percent: 100 }] }, { ...second, key: "second-account" }] }, [device()], 0);
     expect(result.events.map(event => [event.provider.key, event.event])).toEqual([["test:account", "warning"], ["second-account", "limit"]]);
-    expect(evaluateUsage(emptyUsageState(), report(90, null, "week"), [device()], 0).events[0]!.key).toBe(usageKey(report(0).providers[0]!, "week"));
+    expect(evaluateUsage(emptyUsageState(), report(95, null, "week"), [device()], 0).events[0]!.key).toBe(usageKey(report(0).providers[0]!, "week"));
   });
 });
 it("ports ja/en time formatting and messages without leaking account data", () => {
@@ -115,10 +115,10 @@ it("ports ja/en time formatting and messages without leaking account data", () =
   expect(usageText(provider, provider.windows[0]!, "limit", 0, "en")).toEqual({ title: "Codex weekly limit reached", body: "Resets in 1m\n2 resets available" });
   expect(usageText(provider, provider.windows[0]!, "limit", 0, "ja")).toEqual({ title: "Codex の週の枠が上限に達しました", body: "リセットまで1分\nリセット権 2回" });
   expect(usageText(provider, provider.windows[0]!, "reset", 0, "ja")).toEqual({ title: "Codex の週の枠がリセットされました", body: "" });
-  const event = evaluateUsage(emptyUsageState(), report(90, 60_000), [device()], 0).events[0]!;
+  const event = evaluateUsage(emptyUsageState(), report(95, 60_000), [device()], 0).events[0]!;
   const message = notification(event, 0, "en");
-  expect(message).toEqual({ collapseId: "usage:claude:session:warning", payload: { aps: { alert: { title: "Claude 5-hour limit at 90%", body: "Resets in 1m" }, sound: "default", "thread-id": "usage" }, route: "dashboard", kind: "usage", provider: "claude", window: "session", event: "warning" } });
-  expect(JSON.stringify(message)).not.toContain("account");
+  expect(message).toEqual({ collapseId: "usage:claude:session:warning:95", payload: { aps: { alert: { title: "Claude 5-hour limit at 95%", body: "Resets in 1m" }, sound: "default", "thread-id": "usage" }, route: "dashboard", kind: "usage", provider: "claude", window: "session", event: "warning", threshold: 95, scope: "account" } });
+  expect(JSON.stringify(message)).not.toContain("test:account");
 });
 it("handles missing anchors, first expired observations, and exact cycle/threshold boundaries", () => {
   const e = engine({ reset_enabled: true, warning_percent: 50 });
@@ -129,7 +129,7 @@ it("handles missing anchors, first expired observations, and exact cycle/thresho
   // Nine points down remains in the same cycle.
   expect(e.run(50, 1003, 2002)).toEqual([]);
   expect(e.run(100, 1004, 2003)).toEqual(["limit"]);
-  expect(e.run(100, 2000, 2000)).toEqual(["reset", "limit"]);
+  expect(e.run(100, 2000, 2000)).toEqual(["reset"]);
   const expired = engine({ reset_enabled: true });
   expect(expired.run(100, 2000, 1000)).toEqual(["limit"]);
   expect(expired.run(100, 2001, 1000)).toEqual([]);
@@ -155,7 +155,7 @@ it("filters reset-credit status and uses the earliest eligible expiry or fallbac
 });
 it("keeps independent account cycles and delivery marks, including recorded readings", () => {
   const a = { ...report(100, 10_000_000).providers[0]!, key: "account-a-secret" };
-  const b = { ...report(90, 20_000_000).providers[0]!, key: "account-b-secret", recorded: { by: "omp" as const, stale: false, signed_in: false } };
+  const b = { ...report(95, 20_000_000).providers[0]!, key: "account-b-secret", recorded: { by: "omp" as const, stale: false, signed_in: false } };
   const row = device({ reset_enabled: true });
   let state = emptyUsageState();
   const run = (providers: typeof a[], now: number) => {
@@ -180,7 +180,48 @@ it("keeps independent account cycles and delivery marks, including recorded read
   expect(state.windows[usageKey(a, "session")]!.cycle).toBe(1);
   expect(state.windows[usageKey(b, "session")]!.cycle).toBe(2);
   const message = notification(first[1]!, 0, "en");
-  expect(message.collapseId).toBe("usage:claude:session:warning");
+  expect(message.collapseId).toBe("usage:claude:session:warning:95");
   expect(message.payload).toMatchObject({ provider: "claude", window: "session", event: "warning" });
   expect(JSON.stringify(message)).not.toContain(b.key);
+});
+
+it("consumes lower thresholds and requires a real reset plus five points of headroom", () => {
+  const e = engine({ warning_percents: [70, 85, 95] });
+  expect(e.run(96)).toEqual(["warning"]);
+  expect(e.run(86)).toEqual([]);
+  expect(e.run(96)).toEqual([]);
+  expect(e.run(89)).toEqual([]);
+  expect(e.run(96)).toEqual([]);
+  expect(e.run(91, 1, 12_000_000)).toEqual([]);
+  expect(e.run(96, 2, 12_000_000)).toEqual([]);
+  expect(e.run(90, 3, 12_000_000)).toEqual([]);
+  expect(e.run(95, 4, 12_000_000)).toEqual(["warning"]);
+  expect(e.run(100)).toEqual(["limit"]);
+  expect(e.run(96, 5, 14_000_000)).toEqual([]);
+  expect(e.run(100, 6, 14_000_000)).toEqual([]);
+  expect(e.run(95, 7, 14_000_000)).toEqual([]);
+  expect(e.run(100, 8, 14_000_000)).toEqual(["limit"]);
+});
+
+it("consumes suppressed crossings and counts weekly exhaustion against spare capacity", () => {
+  const account = (key: string, session: number, week: number) => ({
+    ...report(session, 120_000).providers[0]!, key,
+    windows: [...report(session, 120_000).providers[0]!.windows, ...report(week, 60_000, "week").providers[0]!.windows],
+  });
+  const a = account("a", 97, 10);
+  const b = account("b", 20, 10);
+  const row = device();
+  const first = evaluateUsage(emptyUsageState(), { providers: [a, b] }, [row], 0);
+  expect(first.events).toEqual([]);
+  expect(evaluateUsage(first.state, { providers: [a] }, [row], 1).events).toEqual([]);
+  const last = evaluateUsage(first.state, { providers: [a, account("b", 20, 95)] }, [row], 1);
+  expect(last.events).toHaveLength(1);
+  expect(notification(last.events[0]!, 1, "en")).toMatchObject({ collapseId: "usage:claude:week:warning:95",
+    payload: { threshold: 95, scope: "all_accounts", aps: { alert: { title: "All Claude accounts at 95%+", body: "Next reset in 1m" } } } });
+  const both = { providers: [account("a", 100, 10), account("b", 20, 100)] };
+  const limit = evaluateUsage(last.state, both, [row], 2);
+  expect(limit.events).toHaveLength(1);
+  markDelivered(limit.state, limit.events[0]!);
+  expect(evaluateUsage(limit.state, both, [row], 3).events).toEqual([]);
+  expect(evaluateUsage(emptyUsageState(), both, [device({ all_accounts_only: false })], 0).events).toHaveLength(2);
 });

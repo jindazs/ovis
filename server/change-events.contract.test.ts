@@ -58,7 +58,7 @@ it("serves GET /api/events to readers, tells board changes, keeps alive, and enf
   try {
     // capability, alongside the features older clients already read
     const health = await (await fetch(`${base}/api/health`, { headers })).json() as { features: string[] };
-    expect(health.features).toEqual(expect.arrayContaining(["pane_image_delete", "apns_usage_alerts", "change_events"]));
+    expect(health.features).toEqual(expect.arrayContaining(["pane_image_delete", "apns_usage_alerts", "usage_alert_settings", "chat_push", "change_events"]));
     // registered as a read, for an account's devices too, and asked with a token like the dashboard
     expect(DISPATCH_READS.has("/api/events")).toBe(true);
     expect(accountReadAllowed("GET", "/api/events")).toBe(true);

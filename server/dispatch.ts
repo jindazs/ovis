@@ -927,7 +927,7 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
 
   if (pathname === "/api/health") {
     setRequestRoute(pathname);
-    const features = ["pane_image_delete", "apns_usage_alerts", "pane_send", "change_events", "kanban_approval", "pane_approval"];
+    const features = ["pane_image_delete", "apns_usage_alerts", "usage_alert_settings", "chat_push", "pane_send", "change_events", "kanban_approval", "pane_approval"];
     const own = ownWindow && ctx.services.lockRoutes !== undefined ? { own_window: true as const } : {};
     const auth: HealthAuth = access.level === "full"
       ? { required: false, authenticated: true, via: access.via, role: access.role, ...(access.via === "token" && bearerMatches(request, token) ? { bearer: true as const } : {}), ...(access.portal ? { portal: access.portal } : {}), ...own }

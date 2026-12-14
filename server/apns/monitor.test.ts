@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { ApnsMonitor } from "./monitor.ts";
 import { device, fixture, report } from "./apns.test-helpers.ts";
 import { ApnsDevices, parseSettings } from "./devices.ts";
-import { emptyUsageState, evaluateUsage, markDelivered, usageKey } from "./usage-alerts.ts";
+import { deviceMark, usageKey } from "./usage-alerts.ts";
 
 it("stores private registrations, defaults, enforces 20 devices and revokes owners", () => {
   const f = fixture();
@@ -17,7 +17,7 @@ it("stores private registrations, defaults, enforces 20 devices and revokes owne
     store.revokeDevice("0");
     expect(new ApnsDevices(f.root).list()).toHaveLength(19);
     if (process.platform !== "win32") expect(statSync(join(f.root, "apns-devices.json")).mode & 0o777).toBe(0o600);
-    expect(parseSettings(undefined)).toEqual({ enabled: true, warning_enabled: true, warning_percent: 90, limit_enabled: true, reset_enabled: false, language: "en" });
+    expect(parseSettings(undefined)).toEqual({ enabled: true, warning_enabled: true, warning_percent: 95, warning_percents: [95], all_accounts_only: true, chat_enabled: true, chat_preview: true, limit_enabled: true, reset_enabled: false, language: "en" });
     for (const settings of [null, [], { enabled: 1 }, { warning_percent: 49 }, { warning_percent: 100 }, { warning_percent: 90.5 }, { language: "fr" }]) expect(parseSettings(settings)).toBeNull();
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });
@@ -26,7 +26,7 @@ it("persists successful delivery across restart, retries failure next tick and p
   let monitor: ApnsMonitor | undefined;
   let sent = 0;
   let succeed = false;
-  let used = 90;
+  let used = 95;
   const reads: boolean[] = [];
   const options = { stateDir: f.root, config: f.config, usage: { report: async (refresh: boolean) => { reads.push(refresh); return report(used, null); } }, send: async () => { sent++; return { delivered: succeed, status: succeed ? 200 : 503 }; } };
   try {
@@ -112,19 +112,29 @@ it("refuses malformed state instead of silently resending after losing dedupe", 
 
 it("drops provider-wide state on load while preserving account-scoped delivery marks", async () => {
   const f = fixture();
-  const input = report(90, null);
+  const input = report(95, null);
   const key = usageKey(input.providers[0]!, "session");
-  const evaluated = evaluateUsage(emptyUsageState(), input, [device()], 0);
-  evaluated.events.forEach(event => markDelivered(evaluated.state, event));
-  const modern = evaluated.state.windows[key]!;
-  writeFileSync(join(f.root, "apns-usage-state.json"), JSON.stringify({ windows: { "claude:session": modern, [key]: modern } }), { mode: 0o600 });
+  const second = device({}, "cd".repeat(32));
+  const legacy = { cycle: 3, observedAt: 0, used: 95.8, resetsAt: null, reachedLimit: true,
+    notified: { [deviceMark(device().token)]: ["warning"], [deviceMark(second.token)]: ["limit", "warning"] } };
+  writeFileSync(join(f.root, "apns-usage-state.json"), JSON.stringify({ windows: { "claude:session": legacy, [key]: legacy } }), { mode: 0o600 });
   let sent = 0;
   const monitor = new ApnsMonitor({ stateDir: f.root, config: f.config, usage: { report: async () => input }, now: () => 1, send: async () => { sent++; return { delivered: true }; } });
   try {
     monitor.devices.upsert(device());
+    monitor.devices.upsert(second);
     await monitor.tick();
     expect(sent).toBe(0);
     const saved = JSON.parse(readFileSync(join(f.root, "apns-usage-state.json"), "utf8"));
+    expect(saved.version).toBe(2);
+    expect(Object.values(saved.windows[key].notified)).toEqual([{ level: 95, cycle: 3 }, { level: 100, cycle: 3 }]);
     expect(Object.keys(saved.windows)).toEqual([key]);
   } finally { await monitor.stop(); rmSync(f.root, { recursive: true, force: true }); }
+});
+
+it("normalizes legacy and multiple thresholds and rejects invalid settings", () => {
+  expect(parseSettings({ warning_percent: 90 })?.warning_percents).toEqual([90]);
+  expect(parseSettings({ warning_percents: [99, 50, 90] })).toMatchObject({ warning_percent: 50, warning_percents: [50, 90, 99] });
+  for (const warning_percents of [null, [], [95, 95], [50, 60, 70, 80], [49], [100], [90.1], ["95"]]) expect(parseSettings({ warning_percents })).toBeNull();
+  for (const key of ["chat_enabled", "chat_preview", "all_accounts_only"]) expect(parseSettings({ [key]: 1 })).toBeNull();
 });

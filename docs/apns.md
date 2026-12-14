@@ -1,6 +1,6 @@
-# Native usage notifications with APNs
+# Native usage and dispatcher notifications with APNs
 
-Ovis can monitor Claude and Codex subscription usage on the server and send alerts directly to
+Ovis can monitor Claude and Codex subscription usage and dispatcher replies on the server and send alerts directly to
 Ovis Remote (`com.jindazs.OvisRemote`). This is separate from Web Push and its relay. Without APNs
 configuration the monitor is off; existing clients and Web Push keep working.
 
@@ -69,7 +69,7 @@ All other checks still apply. Configuration is read at startup; restart after fi
 ## API
 
 Use the existing Ovis authentication and Origin rules. Mutations require a driving device or
-an authenticated owner session. Watching devices receive 403 for POST/DELETE. Portal visitors
+an authenticated owner session. Watching devices receive 403 for POST/PATCH/DELETE and settings reads. Portal visitors
 and unsigned open-LAN callers cannot create registrations. Ownership follows Web Push: a paired
 Ovis device owns its records; local/token/Tailscale owner sign-ins share the null owner. Knowing a
 token does not allow modifying another owner's record. Revoking an Ovis device removes its APNs
@@ -77,7 +77,9 @@ registrations, and deliveries check that owner against the authoritative device 
 
 | Method and path | Request | Response |
 | --- | --- | --- |
-| `GET /api/apns/status` | Optional `?token=<hex>` | `{configured, reason?, topic?, environments, registered?, devices?}` |
+| `GET /api/apns/status` | Optional `?token=<hex>` | `{configured, reason?, topic?, environments, registered?, devices?, settings?}` |
+| `GET /api/apns/settings?token=<hex>` | Caller-owned token | `{settings}` |
+| `PATCH /api/apns/settings` | `{token, settings: {…}}` | `{settings}` after merging supplied fields |
 | `POST /api/apns/devices` | `{token, environment, bundle_id?, settings?}` | Status for this registration |
 | `DELETE /api/apns/devices` | `{token}` | 204, idempotent |
 | `POST /api/apns/test` | `{token}` | `{delivered, status?}`; only a caller-owned registered token |
@@ -93,25 +95,39 @@ All settings keys are optional; missing keys use these defaults:
 {
   "enabled": true,
   "warning_enabled": true,
-  "warning_percent": 90,
+  "warning_percent": 95,
+  "warning_percents": [95],
+  "all_accounts_only": true,
+  "chat_enabled": true,
+  "chat_preview": true,
   "limit_enabled": true,
   "reset_enabled": false,
   "language": "en"
 }
 ```
 
-`warning_percent` must be an integer from 50 to 99; language is `ja` or `en`. Re-registering
-replaces settings, rather than patching them. Registration works before APNs configuration exists
+`enabled` controls usage alerts. Chat delivery is independent. Both use `language` (`ja` or `en`).
+`warning_percents` takes one to three distinct integers from 50 through 99. The server sorts them
+and returns their minimum as `warning_percent` for older readers. Supplying only that legacy field
+sets a single warning, including when loading a saved 90% registration. A fresh registration
+defaults to 95% to warn near exhaustion. POST replaces legacy fields with supplied values or
+defaults, preserving omitted new fields (the array and the three new switches) on re-registration.
+
+Status includes effective settings only for a specified token owned by the caller. Settings reads
+and patches require the same access as registration. They return 403 `owner_only` without owner
+access, 403 `forbidden` for another owner, or 404 `not_registered` for an unknown token.
+PATCH rejects invalid settings with 400 `invalid_settings`.
+
+Registration works before APNs configuration exists
 and reports `configured: false`. At most 20 tokens are stored; a new token beyond that receives
 409 `device_limit` (existing tokens can still update). Test requests return 503 `not_configured`
 when disabled and 429 `rate_limited` within ten seconds of the previous test for that token.
 An unregistered token receives 404; another owner's record receives 403. Delivery failures are
 returned as `delivered: false` with an HTTP status from APNs when available, without raw APNs text.
 
-The native app should detect capability by checking that the `features` array in normal
-`GET /api/health` contains `"apns_usage_alerts"`. This flag is present whether APNs is configured
-or not; use `GET /api/apns/status` to check configuration and registration. Older servers lack
-the flag and return 404 for `/api/apns/*`. There is no APNs WebSocket feature.
+Check the `features` array of `GET /api/health` for `apns_usage_alerts`, `usage_alert_settings`
+and `chat_push`. These advertise support even when delivery is disabled. Check configuration
+and registration separately via status. Older servers may return 404 for unsupported routes.
 
 ## Monitoring and delivery
 
@@ -120,22 +136,51 @@ then polls every two minutes. It calls `usage.report(false)`, respecting the exi
 provider backoff. It stops when the last registration is removed or the server shuts down.
 Disabled notification settings still allow recording the usage baseline.
 
-The evaluator mirrors OvisKit's D-027: Claude/Codex accounts in report order, the first `scope: null`
-window of each `session`/`week` kind per account, with cycle state per provider/kind/account.
-Account keys are stored only as the first 16 hexadecimal characters of their SHA-256 hash. Recorded readings (including statusline readings) are evaluated.
-Warnings and limits are on by default, including on the first observation. Jumping straight to
-100% emits only a limit, consuming the warning only when warnings are enabled. Disabled events
-are not marked, so enabling mid-cycle can notify once. A failed/empty reading preserves baseline.
-A cycle changes on a saved deadline crossing, a deadline extension of at least 30 minutes or a
-usage drop of at least ten percentage points. Small deadline jitter preserves the original anchor;
-a nearby future deadline prevents a false crossing. Each crossing is consumed once. Reset alerts
-are eligible only during the observation discovering a cycle, and require the previous cycle to
-have reached 100%, even if limit notifications were disabled then. Missed reset alerts are not
-held for a later tick or settings change.
+For each healthy Claude or Codex account, the evaluator takes the first unscoped session and
+week windows, including recorded readings. Missing or failed readings preserve the baseline.
+Warnings and limits can fire on first observation. Each device tracks the highest consumed
+threshold per account and window. A jump sends only the highest crossed threshold, consuming
+everything below it. At 100% only a limit can fire. Disabled events do not advance the level.
+
+A new cycle starts on crossing the saved deadline or extending it by at least 30 minutes.
+Small deadline jitter preserves the original anchor and a nearby future deadline prevents a false
+crossing. A drop of 50 points also counts, or ten points if either reading lacks a deadline.
+This avoids repeated alerts when statusline and API readings alternate. Once the cycle advances,
+each consumed threshold re-arms only at least five points below it (95% for the limit).
+Reset alerts are per account, only on discovery, and require the previous cycle to have reached
+100% even if limit delivery was disabled. Missed resets are never queued.
+
+With `all_accounts_only`, another account of the same provider is spare only if healthy with
+both session and week known and strictly below the threshold. Either exhausted window prevents
+failover. A spare suppresses the event and consumes its mark immediately. With multiple accounts,
+the last crossing uses group wording and the earliest future reset across the group. Simultaneous
+crossings at the same threshold share a delivery. Single accounts keep individual wording.
+
+## Dispatcher chat
+
+The server follows session changes for a single configured or detected dispatcher. Missing or
+ambiguous dispatchers never notify. First observation of each pane after startup silently sets
+a baseline. Idle, done and blocked start a five-second timer. Further session changes keep
+the original deadline while the same dispatcher remains at rest. A dispatcher change,
+disappearance or return to work cancels pending delivery.
+At expiry the dispatcher and status are checked again. Only the latest assistant turn is eligible,
+so a user message or empty conversation cannot trigger an alert. The server saves the turn revision
+before sending, retaining up to 16 panes in `apns-chat-state.json` without transcript text.
+
+Chat uses collapse ID `chat:dispatcher`, default sound, thread ID `dispatcher-chat` and category
+`DISPATCHER_CHAT` or `DISPATCHER_APPROVAL`. Custom fields are `kind: chat`, `route: chat`,
+`url: ovisremote://chat` and `pane_id`. Approval pushes include `approval: {pane_id, revision}`
+for `POST /api/pane/approval`. The client adds decision, request ID and locale. Preview shows
+the first non-empty line or the approval request, truncated after 80 characters with an ellipsis.
+Disable `chat_preview` to send generic text and omit all reply and approval text from the payload.
+
+## Persistence and transport
 
 Older provider-wide cycle records are dropped on load because they cannot be attributed to an account.
-Delivery marks are per token; cycle baseline and successful deliveries persist in
-`apns-usage-state.json`. Registrations live in `apns-devices.json`. Both use atomic private writes
+Version 2 of `apns-usage-state.json` migrates prior limits to 100 and warnings to the saved
+usage rounded down and capped at 99, retaining the cycle. Baselines and suppressed marks persist
+before delivery, successful marks after acceptance. Account keys use the first 16 hexadecimal
+digits of SHA-256. Registrations live in `apns-devices.json`. All files use atomic private writes
 (0600 on POSIX). Malformed or untrusted private state fails closed rather than silently losing
 registrations or delivery history. The delivery state uses token hashes, with no account names.
 
@@ -147,9 +192,10 @@ undelivered: a later tick may retry while its warning/limit condition still hold
 is limited to its discovery evaluation. APNs 410 `Unregistered` and 400 `BadDeviceToken` or
 `DeviceTokenNotForTopic` remove the registration. A failed request never logs its raw error.
 
-The alert payload has a default sound, `thread-id: usage`, and custom `route: dashboard`,
-`kind: usage`, `provider`, `window`, and `event` fields. Its collapse ID is
-`usage:<provider>:<window>:<event>`. English/Japanese text matches OvisKit, using the server's local
+The usage alert payload has a default sound, `thread-id: usage`, and custom `route: dashboard`,
+`kind: usage`, `provider`, `window`, `event`, and `scope` (`account` or `all_accounts`) fields.
+Warnings include numeric `threshold`. The collapse ID is `usage:<provider>:<window>:<event>[:<threshold>]`,
+with the suffix only for warnings. English/Japanese text matches OvisKit, using the server's local
 timezone for reset-credit expiry dates. No account name is sent. A test event has `kind: test`.
 APNs acceptance is the delivery boundary, not proof the phone displayed the alert. A crash between
 APNs acceptance and saving the successful mark can deliver again; collapse IDs help coalesce it.

@@ -29,13 +29,17 @@ it("exposes additive authenticated APNs routes, validates registration, and refu
   const auth = { ...guard, authorization: "Bearer fictional-apns-owner" };
   const call = (path: string, method = "GET", value?: unknown, headers: Record<string, string> = auth) => fetch(`${base}/api/apns/${path}`, { method, headers, ...(value === undefined ? {} : { body: JSON.stringify(value) }) });
   try {
-    for (const [path, method, value] of [["status", "GET", undefined], ["devices", "POST", body], ["devices", "DELETE", { token }], ["test", "POST", { token }]] as const) {
+    for (const [path, method, value] of [["status", "GET", undefined], ["settings", "PATCH", { token, settings: {} }], ["devices", "POST", body], ["devices", "DELETE", { token }], ["test", "POST", { token }]] as const) {
       expect((await call(path, method, value, guard)).status).toBe(401);
       if (method !== "GET") expect((await call(path, method, value, { ...guard, cookie: `${DEVICE_COOKIE}=${watch.token}` })).status).toBe(403);
     }
     expect((await call("devices", "POST", body, { ...auth, origin: "https://foreign.invalid" })).status).toBe(403);
     expect(await (await call("status")).json()).toMatchObject({ configured: true, topic: f.config.topic, registered: false, devices: 0 });
     expect((await call("test", "POST", { token })).status).toBe(404);
+    const settingsPath = `settings?token=${token}`;
+    const patch = (settings: unknown) => call("settings", "PATCH", { token, settings });
+    expect((await call(settingsPath)).status).toBe(404);
+    expect((await patch({})).status).toBe(404);
     for (const invalid of [{ ...body, token: "bad" }, { ...body, environment: "development" }, { ...body, bundle_id: "wrong.bundle" }, { ...body, settings: { warning_percent: 100 } }, { ...body, settings: { enabled: "yes" } }, { ...body, settings: null }]) expect((await call("devices", "POST", invalid)).status).toBe(400);
     expect((await fetch(`${base}/api/apns/devices`, { method: "POST", headers: auth, body: "{" })).status).toBe(400);
     expect((await call("devices", "POST", body)).status).toBe(200);
@@ -43,6 +47,17 @@ it("exposes additive authenticated APNs routes, validates registration, and refu
     expect((await call("status?token=bad")).status).toBe(400);
     const other = { ...guard, cookie: `${DEVICE_COOKIE}=${paired.token}` };
     expect(await (await call(`status?token=${token}`, "GET", undefined, other)).json()).toMatchObject({ registered: false, devices: 0 });
+    expect((await call(settingsPath, "GET", undefined, other)).status).toBe(403);
+    expect((await call("settings", "PATCH", { token, settings: {} }, other)).status).toBe(403);
+    expect((await call(settingsPath, "GET", undefined, { ...guard, cookie: `${DEVICE_COOKIE}=${watch.token}` })).status).toBe(403);
+    expect(await (await call(settingsPath)).json()).toMatchObject({ settings: { warning_percents: [95] } });
+    expect((await patch({ warning_percents: [] })).status).toBe(400);
+    const extra = { chat_enabled: false, chat_preview: false, all_accounts_only: false };
+    expect(await (await patch({ ...extra, language: "ja", warning_percents: [95, 80] })).json()).toMatchObject({ settings: { warning_percents: [80, 95], warning_percent: 80 } });
+    expect(await (await patch({ enabled: false })).json()).toMatchObject({ settings: { ...extra, language: "ja", enabled: false } });
+    expect(await (await call("devices", "POST", body)).json()).toMatchObject({ settings: { ...extra, language: "en", enabled: true, warning_percents: [80, 95] } });
+    await call("devices", "POST", { ...body, settings: { warning_percent: 90 } });
+    expect(await (await call(`status?token=${token}`)).json()).toMatchObject({ settings: { ...extra, warning_percents: [90] } });
     expect((await call("devices", "POST", body, other)).status).toBe(403);
     expect((await call("devices", "DELETE", { token }, other)).status).toBe(403);
     expect((await call("test", "POST", { token }, other)).status).toBe(403);
@@ -60,7 +75,7 @@ it("exposes additive authenticated APNs routes, validates registration, and refu
     expect((await fetch(`${base}/api/preferences`, { headers: auth })).status).toBe(200);
     const logs = readFileSync(join(f.root, "http-requests.jsonl"), "utf8");
     expect(logs.includes(token)).toBe(false);
-    for (const [method, path] of [["POST", "/api/apns/devices"], ["DELETE", "/api/apns/devices"], ["POST", "/api/apns/test"]]) {
+    for (const [method, path] of [["PATCH", "/api/apns/settings"], ["POST", "/api/apns/devices"], ["DELETE", "/api/apns/devices"], ["POST", "/api/apns/test"]]) {
       expect(dispatchMutationRegistered(method!, path!)).toBe(true);
       expect(accountRouteAction(method!, path!)).toEqual({ action: "push_subscribe" });
     }

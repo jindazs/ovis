@@ -13,14 +13,24 @@ export interface ApnsDevice {
   updated_at: number;
 }
 export const validToken = (token: unknown): token is string => typeof token === "string" && /^[a-fA-F0-9]{64,200}$/.test(token);
-export function parseSettings(value: unknown): ApnsUsageSettings | null {
-  if (value === undefined) value = {};
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+export function parseSettings(value: unknown, stored?: ApnsUsageSettings, patch = false): ApnsUsageSettings | null {
+  if (value === undefined && !patch) value = {};
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const fields = value as Record<string, unknown>;
-  const result = { enabled: true, warning_enabled: true, warning_percent: 90, limit_enabled: true, reset_enabled: false, language: "en", ...fields };
-  if (![result.enabled, result.warning_enabled, result.limit_enabled, result.reset_enabled].every(v => typeof v === "boolean")
-    || !Number.isInteger(result.warning_percent) || result.warning_percent < 50 || result.warning_percent > 99 || !["en", "ja"].includes(result.language)) return null;
-  return { enabled: result.enabled, warning_enabled: result.warning_enabled, warning_percent: result.warning_percent, limit_enabled: result.limit_enabled, reset_enabled: result.reset_enabled, language: result.language as "en" | "ja" };
+  const valid = (n: unknown) => typeof n === "number" && Number.isInteger(n) && n >= 50 && n <= 99;
+  if ("warning_percent" in fields && !valid(fields["warning_percent"])) return null;
+  const levels = "warning_percents" in fields ? fields["warning_percents"]
+    : "warning_percent" in fields ? [fields["warning_percent"]] : stored?.warning_percents ?? [95];
+  if (!Array.isArray(levels) || !levels.length || levels.length > 3 || !levels.every(valid) || new Set(levels).size !== levels.length) return null;
+  const warning_percents = [...levels].sort((a, b) => a - b);
+  const { enabled, warning_enabled, limit_enabled, reset_enabled, language, all_accounts_only, chat_enabled, chat_preview } = {
+    enabled: true, warning_enabled: true, limit_enabled: true, reset_enabled: false, language: "en",
+    all_accounts_only: stored?.all_accounts_only ?? true, chat_enabled: stored?.chat_enabled ?? true, chat_preview: stored?.chat_preview ?? true,
+    ...(patch ? stored : {}), ...fields,
+  };
+  if (![enabled, warning_enabled, limit_enabled, reset_enabled, all_accounts_only, chat_enabled, chat_preview].every(v => typeof v === "boolean")
+    || (language !== "en" && language !== "ja")) return null;
+  return { enabled, warning_enabled, warning_percent: warning_percents[0]!, warning_percents, limit_enabled, reset_enabled, language, all_accounts_only, chat_enabled, chat_preview };
 }
 
 /** Invalid private records fail closed rather than becoming an empty registry. */

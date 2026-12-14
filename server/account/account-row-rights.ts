@@ -80,6 +80,7 @@ const ROUTES: Readonly<Record<string, RowAction>> = {
   "POST /api/alerts/webhook/test": { action: "webhook" },
   "POST /api/apns/devices": { action: "push_subscribe" },
   "DELETE /api/apns/devices": { action: "push_subscribe" },
+  "PATCH /api/apns/settings": { action: "push_subscribe" },
   "POST /api/apns/test": { action: "push_subscribe" },
   "POST /api/push/subscribe": { action: "push_subscribe" },
   "DELETE /api/push/subscribe": { action: "push_subscribe" },
