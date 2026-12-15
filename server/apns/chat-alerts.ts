@@ -7,7 +7,7 @@ import type { ApnsMonitor } from "./monitor.ts";
 
 type Status = string | null | undefined;
 const resting = (status: Status) => ["idle", "done", "blocked"].includes(status ?? "");
-const truncate = (text: string) => {
+export const truncate = (text: string) => {
   const chars = Array.from(text);
   return chars.length > 80 ? chars.slice(0, 80).join("") + "…" : text;
 };

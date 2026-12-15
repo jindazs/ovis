@@ -74,10 +74,16 @@ export class ApnsMonitor {
   }
   /** Rechecked against the authoritative Ovis registry immediately before every delivery. */
   ownerLive: (device: ApnsDevice) => boolean = () => true;
-  async deliverChat(message: (settings: ApnsDevice["settings"]) => ApnsNotification): Promise<void> {
+  deliverChat(message: (settings: ApnsDevice["settings"]) => ApnsNotification) {
+    return this.broadcast("chat_enabled", message);
+  }
+  deliverCard(message: (settings: ApnsDevice["settings"]) => ApnsNotification) {
+    return this.broadcast("card_approval_enabled", message);
+  }
+  private async broadcast(setting: "chat_enabled" | "card_approval_enabled", message: (settings: ApnsDevice["settings"]) => ApnsNotification): Promise<void> {
     for (const row of this.devices.list()) {
       if (!this.send || this.stopped) return;
-      if (row.settings.chat_enabled && this.devices.get(row.token) === row && this.ownerLive(row)) await this.deliver(row, message(row.settings));
+      if (row.settings[setting] && this.devices.get(row.token) === row && this.ownerLive(row)) await this.deliver(row, message(row.settings));
     }
   }
   private async deliver(row: ApnsDevice, message: ApnsNotification): Promise<ApnsDelivery> {

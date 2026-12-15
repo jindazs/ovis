@@ -464,6 +464,7 @@ describe("demo transport", () => {
   const DEMO_404: Record<string, string> = {
     "/api/apns/status": "native APNs capability detection: the browser uses Web Push and never asks for it",
     "/api/apns/devices": "native APNs registration: the browser has no APNs token",
+    "/api/apns/settings": "native APNs settings: the browser uses Web Push instead",
     "/api/apns/test": "native APNs testing: the browser uses Web Push instead",
     "/api/pane/send": "native HTTP clients only; the demo browser sends through WS submit",
     "/api/pane/pending/action": "native HTTP clients only; the demo browser uses WS pending-action",

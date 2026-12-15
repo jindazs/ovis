@@ -50,9 +50,10 @@ it("exposes additive authenticated APNs routes, validates registration, and refu
     expect((await call(settingsPath, "GET", undefined, other)).status).toBe(403);
     expect((await call("settings", "PATCH", { token, settings: {} }, other)).status).toBe(403);
     expect((await call(settingsPath, "GET", undefined, { ...guard, cookie: `${DEVICE_COOKIE}=${watch.token}` })).status).toBe(403);
-    expect(await (await call(settingsPath)).json()).toMatchObject({ settings: { warning_percents: [95] } });
+    expect(await (await call(settingsPath)).json()).toMatchObject({ settings: { card_approval_enabled: true, warning_percents: [95] } });
     expect((await patch({ warning_percents: [] })).status).toBe(400);
-    const extra = { chat_enabled: false, chat_preview: false, all_accounts_only: false };
+    expect((await patch({ card_approval_enabled: 1 })).status).toBe(400);
+    const extra = { card_approval_enabled: false, chat_enabled: false, chat_preview: false, all_accounts_only: false };
     expect(await (await patch({ ...extra, language: "ja", warning_percents: [95, 80] })).json()).toMatchObject({ settings: { warning_percents: [80, 95], warning_percent: 80 } });
     expect(await (await patch({ enabled: false })).json()).toMatchObject({ settings: { ...extra, language: "ja", enabled: false } });
     expect(await (await call("devices", "POST", body)).json()).toMatchObject({ settings: { ...extra, language: "en", enabled: true, warning_percents: [80, 95] } });

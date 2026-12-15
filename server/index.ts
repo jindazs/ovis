@@ -1,3 +1,4 @@
+import { CardAlerts } from "./apns/card-alerts.ts";
 import { ChatAlerts } from "./apns/chat-alerts.ts";
 import { dashboardContext } from "./kanban-dashboard.ts";
 import { approvalConversation } from "./pane-routes.ts";
@@ -7,6 +8,7 @@ import type { ApnsSend } from "./apns/client.ts";
 import type { TailnetPcsOptions } from "./tailnet-pcs.ts";
 import type { SshCandidatesOptions } from "./ssh-candidates.ts";
 import "./adopt-legacy-env.ts";
+import { projectKey, readProjectConfig } from "./kanban-projects.ts";
 import { kanbanDeps, KanbanStore, sweepCards } from "./kanban.ts";
 import { continueCards } from "./kanban-continue.ts";
 import { LAUNCHED_BY_RUST } from "./launcher-channel.ts";
@@ -26,7 +28,7 @@ import { readHerdrProfiles, type HerdrMachineProfile } from "./herdr-profiles.ts
 import { accessSync, chmodSync, constants, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { recordDesktopListener } from "./desktop-listener.ts";
 import { appBuild } from "./app-revision.ts";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { PendingMessage, SessionSnapshot } from "../shared/protocol.ts";
 import { DEFAULT_PORT } from "../shared/protocol.ts";
 import { isLoopbackBind, lanExposed } from "./access.ts";
@@ -712,6 +714,14 @@ export function createServer(
   }, devices, preferences, usage, usageLogin, browserSnapshot, TYPED_SETTLE_MS, KEY_SETTLE_MS, SUBMIT_DEADLINE_MS, SUBMIT_DELAY_MS, DRAFT_CLEAR_WAIT_MS, DRAFT_CLEAR_POLL_MS });
   const { machines, collector, queueFirstMessage, push } = core;
   const kanban = new KanbanStore(stateDir);
+  const cardAlerts = apns.config.configured ? new CardAlerts({
+    stateDir, apns, cards: () => kanban.list(),
+    project(card) {
+      if (!card.repo_root) return null;
+      const root = projectKey(card.repo_root);
+      return Object.entries(readProjectConfig(stateDir).projects).find(([, project]) => projectKey(project.path) === root)?.[0] ?? basename(card.repo_root);
+    },
+  }) : undefined;
   const changeEvents = new ChangeEvents(bootId, { onBoard: (listener) => kanban.onChange(listener), ...core.changeSources }, options.changeEvents);
   const kanbanBoard = kanbanDeps({ queueFirstMessage, sessionChanged: () => core.broadcastAll({ type: "session-changed" }), shellAgents, sessionSnapshot: core.clientSnapshot, usageReport: (refresh) => usage.report(refresh) });
   // a card merged and its branch deleted outside the board closes without the board open, and an agent
@@ -1067,6 +1077,8 @@ export function createServer(
   // take what it tells, its launch is taken up again, so its turns still end and its cards still show (resume)
   approvals.resume();
   const unsubscribeChat = chat && core.changeSources.onSession(() => { void chat.changed(); });
+  const unsubscribeCards = cardAlerts && kanban.onChange(() => cardAlerts.changed());
+  cardAlerts?.changed();
   void chat?.changed();
   apns.changed();
 
@@ -1085,6 +1097,7 @@ export function createServer(
       });
     },
     stop() {
+      unsubscribeCards?.(); cardAlerts?.stop();
       unsubscribeChat?.(); chat?.stop();
       const stoppingApns = apns.stop();
       services.runtimeMove?.stop();

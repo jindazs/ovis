@@ -23,14 +23,15 @@ export function parseSettings(value: unknown, stored?: ApnsUsageSettings, patch 
     : "warning_percent" in fields ? [fields["warning_percent"]] : stored?.warning_percents ?? [95];
   if (!Array.isArray(levels) || !levels.length || levels.length > 3 || !levels.every(valid) || new Set(levels).size !== levels.length) return null;
   const warning_percents = [...levels].sort((a, b) => a - b);
-  const { enabled, warning_enabled, limit_enabled, reset_enabled, language, all_accounts_only, chat_enabled, chat_preview } = {
+  const { enabled, warning_enabled, limit_enabled, reset_enabled, language, all_accounts_only, chat_enabled, card_approval_enabled, chat_preview } = {
     enabled: true, warning_enabled: true, limit_enabled: true, reset_enabled: false, language: "en",
     all_accounts_only: stored?.all_accounts_only ?? true, chat_enabled: stored?.chat_enabled ?? true, chat_preview: stored?.chat_preview ?? true,
+    card_approval_enabled: stored?.card_approval_enabled ?? true,
     ...(patch ? stored : {}), ...fields,
   };
-  if (![enabled, warning_enabled, limit_enabled, reset_enabled, all_accounts_only, chat_enabled, chat_preview].every(v => typeof v === "boolean")
+  if (![enabled, warning_enabled, limit_enabled, reset_enabled, all_accounts_only, chat_enabled, card_approval_enabled, chat_preview].every(v => typeof v === "boolean")
     || (language !== "en" && language !== "ja")) return null;
-  return { enabled, warning_enabled, warning_percent: warning_percents[0]!, warning_percents, limit_enabled, reset_enabled, language, all_accounts_only, chat_enabled, chat_preview };
+  return { enabled, warning_enabled, warning_percent: warning_percents[0]!, warning_percents, limit_enabled, reset_enabled, language, all_accounts_only, chat_enabled, card_approval_enabled, chat_preview };
 }
 
 /** Invalid private records fail closed rather than becoming an empty registry. */

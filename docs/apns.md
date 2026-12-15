@@ -1,6 +1,6 @@
-# Native usage and dispatcher notifications with APNs
+# Native usage, dispatcher and card notifications with APNs
 
-Ovis can monitor Claude and Codex subscription usage and dispatcher replies on the server and send alerts directly to
+Ovis can monitor Claude and Codex subscription usage, dispatcher replies and card approvals on the server and send alerts directly to
 Ovis Remote (`com.jindazs.OvisRemote`). This is separate from Web Push and its relay. Without APNs
 configuration the monitor is off; existing clients and Web Push keep working.
 
@@ -99,6 +99,7 @@ All settings keys are optional; missing keys use these defaults:
   "warning_percents": [95],
   "all_accounts_only": true,
   "chat_enabled": true,
+  "card_approval_enabled": true,
   "chat_preview": true,
   "limit_enabled": true,
   "reset_enabled": false,
@@ -106,12 +107,12 @@ All settings keys are optional; missing keys use these defaults:
 }
 ```
 
-`enabled` controls usage alerts. Chat delivery is independent. Both use `language` (`ja` or `en`).
+`enabled` controls usage alerts. Chat and card approvals have independent switches. All use `language` (`ja` or `en`).
 `warning_percents` takes one to three distinct integers from 50 through 99. The server sorts them
 and returns their minimum as `warning_percent` for older readers. Supplying only that legacy field
 sets a single warning, including when loading a saved 90% registration. A fresh registration
 defaults to 95% to warn near exhaustion. POST replaces legacy fields with supplied values or
-defaults, preserving omitted new fields (the array and the three new switches) on re-registration.
+defaults, preserving omitted new fields (the array and the four new switches) on re-registration.
 
 Status includes effective settings only for a specified token owned by the caller. Settings reads
 and patches require the same access as registration. They return 403 `owner_only` without owner
@@ -125,8 +126,8 @@ when disabled and 429 `rate_limited` within ten seconds of the previous test for
 An unregistered token receives 404; another owner's record receives 403. Delivery failures are
 returned as `delivered: false` with an HTTP status from APNs when available, without raw APNs text.
 
-Check the `features` array of `GET /api/health` for `apns_usage_alerts`, `usage_alert_settings`
-and `chat_push`. These advertise support even when delivery is disabled. Check configuration
+Check the `features` array of `GET /api/health` for `apns_usage_alerts`, `usage_alert_settings`,
+`chat_push` and `card_approval_push`. These advertise support even when delivery is disabled. Check configuration
 and registration separately via status. Older servers may return 404 for unsupported routes.
 
 ## Monitoring and delivery
@@ -173,6 +174,21 @@ Chat uses collapse ID `chat:dispatcher`, default sound, thread ID `dispatcher-ch
 for `POST /api/pane/approval`. The client adds decision, request ID and locale. Preview shows
 the first non-empty line or the approval request, truncated after 80 characters with an ellipsis.
 Disable `chat_preview` to send generic text and omit all reply and approval text from the payload.
+
+## Card approvals
+
+At startup and after board changes the server waits two seconds, then checks the latest cards.
+Further changes keep the same deadline. A card must still be awaiting approval with no decision
+for its current revision. Decisions and cancellations send nothing. The first check without
+`apns-card-state.json` silently records pending requests. Later checks save new revisions before
+delivery, keeping up to 200 card IDs and revisions across restarts and pruning removed cards.
+
+Each device with `card_approval_enabled` gets one alert per pending revision. The collapse ID is
+`card-approval:<id>:<revision>`, thread ID `card-approval-<id>`, category `CARD_APPROVAL` and sound
+`default`. Custom fields are `kind: card_approval`, `route: dashboard`, string `card_id` and integer
+`approval_revision`. Preview shows the project when known and the first non-empty prompt line
+or short card title, truncated after 80 characters with an ellipsis. Disable `chat_preview`
+to send generic text without the project, prompt or title.
 
 ## Persistence and transport
 

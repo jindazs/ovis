@@ -6,6 +6,7 @@ export interface ApnsUsageSettings {
   warning_percent: number;
   warning_percents: number[];
   all_accounts_only: boolean;
+  card_approval_enabled: boolean;
   chat_enabled: boolean;
   chat_preview: boolean;
   limit_enabled: boolean;
