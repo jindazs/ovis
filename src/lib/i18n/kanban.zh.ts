@@ -3,6 +3,14 @@
  * Register and fixed terms follow ../i18n.zh.ts; a key another feature also uses goes there.
  */
 export const KANBAN_ZH: Record<string, string> = {
+  "{count} notices": "{count} 条通知",
+  "{count} tool runs": "{count} 次工具运行",
+  "{count} shell commands": "{count} 条 Shell 命令",
+  "Conversation summarized": "对话已总结",
+  "Waiting for background work": "正在等待后台任务",
+  "Assistant activity": "助手活动",
+  "Conversation notice": "对话通知",
+
   "Approval sent": "已发送批准",
   "Hold sent": "已发送暂缓",
   "{count} messages waiting to send": "{count} 条消息等待发送",

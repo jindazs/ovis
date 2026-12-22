@@ -19,7 +19,7 @@ afterEach(async () => {
     restoreResize = false;
   }
 });
-async function setup(withObserver = true, initiallyShown = true) {
+async function setup(withObserver = true, initiallyShown = true, initial = conversation("First")) {
   page = openPage();
   const currentPage = page;
   resizeDescriptor = Object.getOwnPropertyDescriptor(globalThis, "ResizeObserver");
@@ -43,7 +43,7 @@ async function setup(withObserver = true, initiallyShown = true) {
   let frameId = 0;
   spyOn(page.window, "requestAnimationFrame").mockImplementation((callback) => { const id = ++frameId as unknown as Frame; frames.set(id, callback); return id; });
   spyOn(page.window, "cancelAnimationFrame").mockImplementation((id) => { frames.delete(id); });
-  const read = spyOn(api, "fetchPaneConversation").mockResolvedValue(conversation("First"));
+  const read = spyOn(api, "fetchPaneConversation").mockResolvedValue(initial);
   spyOn(api, "fetchPanePending").mockResolvedValue(null);
   const handlers = new Set<(message: ServerMessage) => void>();
   const socket: HomeSocket = {
@@ -71,7 +71,7 @@ async function setup(withObserver = true, initiallyShown = true) {
     height: (value: number) => { height = value; }, viewport: (value: number) => { viewport = value; },
     scroll: async (value: number) => { log.scrollTop = value; await dispatch(log, "scroll"); },
     dispatch, frames: async () => act(async () => { const pending = [...frames.values()]; frames.clear(); for (const callback of pending) callback(0); }),
-    async turn() { read.mockResolvedValue(conversation("Next")); await act(async () => { for (const handler of handlers) handler({ type: "conversation-changed", pane_id: "fake-scroll:p1", signature: "next" }); }); },
+    async turn(next = conversation("Next")) { read.mockResolvedValue(next); await act(async () => { for (const handler of handlers) handler({ type: "conversation-changed", pane_id: "fake-scroll:p1", signature: "next" }); }); },
   };
 }
 const conversation = (text: string): ConversationResponse => ({ source: "claude-transcript", turns: [{ role: "assistant", ts: text, parts: [{ kind: "text", text }] }] });
@@ -162,5 +162,45 @@ describe("Home chat scroll following", () => {
     expect(view.log.scrollTop).toBe(1500);
     await view.scroll(100); view.height(1900); await view.dispatch(image, "load");
     expect(view.log.scrollTop).toBe(100);
+  });
+});
+
+describe("Home chat transcript", () => {
+  it("folds activity without empty bubbles, expands summaries, and keeps groups open on append", async () => {
+    const initial: ConversationResponse = { source: "claude-transcript", turns: [
+      { role: "user", ts: null, parts: [{ kind: "notice", source: "runtime", text: "Ready" }] },
+      { role: "user", ts: null, parts: [] },
+      { role: "user", ts: null, parts: [{ kind: "compact", text: "summary" }] },
+      { role: "assistant", ts: null, parts: ["Read", "Bash"].map((name) => ({ kind: "tool", name, summary: "", input: "", output: "" })) },
+      { role: "user", ts: null, parts: [{ kind: "shell", command: "pwd" }] },
+    ] };
+    const view = await setup(true, true, initial);
+    expect(view.page.container.querySelectorAll(".home-turn")).toHaveLength(0);
+    const details = view.page.one<HTMLDetailsElement>(".home-activity");
+    expect(details.open).toBe(false);
+    expect(details.querySelector("summary")!.textContent).toBe("3 notices · 2 tool runs · 1 shell commands");
+    await act(async () => { view.page.one<HTMLElement>(".home-activity summary").click(); });
+    expect(details.open).toBe(true);
+    expect(details.textContent).toContain("runtime · Ready");
+    expect(details.textContent).toContain("Conversation summarized");
+    expect(details.textContent).toContain("Read, Bash");
+    expect(details.textContent).toContain("$ pwd");
+    await view.turn({ ...initial, turns: [...initial.turns, { role: "user", ts: null, parts: [] }] });
+    expect(view.page.one(".home-activity")).toBe(details);
+    expect(details.open).toBe(true);
+  });
+  it("shows image-only user turns and text together with images", async () => {
+    const view = await setup(true, true, { source: "claude-transcript", turns: [
+      { role: "user", ts: null, parts: [{ kind: "image", media_type: "image/png", ref: "fixture-image" }] },
+      { role: "user", ts: null, parts: [{ kind: "text", text: "Look here" }, { kind: "image", media_type: "image/jpeg", ref: "fixture-second" }] },
+      { role: "assistant", ts: null, parts: [{ kind: "text", text: "ok" }] },
+    ] });
+    expect(view.page.container.querySelectorAll(".home-turn")).toHaveLength(3);
+    const images = view.page.container.querySelectorAll<HTMLImageElement>(".home-turn img");
+    expect(images).toHaveLength(2);
+    expect(images[0]!.getAttribute("src")).toBe("/api/pane/conversation/image?pane_id=fake-scroll%3Ap1&ref=fixture-image");
+    expect(images[0]!.alt).toBe("Attached image");
+    expect(view.page.container.querySelectorAll(".home-turn")[1]!.textContent).toContain("Look here");
+    expect(view.page.container.querySelector(".home-activity")).toBeNull();
   });
 });

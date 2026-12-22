@@ -4,7 +4,10 @@ import type { DispatcherInfo } from "../../shared/kanban.ts";
 import { MAX_COMPOSER_CHARS } from "../lib/compose.ts";
 import type { useHomeChat } from "../lib/useHomeChat.ts";
 import { isHomeImage } from "../lib/homeAttachments.ts";
-import { turnText } from "../lib/home.ts";
+import { homeTranscriptItems, turnText, type ActivityEntry } from "../lib/home.ts";
+import { ExternalLink } from "../lib/externalLink.ts";
+import { userMessageImages } from "../lib/chatImages.ts";
+import { useMachineId } from "../lib/machineContext.tsx";
 import { knownStatus, STATUS_WORD } from "../lib/status.ts";
 import { useT } from "../lib/i18n.ts";
 import { PendingMessages } from "./PendingMessages.tsx";
@@ -16,6 +19,7 @@ export interface HomeChatProps {
 }
 export function HomeChat({ shown, dispatcher, paneId, chat, inputRef, onChoose }: HomeChatProps) {
   const t = useT();
+  const machineId = useMachineId();
   const files = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
   const transcript = useRef<HTMLDivElement>(null);
@@ -79,7 +83,18 @@ export function HomeChat({ shown, dispatcher, paneId, chat, inputRef, onChoose }
         setAway(!follows.current);
       }} role="log" aria-label={t("Dispatcher conversation")}>
         <div ref={content}>
-          {chat.turns.map((turn, index) => <article key={`${index}:${turn.ts}`} className={`home-turn is-${turn.role}`}><span className="home-turn-role">{turn.role === "user" ? t("You") : t("Dispatcher")}</span><Markdown>{turnText(turn)}</Markdown></article>)}
+          {homeTranscriptItems(chat.turns).map((item) => {
+            if (item.kind === "activity") {
+              const count = (kind: ActivityEntry["kind"]) => item.entries.filter((entry) => entry.kind === kind).reduce((sum, entry) => sum + entry.count, 0);
+              const notices = count("notice"), tools = count("tools"), shells = count("shell");
+              const label = [notices ? t("{count} notices", { count: notices }) : null, tools ? t("{count} tool runs", { count: tools }) : null, shells ? t("{count} shell commands", { count: shells }) : null].filter(Boolean).join(" · ");
+              return <details key={item.key} className="home-activity"><summary>{label}</summary><ul>{item.entries.map((entry, index) => <li key={index}>{entry.fallback === "compact" ? t("Conversation summarized") : entry.fallback === "waiting" ? t("Waiting for background work") : entry.summary || (entry.kind === "tools" ? t("Assistant activity") : t("Conversation notice"))}</li>)}</ul></details>;
+            }
+            const { turn, index } = item;
+            const text = turnText(turn);
+            const images = turn.role === "user" && paneId ? userMessageImages(machineId, paneId, turn.parts, text, t).images : [];
+            return <article key={`${index}:${turn.ts}`} className={`home-turn is-${turn.role}`}><span className="home-turn-role">{turn.role === "user" ? t("You") : t("Dispatcher")}</span>{text.trim() && <Markdown>{text}</Markdown>}{images.length > 0 && <div className="home-message-images">{images.map((image, imageIndex) => <ExternalLink key={`${imageIndex}:${image.src}`} href={image.src} kind="ovis"><img src={image.src} alt={image.name} loading="lazy" /></ExternalLink>)}</div>}</article>;
+          })}
           {chat.pending.length > 0 && <PendingMessages messages={chat.pending} readOnlyIds={chat.readOnlyIds}
             active={shown} focusRoot=".home-chat" connected={chat.connected} blocked={!chat.ready || chat.sending}
             unsaved={chat.queueUnsaved} isBusy={chat.pendingBusy}

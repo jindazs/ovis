@@ -91,3 +91,10 @@
   line-height: var(--lh-tight);
   font-variant-numeric: tabular-nums;
 }
+
+.home-activity { margin: var(--space-2) 0; padding: var(--space-1) var(--space-2); color: var(--text-dim); font-size: var(--fs-xs); }
+.home-activity summary { cursor: pointer; }
+.home-activity ul { margin: var(--space-2) 0; padding-left: var(--space-4); }
+.home-activity li { white-space: pre-wrap; }
+.home-message-images { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-2); }
+.home-message-images img { display: block; max-width: 100%; width: 120px; max-height: 120px; object-fit: contain; border-radius: var(--radius-sm); }

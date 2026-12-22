@@ -3,6 +3,14 @@
  * Register and fixed terms follow ../i18n.ja.ts; a key another feature also uses goes there.
  */
 export const KANBAN_JA: Record<string, string> = {
+  "{count} notices": "通知 {count}件",
+  "{count} tool runs": "ツール実行 {count}件",
+  "{count} shell commands": "シェル実行 {count}件",
+  "Conversation summarized": "会話を要約しました",
+  "Waiting for background work": "バックグラウンド処理を待機中",
+  "Assistant activity": "アシスタントの処理",
+  "Conversation notice": "会話の通知",
+
   "Approval sent": "承認を送信しました",
   "Hold sent": "保留を送信しました",
   "{count} messages waiting to send": "送信待ち {count} 件",

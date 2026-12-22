@@ -3,6 +3,14 @@
  * Register and fixed terms follow ../i18n.ko.ts; a key another feature also uses goes there.
  */
 export const KANBAN_KO: Record<string, string> = {
+  "{count} notices": "알림 {count}개",
+  "{count} tool runs": "도구 실행 {count}회",
+  "{count} shell commands": "셸 명령 {count}개",
+  "Conversation summarized": "대화가 요약되었습니다",
+  "Waiting for background work": "백그라운드 작업 대기 중",
+  "Assistant activity": "어시스턴트 활동",
+  "Conversation notice": "대화 알림",
+
   "Approval sent": "승인을 보냈습니다",
   "Hold sent": "보류를 보냈습니다",
   "{count} messages waiting to send": "전송 대기 중인 메시지 {count}개",

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { parkingTitle, type DispatcherInfo, type KanbanDashboard, type KanbanDashboardEntry, type KanbanProjectStatus } from "../../shared/kanban.ts";
-import type { ConversationTurn } from "../../shared/protocol.ts";
-import { assistantRevision, buildHomeRows, chosenDispatcher, clampSplit, homeLayout, homeMark, HOME_IDLE_FOLD_MS, isHomeIdle, sortHomeRows, startsAtHome } from "./home.ts";
+import type { ConversationPart, ConversationTurn } from "../../shared/protocol.ts";
+import { assistantRevision, buildHomeRows, chosenDispatcher, clampSplit, homeTranscriptItems, homeLayout, homeMark, HOME_IDLE_FOLD_MS, isHomeIdle, sortHomeRows, startsAtHome } from "./home.ts";
 const entry = (state: KanbanDashboardEntry["state"], awaiting = false, column: KanbanDashboardEntry["card"]["column"] = "active"): KanbanDashboardEntry => ({ state, updated_at: 0, card: { id: state, title: state, column, awaiting_approval: awaiting } } as KanbanDashboardEntry);
 const turn = (text: string, role: "assistant" | "user" = "assistant"): ConversationTurn => ({ role, ts: null, parts: [{ kind: "text", text }] });
 const project = (name: string, ids: string[]): KanbanProjectStatus => ({ name, key: name, card_ids: ids, request: null, recent_closed: [] } as unknown as KanbanProjectStatus);
@@ -131,5 +131,53 @@ describe("Home dispatcher and approval", () => {
     expect(assistantRevision([])).toBe("");
     expect(assistantRevision([turn("a")])).not.toBe(assistantRevision([turn("ab")]));
     expect(assistantRevision([turn("a")])).toBe(assistantRevision([turn("a"), turn("user", "user")]));
+  });
+});
+
+describe("Home transcript items", () => {
+  const user = (...parts: ConversationPart[]): ConversationTurn => ({ role: "user", ts: "fixture", parts });
+  const image: ConversationPart = { kind: "image", media_type: "image/jpeg", ref: "fixture-image" };
+  const tool: ConversationPart = { kind: "tool", name: "Read", summary: "", input: "", output: "" };
+  it("folds every non-message user case with short summaries", () => {
+    const items = homeTranscriptItems([
+      user({ kind: "task_result", tasks: [{ id: "task", title: "Check app", agent: null, model: null, status: "completed", duration_ms: null, turns: null, tool_calls: null, tokens: null, result: "done" }] }),
+      user({ kind: "notice", source: "runtime", text: "First line\nSecond line" }),
+      user({ kind: "compact", text: "Summary" }), user(), user({ kind: "text", text: "  " }),
+      user({ kind: "text", text: "<system-reminder>Internal</system-reminder>" }),
+      user({ kind: "text", text: " <system-reminder>First</system-reminder>\n<task-notification>Second</task-notification> " }),
+      user({ kind: "goal_wait", due_at: "later", waiting_on: { tasks: 1, monitors: 0, terminals: 0, dags: 0, cells: 0 } }),
+    ]);
+    expect(items).toHaveLength(1);
+    const item = items[0]!;
+    if (item.kind !== "activity") throw new Error("Expected activity");
+    expect(item.entries).toHaveLength(8);
+    expect(item.entries.every((entry) => entry.kind === "notice")).toBe(true);
+    expect(item.entries[0]!.summary).toBe("Check app · completed");
+    expect(item.entries[1]!.summary).toBe("runtime · First line");
+    expect(item.entries[2]!.fallback).toBe("compact");
+    expect(item.entries[7]!.fallback).toBe("waiting");
+    const long = homeTranscriptItems([user({ kind: "notice", text: "x".repeat(500) })])[0]!;
+    expect(long.kind === "activity" && long.entries[0]!.summary.length).toBe(158);
+  });
+  it("preserves short replies, paste paths, inline tags, incomplete wrappers and user images", () => {
+    const turns = ["ok", "1", "@.ovis/paste-fixture.jpg", "Mention <system-reminder> inline", "<system-reminder>unclosed", "<a>mismatched</b>", "<a>notice</a> real words"].map((text) => user({ kind: "text", text }));
+    turns.push(user(image), user(image, { kind: "text", text: "Look here" }), user(image, { kind: "text", text: "<system-reminder>image</system-reminder>" }));
+    const items = homeTranscriptItems(turns);
+    expect(items.map((item) => item.kind)).toEqual(turns.map(() => "message"));
+    expect(items.map((item) => item.kind === "message" && item.turn)).toEqual(turns);
+  });
+  it("groups assistant tool/thinking/skill/empty turns and shell commands across adjacent activity", () => {
+    const assistant = (...parts: ConversationPart[]): ConversationTurn => ({ role: "assistant", ts: null, parts });
+    const turns = [assistant(tool, { ...tool, name: "Bash" }, { kind: "thinking", text: "Thinking" }), assistant({ kind: "thinking", text: "Thinking" }), assistant({ kind: "skill", skill: { name: "Review", evidence: "invocation", status: "requested" } }), assistant(), user({ kind: "shell", command: "pwd" })];
+    const items = homeTranscriptItems(turns);
+    expect(items).toHaveLength(1);
+    const group = items[0]!;
+    if (group.kind !== "activity") throw new Error("Expected activity");
+    expect(group.entries.map((entry) => entry.kind)).toEqual(["tools", "tools", "tools", "tools", "shell"]);
+    expect(group.entries[0]).toEqual({ kind: "tools", summary: "Read, Bash", count: 2 });
+    expect(group.entries[4]!.summary).toBe("$ pwd");
+    expect(homeTranscriptItems([...turns, assistant(tool)])[0]).toMatchObject({ key: group.key });
+    expect(homeTranscriptItems([...turns, turn("ok", "user"), assistant(tool)]).map((item) => item.kind)).toEqual(["activity", "message", "activity"]);
+    expect(homeTranscriptItems([])).toEqual([]);
   });
 });

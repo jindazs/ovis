@@ -44,6 +44,49 @@ export function buildHomeRows(dashboard: KanbanDashboard, now = dashboard.genera
       updated_at: Math.max(project.last_activity_at ?? 0, project.request?.updated_at ?? 0, ...(project.recent_closed ?? []).map((card) => card.closed_at), ...cards.map(({ entry }) => entry.updated_at)) };
   }));
 }
+export interface ActivityEntry {
+  kind: "notice" | "tools" | "shell";
+  summary: string;
+  count: number;
+  fallback?: "compact" | "waiting";
+}
+export type HomeTranscriptItem = { kind: "message"; turn: ConversationTurn; index: number }
+  | { kind: "activity"; entries: ActivityEntry[]; key: string };
+const activityLine = (text: string): string => {
+  const line = text.trim().split(/\r?\n/, 1)[0] ?? "";
+  return line.length > 160 ? `${line.slice(0, 157)}…` : line;
+};
+/** Only whole wrapper blocks are runtime notices; an inline mention remains a message. */
+const wrapperOnly = (text: string): boolean => text !== "" && text.replace(/<([a-z-]+)>[\s\S]*?<\/\1>/g, "").trim() === "";
+export function homeTranscriptItems(turns: readonly ConversationTurn[]): HomeTranscriptItem[] {
+  const items: HomeTranscriptItem[] = [];
+  turns.forEach((turn, index) => {
+    const text = turnText(turn).trim();
+    const image = turn.role === "user" && turn.parts.some((part) => part.kind === "image");
+    if (image || (text !== "" && (turn.role !== "user" || !wrapperOnly(text)))) {
+      items.push({ kind: "message", turn, index });
+      return;
+    }
+    const entries: ActivityEntry[] = [];
+    if (turn.role === "assistant") {
+      const names = turn.parts.flatMap((part) => part.kind === "tool" ? [part.name] : part.kind === "skill" ? [part.skill.name] : []);
+      entries.push({ kind: "tools", summary: names.join(", "), count: Math.max(1, turn.parts.filter((part) => part.kind === "tool").length) });
+    } else {
+      for (const part of turn.parts) {
+        if (part.kind === "shell") entries.push({ kind: "shell", summary: `$ ${part.command}`, count: 1 });
+        if (part.kind === "task_result") for (const task of part.tasks) entries.push({ kind: "notice", summary: `${activityLine(task.title)} · ${task.status}`, count: 1 });
+        if (part.kind === "notice") entries.push({ kind: "notice", summary: [part.source, activityLine(part.text)].filter(Boolean).join(" · "), count: 1 });
+        if (part.kind === "compact") entries.push({ kind: "notice", summary: "", fallback: "compact", count: 1 });
+        if (part.kind === "goal_wait") entries.push({ kind: "notice", summary: "", fallback: "waiting", count: 1 });
+      }
+      if (entries.length === 0) entries.push({ kind: "notice", summary: activityLine(text), count: 1 });
+    }
+    const last = items.at(-1);
+    if (last?.kind === "activity") last.entries.push(...entries);
+    else items.push({ kind: "activity", entries, key: `${index}:${turn.ts ?? ""}` });
+  });
+  return items;
+}
 export function assistantRevision(turns: readonly ConversationTurn[]): string {
   let index = turns.length - 1;
   while (index >= 0 && turns[index]!.role !== "assistant") index--;
