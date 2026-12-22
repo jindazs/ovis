@@ -166,6 +166,22 @@ describe("Home transcript items", () => {
     expect(items.map((item) => item.kind)).toEqual(turns.map(() => "message"));
     expect(items.map((item) => item.kind === "message" && item.turn)).toEqual(turns);
   });
+  it("keeps ordinary HTML messages and folds only known harness wrappers", () => {
+    for (const text of ["<div>foo</div>", "<b>重要</b>", "<a>notice</a>", '<div><system-reminder>notice</system-reminder></div>', '<task-notification id="task">notice</task-notification> real words', '<omo->notice</omo->']) {
+      expect(homeTranscriptItems([user({ kind: "text", text })])[0]!.kind).toBe("message");
+    }
+    const tags = [
+      "system-reminder", "task-notification", "local-command-stdout", "local-command-stderr", "local-command-caveat",
+      "command-name", "command-message", "command-args", "user-prompt-submit-hook", "bash-input", "bash-stdout", "bash-stderr",
+      "recalled-memory", "memory_notice", "goal_stall_check", "system-interrupt", "environment_context",
+      "ultrawork-mode", "kibitzer-wake", "kibitzer-seed", "kibitzer-reseed", "peer_message", "omo-task-123",
+    ];
+    const wrappers = tags.map((tag) => `<${tag}>notice</${tag}>`);
+    wrappers.push('<task-notification id="task-123">notice</task-notification>');
+    for (const text of [...wrappers, wrappers.join("\n ")]) {
+      expect(homeTranscriptItems([user({ kind: "text", text })])[0]!.kind).toBe("activity");
+    }
+  });
   it("groups assistant tool/thinking/skill/empty turns and shell commands across adjacent activity", () => {
     const assistant = (...parts: ConversationPart[]): ConversationTurn => ({ role: "assistant", ts: null, parts });
     const turns = [assistant(tool, { ...tool, name: "Bash" }, { kind: "thinking", text: "Thinking" }), assistant({ kind: "thinking", text: "Thinking" }), assistant({ kind: "skill", skill: { name: "Review", evidence: "invocation", status: "requested" } }), assistant(), user({ kind: "shell", command: "pwd" })];

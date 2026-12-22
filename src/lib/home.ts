@@ -56,8 +56,24 @@ const activityLine = (text: string): string => {
   const line = text.trim().split(/\r?\n/, 1)[0] ?? "";
   return line.length > 160 ? `${line.slice(0, 157)}…` : line;
 };
-/** Only whole wrapper blocks are runtime notices; an inline mention remains a message. */
-const wrapperOnly = (text: string): boolean => text !== "" && text.replace(/<([a-z-]+)>[\s\S]*?<\/\1>/g, "").trim() === "";
+// Includes SENPI_WRAPPERS from server/claude-transcript.ts without importing server code.
+const HOME_HARNESS_WRAPPERS = new Set([
+  "system-reminder", "task-notification", "local-command-stdout", "local-command-stderr", "local-command-caveat",
+  "command-name", "command-message", "command-args", "user-prompt-submit-hook", "bash-input", "bash-stdout", "bash-stderr",
+  "recalled-memory", "memory_notice", "goal_stall_check", "system-interrupt", "environment_context",
+  "ultrawork-mode", "kibitzer-wake", "kibitzer-seed", "kibitzer-reseed", "peer_message",
+]);
+/** Only whole harness wrapper blocks are runtime notices; inline mentions and other tags remain messages. */
+const wrapperOnly = (text: string): boolean => {
+  let rest = text.trim();
+  if (rest === "") return false;
+  while (rest !== "") {
+    const match = /^\s*<([A-Za-z_][\w-]*)(\s[^>]*)?>([\s\S]*?)<\/\1>\s*/.exec(rest);
+    if (!match || (!HOME_HARNESS_WRAPPERS.has(match[1]!) && !/^omo-[a-z0-9-]+$/.test(match[1]!))) return false;
+    rest = rest.slice(match[0].length);
+  }
+  return true;
+};
 export function homeTranscriptItems(turns: readonly ConversationTurn[]): HomeTranscriptItem[] {
   const items: HomeTranscriptItem[] = [];
   turns.forEach((turn, index) => {
