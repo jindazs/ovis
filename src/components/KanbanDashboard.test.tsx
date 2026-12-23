@@ -148,31 +148,32 @@ it("shows Codex and Claude reset counts, none and unknown in both views", () => 
     for (const view of ["work", "projects"]) {
       for (const resets of [undefined, null, { available: 0, credits: [] }, { available: 2, credits: [] }, { available: 2, credits: [{ type: "weekly", title: "Referral", status: "available", expires_at: "2026-12-10T00:00:00.000Z" }] }]) {
         spy.mockReturnValue({ report: { providers: [{ ...account, resets }, { ...account, id: "claude", key: "claude", resets }] }, loading: false, refresh() {} });
-        const html = render([], null, [], view, { showUsage: true });
+        const html = render([], null, [], view, { showUsage: true, usageCount: "used" });
         expect(html).toContain('aria-label="Usage"');
-        expect(html).toContain("Codex · me@example.com");
-        expect(html).toContain("Claude · me@example.com");
+        expect(html).not.toContain(account.account!);
+        expect(html).toContain('aria-label="Codex Account 1"');
+        expect(html).toContain('aria-label="Claude Account 1"');
         expect(html).toContain("Session · 12%");
         if (resets?.available === 0) {
           expect(html).toContain("Reset credits: none");
-          expect(html.match(/Reset credits: none/g)).toHaveLength(2);
+          expect(html.match(/aria-label="Reset credits: none/g)).toHaveLength(2);
         }
         else if (resets?.available === 2) {
           const expiry = resets.credits[0]?.expires_at;
           expect(html).toContain(`Reset credits: 2 available · expires ${expiry ? new Date(expiry).toLocaleString() : "unknown"}`);
-          expect(html.match(/Reset credits: 2 available/g)).toHaveLength(2);
+          expect(html.match(/aria-label="Reset credits: 2 available/g)).toHaveLength(2);
           if (expiry) expect(html).toContain(`Referral · weekly · expires ${new Date(expiry).toLocaleString()}`);
-        } else expect(html.match(/Reset credits: unknown/g)).toHaveLength(2);
+        } else expect(html.match(/aria-label="Reset credits: unknown/g)).toHaveLength(2);
       }
     }
     spy.mockReturnValue({ report: { providers: [account, { ...account, id: "claude", key: "claude" }] }, loading: false, refresh() {} });
     expect(render([], null, [], "projects", { showUsage: false })).not.toContain('aria-label="Usage"');
     expect(render([], null, [], "projects", { showUsage: true, usageHidden: ["codex", "claude"] })).not.toContain('aria-label="Usage"');
     const ordered = render([], null, [], "projects", { showUsage: true, usageOrder: ["claude", "codex"] });
-    expect(ordered.indexOf("Claude ·")).toBeLessThan(ordered.indexOf("Codex ·"));
+    expect(ordered.indexOf('aria-label="Claude Account 1"')).toBeLessThan(ordered.indexOf('aria-label="Codex Account 1"'));
     const hidden = render([], null, [], "projects", { showUsage: true, usageHidden: ["codex"] });
-    expect(hidden).toContain("Claude ·");
-    expect(hidden).not.toContain("Codex ·");
+    expect(hidden).toContain('aria-label="Claude Account 1"');
+    expect(hidden).not.toContain('aria-label="Codex Account 1"');
     spy.mockReturnValue({ report: { providers: [{ ...account, id: "cursor" }] }, loading: false, refresh() {} });
     expect(render([], null, [], "projects", { showUsage: true })).not.toContain('aria-label="Usage"');
   } finally { spy.mockRestore(); }

@@ -179,7 +179,7 @@ describe("an account this PC is signed in to and another tool recorded", () => {
   it("puts the record's numbers in place of a sign-in that is refused, which stays this PC's: its plan, its problem", async () => {
     const own = ownSignIn(recordedBy(() => [record(NOW - 4 * MINUTE)]), () => new UsageHttpError(401, null));
     expect(await listed(own)).toEqual([{
-      id: "claude", key: "claude:acct-1", account: "me@example.com", plan: "max", problem: "expired", checked_at: iso(NOW - 4 * MINUTE),
+      id: "claude", key: "claude:acct-1", slot: { role: "main", index: 0 }, account: "me@example.com", plan: "max", problem: "expired", checked_at: iso(NOW - 4 * MINUTE),
       windows: [{ kind: "session", scope: null, used_percent: 42, resets_at: iso(NOW + 3 * HOUR), starts_at: iso(NOW - 2 * HOUR) }],
       recorded: { by: "omp", stale: false, signed_in: true },
     }]);
