@@ -19,7 +19,7 @@ const SCREEN = readFileSync(join(import.meta.dir, "fixtures", "codex-question-0.
 
 type Message = Record<string, unknown>;
 const cleanups: (() => void)[] = [];
-afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
+afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
 function root(): string {
   // short: a socket's path has at most 104 bytes on macOS
@@ -66,7 +66,7 @@ async function herdr(onInput: (input: string, screen: string) => string = (_, sc
     if (previous === undefined) delete process.env["HERDR_SOCKET"];
     else process.env["HERDR_SOCKET"] = previous;
     for (const socket of sockets) socket.destroy();
-    server.close();
+    return new Promise<void>((resolve) => server.close(() => resolve()));
   });
   return pane;
 }

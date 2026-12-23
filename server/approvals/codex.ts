@@ -1309,10 +1309,10 @@ export class CodexServers {
     let watcher: ReturnType<typeof watch> | undefined;
     try {
       watcher = watch(served.dir, (_event, name) => { if (name === SOCKET_NAME) check(); });
-      watcher.on("error", () => finish(false));
-    } catch {
-      return finish(false);
-    }
+      watcher.on("error", () => watcher?.close());
+    } catch { /* the periodic check also works without a watcher */ }
+    // A socket created while the watch starts can miss its only notification.
+    check();
   }
 
   /**

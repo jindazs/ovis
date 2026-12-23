@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -35,8 +36,8 @@ const MAIN = "01a210a7-62bd-79a2-9c7b-0c09d625d336";
 
 const roots: string[] = [];
 const cleanups: (() => void)[] = [];
-afterEach(() => {
-  for (const cleanup of cleanups.splice(0)) cleanup();
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0)) await cleanup();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
@@ -442,6 +443,17 @@ describe("Ovis on the pane's Codex server", () => {
     codex.send({ method: "thread/status/changed", params: { threadId: id, status: { type: "active", activeFlags: [] } } });
     await codex.next((message) => message["method"] === "thread/resume" && (message["params"] as Message)["threadId"] === id);
   }
+
+  it("connects even when the socket directory cannot be watched", async () => {
+    const unavailable = spyOn(fs, "watch").mockImplementation(() => { throw new Error("watch unavailable"); });
+    try {
+      const { codex } = launched();
+      expect(unavailable).toHaveBeenCalled();
+      await running(codex);
+    } finally {
+      unavailable.mockRestore();
+    }
+  });
 
   it("subscribes to a thread as it runs, again where Codex refused it before its first turn, and to none twice", async () => {
     const { codex } = launched();
