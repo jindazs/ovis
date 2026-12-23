@@ -58,6 +58,26 @@ describe("session context publication and quarantine", () => {
     expect(fs.readdirSync(directory)).toEqual([contextFilename(profile, capture.session_id)]);
   });
 
+  it("restores a relative symlink swapped in just before quarantine", () => {
+    fs.writeFileSync(target(), saved());
+    fs.writeFileSync(join(directory, "user"), "user file");
+    const rename = fs.renameSync;
+    const hook = spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      if (String(from) === target()) {
+        fs.unlinkSync(target());
+        fs.symlinkSync("user", target());
+      }
+      rename(from, to);
+    });
+    try {
+      expect(removeContextFile(target(), profile)).toBe(false);
+    } finally {
+      hook.mockRestore();
+    }
+    expect(fs.readlinkSync(target())).toBe("user");
+    expect(fs.statSync(join(directory, "user")).nlink).toBe(1);
+  });
+
   it("keeps both user entries when restoring quarantine encounters a newcomer", () => {
     fs.writeFileSync(target(), "original user file");
     const rename = fs.renameSync;

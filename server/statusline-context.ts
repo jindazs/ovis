@@ -47,6 +47,7 @@ export function removeContextFile(path: string, profile: string, olderThan = Inf
   const id = contextUUID();
   const quarantine = contextJoin(directory, `.statusline-context-${id}.quarantine`);
   try {
+    if (contextFs.lstatSync(path).isSymbolicLink()) return false;
     contextFs.renameSync(path, quarantine);
   } catch (error) {
     if (error !== null && typeof error === "object" && "code" in error && error.code === "ENOENT") return true;
@@ -61,14 +62,20 @@ export function removeContextFile(path: string, profile: string, olderThan = Inf
     contextFs.unlinkSync(quarantine);
     return true;
   }
+  // A symlink can arrive between lstat and rename. On Darwin link() follows it.
+  const restore = (destination: string) => {
+    if (process.platform === "darwin" && contextFs.lstatSync(quarantine).isSymbolicLink()) {
+      contextFs.symlinkSync(contextFs.readlinkSync(quarantine, { encoding: "buffer" }), destination);
+    } else contextFs.linkSync(quarantine, destination);
+  };
   try {
-    contextFs.linkSync(quarantine, path);
+    restore(path);
   } catch {
     // Includes EEXIST, and directories (which cannot be hard linked). Never replace the original.
     for (let attempt = 0; attempt < 4; attempt++) {
       const recovery = contextJoin(directory, `statusline-context-recovery-${attempt === 0 ? id : contextUUID()}`);
       try {
-        contextFs.linkSync(quarantine, recovery);
+        restore(recovery);
       } catch { continue; }
       contextFs.unlinkSync(quarantine);
       break;
