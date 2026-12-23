@@ -4,6 +4,7 @@ import { copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync,
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
+import { removeEmptyWal } from "./sqlite.test-helpers.ts";
 import type { SessionHistoryAgent, SessionSnapshot } from "../shared/protocol.ts";
 import { HEAD_BYTES, HERMES_CANDIDATES, listSessions, MAX_ENTRIES, MAX_ROWS, MAX_STATS, MAX_WALK, SESSION_HISTORY_AGENTS, TAIL_BYTES } from "./session-history.ts";
 import { handleSessionHistoryRequest, handleSessionResumeRequest, type PaneProcesses, RESUME_BUDGET_S, workspaceFolder } from "./session-history-routes.ts";
@@ -525,6 +526,7 @@ describe("listSessions", () => {
     const setup = new Database(db);
     setup.exec("PRAGMA journal_mode = WAL");
     setup.close();
+    removeEmptyWal(db);
     let writer: Database | undefined;
     let reads = 0;
     try {
@@ -579,6 +581,7 @@ describe("listSessions", () => {
     const setup = new Database(db);
     setup.exec("PRAGMA journal_mode = WAL");
     setup.close();
+    removeEmptyWal(db);
     let reads = 0;
     let afterWriter: string[] | undefined;
     const rows = listSessions("hermes", CWD, {
@@ -593,6 +596,7 @@ describe("listSessions", () => {
         writer.exec("UPDATE messages SET content = 'rewritten prompt' WHERE role = 'user'");
         writer.exec("PRAGMA wal_checkpoint(TRUNCATE)");
         writer.close();
+        removeEmptyWal(db);
         afterWriter = sideFiles(dirname(db));
       },
     });
@@ -608,6 +612,7 @@ describe("listSessions", () => {
     const setup = new Database(db);
     setup.exec("PRAGMA journal_mode = WAL");
     setup.close();
+    removeEmptyWal(db);
     const modes: boolean[] = [];
 
     const rows = listSessions("hermes", CWD, {
@@ -619,6 +624,7 @@ describe("listSessions", () => {
           writer.query("UPDATE messages SET content = ? WHERE role = 'user'").run(`rewritten prompt ${modes.length}`);
           writer.exec("PRAGMA wal_checkpoint(TRUNCATE)");
         } finally { writer.close(); }
+        removeEmptyWal(db);
         const seconds = 1_790_000_000 + modes.length;
         utimesSync(db, seconds, seconds);
       },
@@ -635,6 +641,7 @@ describe("listSessions", () => {
     const setup = new Database(db);
     setup.exec("PRAGMA journal_mode = WAL");
     setup.close();
+    removeEmptyWal(db);
     const before = sideFiles(dirname(db));
     let reads = 0;
     const rows = listSessions("hermes", CWD, {

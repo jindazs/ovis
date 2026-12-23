@@ -4,6 +4,7 @@ import { appendFileSync, chmodSync, readFileSync, mkdirSync, mkdtempSync, readdi
 import { tmpdir } from "node:os";
 import { join, posix, win32 } from "node:path";
 import { Database } from "bun:sqlite";
+import { removeEmptyWal } from "./sqlite.test-helpers.ts";
 import { codexCallFailed, codexLastTurnEnd, codexTurnEnd, codexHistoryTail, CodexStoreChanged, openCodexStore, codexHomeInPsLine, codexRolloutPath, interactiveCodexRollout, processCodexHome, forgetHistoryChains, matchCodexFirstExchange, matchCodexTranscript, matchShortCodexAnswers, parseCodexTranscript, codexPeersIn, resumedThread, rolloutInsideStore, sameDirectory, storedCwdCondition, storedCwds, unansweredCodexQuestions, footedShortTranscript, footedTailTranscript, withoutVerbatimPrefix } from "./codex.ts";
 import type { HerdrPane } from "../shared/protocol.ts";
 import { splitTurn } from "../src/lib/workBlocks.ts";
@@ -1287,6 +1288,7 @@ describe("Codex's store, read whether or not a Codex holds it (#2444)", () => {
     const home = mkdtempSync(join(tmpdir(), "ovis-codex-store-"));
     try {
       made(home).close();
+      removeEmptyWal(join(home, "state_5.sqlite"));
       // as Codex leaves it once no Codex holds it: the store alone, which SQLite may not open read-only when
       // it cannot make the -shm (macOS's SQLite; here a folder it may not write into)
       expect(readdirSync(home)).toEqual(["state_5.sqlite"]);
@@ -1309,6 +1311,7 @@ describe("Codex's store, read whether or not a Codex holds it (#2444)", () => {
     const home = mkdtempSync(join(tmpdir(), "ovis-codex-store-"));
     try {
       made(home).close();
+      removeEmptyWal(join(home, "state_5.sqlite"));
       const opened = openCodexStore(home);
       try {
         expect(opened.db.query("SELECT id FROM threads").all()).toEqual([{ id: "t1" }]);
@@ -1326,6 +1329,7 @@ describe("Codex's store, read whether or not a Codex holds it (#2444)", () => {
     const home = mkdtempSync(join(tmpdir(), "ovis-codex-store-"));
     try {
       made(home).close();
+      removeEmptyWal(join(home, "state_5.sqlite"));
       const opened = openCodexStore(home);
       try {
         expect(opened.db.query("SELECT id FROM threads").all()).toEqual([{ id: "t1" }]);
@@ -1335,6 +1339,7 @@ describe("Codex's store, read whether or not a Codex holds it (#2444)", () => {
         writer.query("INSERT INTO threads VALUES ('t2', ?)").run("x".repeat(64 * 1024));
         writer.exec("PRAGMA wal_checkpoint(TRUNCATE);");
         writer.close();
+        removeEmptyWal(join(home, "state_5.sqlite"));
         expect(readdirSync(home)).toEqual(["state_5.sqlite"]);
         expect(opened.settled).toThrow(CodexStoreChanged);
       } finally { opened.db.close(); }

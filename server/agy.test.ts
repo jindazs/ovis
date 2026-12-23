@@ -644,9 +644,11 @@ it("serves raster images from the session media directory and refuses traversal,
   ];
   fs.writeFileSync(transcript, `${lines.join("\n")}\n`);
 
-  const db = new Database(dbPath);
   try {
-    db.exec("CREATE TABLE steps(idx INTEGER PRIMARY KEY, status INTEGER NOT NULL DEFAULT 3); INSERT INTO steps(idx) VALUES (0), (1);");
+    const db = new Database(dbPath);
+    try {
+      db.exec("CREATE TABLE steps(idx INTEGER PRIMARY KEY, status INTEGER NOT NULL DEFAULT 3); INSERT INTO steps(idx) VALUES (0), (1);");
+    } finally { db.close(); }
     const turns = parseAgyTranscript(lines.join("\n"));
     const images = (turns[1]!.parts[0] as Extract<(typeof turns)[1]["parts"][number], { kind: "tool" }>).images!;
     expect(images).toHaveLength(4);
@@ -681,11 +683,12 @@ it("serves raster images from the session media directory and refuses traversal,
     }
 
     // A step rewound out of the SQLite catalog is no longer served once the conversation is read again
-    db.exec("DELETE FROM steps WHERE idx = 1");
+    // Darwin invalidates a SQLite handle when its file is renamed, even after it moves back.
+    const reopened = new Database(dbPath);
+    try { reopened.exec("DELETE FROM steps WHERE idx = 1"); } finally { reopened.close(); }
     await withAgyHistory(transcript, () => null);
     expect(await agyImage(transcript, images[0]!.ref)).toBeNull();
   } finally {
-    db.close();
     forgetAgyState(transcript);
     rmSync(dir, { recursive: true, force: true });
   }

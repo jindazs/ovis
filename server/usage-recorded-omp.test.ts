@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { removeEmptyWal } from "./sqlite.test-helpers.ts";
 import { USAGE_PROVIDERS, UsageService, type UsageContext } from "./usage.ts";
 import type { RecordedContext } from "./usage-recorded.ts";
 import { ompRecorded } from "./usage-recorded-omp.ts";
@@ -247,6 +248,7 @@ describe("reading Oh My Pi's store", () => {
 
   it("leaves the store's bytes and its folder as Oh My Pi left them", () => {
     const path = store([latest("anthropic:5h", 0.4)]);
+    removeEmptyWal(path);
     const before = { files: readdirSync(dirname(path)), bytes: digest(path) };
     expect(before.files).toEqual(["agent.db"]);
     expect(ompRecorded.read(recordedContext()).map((reading) => reading.accountId)).toEqual([ACCOUNT]);

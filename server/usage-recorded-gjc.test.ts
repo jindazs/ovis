@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { removeEmptyWal } from "./sqlite.test-helpers.ts";
 import { USAGE_PROVIDERS, UsageService, type UsageContext } from "./usage.ts";
 import type { RecordedContext } from "./usage-recorded.ts";
 import { gjcRecorded } from "./usage-recorded-gjc.ts";
@@ -289,6 +290,7 @@ describe("reading Gajae Code's store", () => {
 
   it("leaves the store's bytes and its folder as Gajae Code left them", () => {
     const path = store([{}]);
+    removeEmptyWal(path);
     const before = { files: readdirSync(dirname(path)), bytes: digest(path) };
     expect(before.files).toEqual(["agent.db"]);
     expect(read().map((reading) => reading.accountId)).toEqual([ACCOUNT]);
