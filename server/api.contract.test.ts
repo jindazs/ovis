@@ -2161,7 +2161,8 @@ describe("workspace and discovery endpoints", () => {
       expect(await pushedOnAnswer("/api/worktree/open", { workspace_id: parent.workspace.workspace_id, path: checkout })).toBeLessThan(250);
     } finally {
       socket.close();
-      for (const id of new Set(owned)) await herdrRpc("workspace.close", { workspace_id: id }).catch(() => undefined);
+      // newest first: herdr refuses to close the parent while the worktree workspaces linked to it are open
+      for (const id of [...new Set(owned)].reverse()) await herdrRpc("workspace.close", { workspace_id: id }).catch(() => undefined);
       rmSync(`${repo}-checkouts`, { recursive: true, force: true });
       rmSync(repo, { recursive: true, force: true });
     }
