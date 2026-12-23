@@ -2,7 +2,7 @@ import { afterAll, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 import * as herdr from "./herdr/client.ts";
 import { forgetOpencodeRead, forgetOpencodeState, OPENCODE_ROW_SIZE, opencodeConversation, opencodeDatabasePath, opencodeFreshSession, opencodeImage, opencodeReadKey, opencodeRecord, opencodeSessionId, opencodeSessionsTitled, opencodeToolOutput, opencodeTurns, pageStart, type OpencodeAnswer, type RowMeta } from "./opencode.ts";
@@ -1036,12 +1036,15 @@ describe("an OpenCode at its home screen, before its first prompt (#3600)", () =
   const HOME = readFileSync(join(import.meta.dir, "fixtures", "opencode-home-2.2.2-wide.txt"), "utf8");
   const pane = { pane_id: "oc-pane", cwd: root };
   function answers(...asks: (readonly string[] | number)[]) {
+    return answersNamed("opencode", ...asks);
+  }
+  function answersNamed(name: string, ...asks: (readonly string[] | number)[]) {
     const queue = [...asks];
     const spy = spyOn(herdr, "paneProcessInfo").mockImplementation(async () => {
       const next = queue.shift();
       if (next === undefined) throw new Error("fixture: herdr was asked more often than it answers");
       const [pid, argv] = typeof next === "number" ? [next, ["opencode"]] : [process.pid, [...next]];
-      return { pane_id: pane.pane_id, foreground_processes: [{ pid, name: "opencode", argv, cwd: root }] };
+      return { pane_id: pane.pane_id, foreground_processes: [{ pid, name, argv, cwd: root }] };
     });
     return { asked: () => spy.mock.calls.length, restore: () => spy.mockRestore() };
   }
@@ -1064,6 +1067,24 @@ describe("an OpenCode at its home screen, before its first prompt (#3600)", () =
     expect((await greet(path, ["opencode"], ["opencode"])).id).toStartWith(fresh);
     made("ses_begun", root);
     expect(await greet(path, ["opencode"], ["opencode"])).toEqual({ id: null, asked: 1 });
+  });
+
+  it.skipIf(process.platform === "win32")("greets a launcher script called opencode that macOS names after its interpreter, and nothing else of that name", async () => {
+    const { path } = store("ses_older");
+    const bin = join(root, "launcher-bin");
+    mkdirSync(bin, { recursive: true });
+    const script = join(bin, "opencode");
+    writeFileSync(script, "#!/bin/sh\nexec opencode-native \"$@\"\n");
+    const named = async (name: string, argv: readonly string[]) => {
+      const herdrAnswers = answersNamed(name, argv, argv);
+      try { return await opencodeFreshSession(pane, HOME, path); } finally { herdrAnswers.restore(); }
+    };
+    expect(await named("bash", ["/bin/sh", script])).toStartWith(fresh);
+    const notes = join(root, "notes", "opencode");
+    mkdirSync(dirname(notes), { recursive: true });
+    writeFileSync(notes, "not a script\n");
+    expect(await named("vim", ["vim", notes])).toBeNull();
+    expect(await named("bash", ["/bin/sh", join(bin, "absent", "opencode")])).toBeNull();
   });
 
   it.skipIf(process.platform === "win32")("says nothing for one started on a session, a screen that is not home, or a store it cannot read", async () => {

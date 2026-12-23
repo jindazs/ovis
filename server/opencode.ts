@@ -20,7 +20,7 @@
  */
 
 import { Database } from "bun:sqlite";
-import { realpathSync, statSync } from "node:fs";
+import { closeSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 
@@ -83,10 +83,30 @@ function noSessionFolder(argv: readonly string[] | null | undefined, cwd: string
   return folder ?? cwd;
 }
 
+/** whether `path` is a script its kernel would hand to the interpreter its first line names */
+function isScript(path: string): boolean {
+  let fd: number | null = null;
+  try {
+    fd = openSync(path, "r");
+    const head = Buffer.alloc(2);
+    return readSync(fd, head, 0, 2, 0) === 2 && head.toString("latin1") === "#!";
+  } catch { return false; } finally { if (fd !== null) closeSync(fd); }
+}
+
+/**
+ * An OpenCode process: one named so, or a launcher script called opencode under its interpreter. Linux names a script's
+ * process after the script; macOS names it after the interpreter (`bash` for `sh …/opencode`), so the argv says it there.
+ */
+function isOpencode(entry: { name?: string | null; argv?: readonly string[] | null }): boolean {
+  if (entry.name === "opencode") return true;
+  const script = entry.argv?.[1];
+  return script !== undefined && basename(script) === "opencode" && isScript(script);
+}
+
 async function noSessionProcesses(paneId: string): Promise<{ pid: number; identity: number; folder: string }[] | null> {
   const foreground = (await paneProcessInfo(paneId))?.foreground_processes ?? [];
   const found: { pid: number; identity: number; folder: string }[] = [];
-  for (const entry of foreground.filter((candidate) => candidate.name === "opencode")) {
+  for (const entry of foreground.filter(isOpencode)) {
     const folder = noSessionFolder(entry.argv, entry.cwd);
     const identity = Number.isSafeInteger(entry.pid) && entry.pid > 1 ? processStartIdentity(entry.pid) : null;
     if (folder === null || identity === null) return null;
