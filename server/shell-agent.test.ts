@@ -523,10 +523,19 @@ for (const name of ["bash", "zsh"]) {
         writeFileSync(join(home, file), `#!/bin/sh\necho "$0" >> '${ran}'\n`, { mode: 0o755 });
       }
       const rc = "alias claude=~/.claude/local/claude\nalias codex='~/bin/codex'\nalias gemini='~/bin/gemini --yolo'\nalias amp='$HOME/bin/amp'\n";
-      // what a pane's shell reads: zsh's .zshrc, and for bash's login shell .bash_profile
-      writeFileSync(join(home, name === "zsh" ? ".zshrc" : ".bash_profile"), rc);
-      const probe = agentPathProbe({ shell, env: { HOME: home, ZDOTDIR: home, PATH: "/usr/bin:/bin" }, aliases: ["claude", "codex", "gemini", "amp", "kimi"] });
-      const locate = catalogLocator({ probe, servicePath: () => "/nonexistent" });
+      // macOS adds Homebrew in the system login profile. Reset both the plain and interactive
+      // login PATH before the probe merges them, keeping zsh's aliases in its interactive file.
+      const login = 'export PATH="$HOME/path:/usr/bin:/bin"\n';
+      if (name === "zsh") writeFileSync(join(home, ".zprofile"), login);
+      const profile = join(home, name === "zsh" ? ".zshrc" : ".bash_profile");
+      const aliases = name === "zsh" ? rc : login + rc;
+      writeFileSync(profile, aliases);
+      const env = { HOME: home, ZDOTDIR: home, PATH: "/usr/bin:/bin" };
+      const locator = () => catalogLocator({
+        probe: agentPathProbe({ shell, env, aliases: ["claude", "codex", "gemini", "amp", "kimi"] }),
+        servicePath: () => "/nonexistent",
+      });
+      const locate = locator();
       expect(await locate("claude")).toBe(join(home, ".claude/local/claude"));
       expect(await locate("codex")).toBe(join(home, "bin/codex"));
       for (const other of ["gemini", "amp", "kimi"]) expect(await locate(other)).toBeNull();
@@ -536,12 +545,12 @@ for (const name of ["bash", "zsh"]) {
       // a copy on the PATH wins over the alias, as before: that copy is detected and started by name
       mkdirSync(join(home, "path"), { recursive: true });
       writeFileSync(join(home, "path/claude"), "#!/bin/sh\n", { mode: 0o755 });
-      const onPath = catalogLocator({ probe: agentPathProbe({ shell, env: { HOME: home, ZDOTDIR: home, PATH: `${join(home, "path")}:/usr/bin:/bin` }, aliases: ["claude"] }), servicePath: () => "/nonexistent" });
+      const onPath = locator();
       expect(await onPath("claude")).toBe(join(home, "path/claude"));
       expect(await new AgentDetector({ home, locate: onPath }).aliasTarget("claude")).toBeNull();
       // nor when the alias names that same PATH file: the agent is started by name, as before
-      writeFileSync(join(home, name === "zsh" ? ".zshrc" : ".bash_profile"), `${rc}alias claude=${join(home, "path/claude")}\n`);
-      const same = catalogLocator({ probe: agentPathProbe({ shell, env: { HOME: home, ZDOTDIR: home, PATH: `${join(home, "path")}:/usr/bin:/bin` }, aliases: ["claude"] }), servicePath: () => "/nonexistent" });
+      writeFileSync(profile, `${aliases}alias claude=${join(home, "path/claude")}\n`);
+      const same = locator();
       expect(await same("claude")).toBe(join(home, "path/claude"));
       expect(await new AgentDetector({ home, locate: same }).aliasTarget("claude")).toBeNull();
       expect(existsSync(ran)).toBe(false);
