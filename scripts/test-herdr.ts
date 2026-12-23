@@ -23,6 +23,12 @@ process.env["TMPDIR"] = realpathSync(tmpdir());
 // herdr socket, in this process and the children tests spawn, whatever XDG_CONFIG_HOME a test sets later
 process.env["OVIS_TEST_USER_XDG_CONFIG_HOME"] ??= process.env["XDG_CONFIG_HOME"] ?? "";
 
+// an agent store the person's shell points elsewhere (a second Claude profile, say) is theirs: a test that
+// leaves one unset reads the default under its own HOME, never theirs, and neither does the test herdr's panes
+for (const name of ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR", "HERMES_HOME", "GROK_HOME", "COPILOT_HOME"]) {
+  delete process.env[name];
+}
+
 // under bun test, no test runs the account's ssh -G or reads its SSH config: addresses resolve as written, and a test that
 // needs another answer replaces the resolver itself (server/ssh-address.ts)
 if (process.env["NODE_ENV"] === "test") {
