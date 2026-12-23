@@ -7,6 +7,7 @@ import { availableParallelism } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { darwinStartTime } from "../server/darwin-process.ts";
 import { QUARANTINE, QUARANTINE_MAX_DAYS, type QuarantineEntry } from "./ci-browser-quarantine.ts";
 
 const repo = join(import.meta.dir, "..");
@@ -285,10 +286,21 @@ const RUN_MARK = "CI_BROWSER_PARALLEL_RUN";
  * not exited (after that its pid may belong to another process), the script and its tree in `ps`
  * (Chromium and the servers a script starts are its children's children).
  */
-async function runProcesses(child: { pid: number; exitCode: number | null; signalCode: string | null }, mark: string): Promise<number[]> {
+async function runProcesses(child: { pid: number; exitCode: number | null; signalCode: string | null }, mark: string, starts: Map<number, bigint>): Promise<number[]> {
   const running = () => child.exitCode === null && child.signalCode === null;
   const tree = running() ? [child.pid, ...(await descendants(child.pid))] : [];
   const found = new Set(running() ? tree : []);
+  // On Darwin a child that ignores TERM can outlive its parent. Only keep a former
+  // descendant while the kernel confirms the same process birth time in microseconds.
+  if (process.platform === "darwin") {
+    for (const pid of found) {
+      const start = darwinStartTime(pid);
+      if (start !== null) starts.set(pid, start);
+    }
+    for (const [pid, start] of starts) {
+      if (!found.has(pid) && darwinStartTime(pid) === start) found.add(pid);
+    }
+  }
   let entries: string[] = [];
   try { entries = readdirSync("/proc"); } catch { /* no /proc: the ps tree is all there is */ }
   for (const entry of entries) {
@@ -465,7 +477,8 @@ async function runScript(script: string, env: Record<string, string>, log: strin
   }, HEARTBEAT_MS);
   const drained = Promise.all([timestampLog(child.stdout, log), timestampLog(child.stderr, log)]);
   const finished = Promise.all([child.exited, drained]);
-  const io: StopIo = { processes: () => runProcesses(child, mark), signal, running, marked: (pid) => carriesMark(pid, mark), command: processName, now: Date.now, graceMs: STOP_GRACE_MS };
+  const starts = new Map<number, bigint>();
+  const io: StopIo = { processes: () => runProcesses(child, mark, starts), signal, running, marked: (pid) => carriesMark(pid, mark), command: processName, now: Date.now, graceMs: STOP_GRACE_MS };
   const stopped = (code: number, message: string, stop: StopOutcome): ScriptResult => {
     appendFileSync(log, `[${new Date().toISOString()}] ${stopReport(message, stop)}\n`);
     return { script, seconds: (Date.now() - started) / 1000, code, log, message, stopped: true, stop };
