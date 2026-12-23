@@ -100,9 +100,12 @@ bun scripts/verify-ui.ts        # probes desktop/phone x dark/light on the dispo
                                 # (`.claude/skills/verify-ui/SKILL.md` covers independent UI QA)
 ```
 
-`bun run test` runs `build`, the unit suite and then the integration suite. On macOS the
-integration suite needs GNU `timeout` (`brew install coreutils` for `gtimeout`), and some of its
-files still fail there. Remote-PC changes also have `bun run test:ssh`. Native Windows pane-fit
+`bun run test` runs `build`, the unit suite and then the integration suite. Both pass on Linux
+and macOS, with no GNU coreutils needed; on macOS the integration suite skips the cases of features
+that exist only on Linux, such as the lock confirmed on the PC's own screen. To run one integration
+file alone, install the PTY host first with `bun scripts/pty-sidecar.ts install` (the suite does
+that itself), then `HERDR_TEST_MODE=integration HERDR_TEST_SESSION=ovis-test-1 bun test --timeout
+15000 ./server/api.contract.test.ts`. Remote-PC changes also have `bun run test:ssh`. Native Windows pane-fit
 QA has its steps at the top of [scripts/windows-pane-fit-qa.ts](scripts/windows-pane-fit-qa.ts).
 
 ## Terminology
