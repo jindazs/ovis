@@ -142,7 +142,8 @@ describe("completion replay across a moved subscription key", () => {
       },
     });
     try {
-      await collector.ready;
+      // the move is told on the structure stream: moved before herdr started it, the pane would never be seen moving
+      await Promise.all([collector.ready, collector.structureReady]);
       await herdrRpc("pane.report_agent", { pane_id: workspace.root_pane.pane_id, source: "manual", agent: "codex", state: "working" });
       await queued.promise;
       expect(statuses).toEqual([]);
