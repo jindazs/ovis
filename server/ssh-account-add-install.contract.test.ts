@@ -52,7 +52,9 @@ async function thatPc(root: string, accountService: string, relayPort: number): 
   writeFileSync(installer, [
     "#!/bin/sh",
     `mkdir -p "$OVIS_FIXTURE_STATE" && chmod 700 "$OVIS_FIXTURE_STATE" || exit 1`,
-    `setsid nohup "$OVIS_FIXTURE_BUN" "$OVIS_FIXTURE_ENTRY" </dev/null >"$HOME/ovis-fixture.log" 2>&1 &`,
+    // macOS has no setsid: nohup alone, as install.sh starts herdr there
+    `detach=; command -v setsid >/dev/null 2>&1 && detach=setsid`,
+    `$detach nohup "$OVIS_FIXTURE_BUN" "$OVIS_FIXTURE_ENTRY" </dev/null >"$HOME/ovis-fixture.log" 2>&1 &`,
     `echo "Ovis installed (local fixture artifact)"`,
   ].join("\n") + "\n", { mode: 0o755 });
   const shell = join(root, "remote-shell");
