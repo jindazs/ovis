@@ -199,6 +199,12 @@ async function setup(label: string, agent = "claude", screen = "› Message\n", 
   await server.statusReady;
   const socket = new Socket(server.port); entry.sockets.push(socket);
   await socket.attach(pane);
+  // herdr makes the pane (119x40 new) the attach's 100x30 after input-ready: a screen drawn before is laid out at the old
+  // size. A mirrored pane (no terminal attach) keeps its own size
+  for (const deadline = Date.now() + 10_000; options.terminalAttach !== false && (await paneScrollInfo(pane))?.viewport_rows !== 30;) {
+    if (Date.now() >= deadline) throw new Error("the pane did not take the attach's size");
+    await Bun.sleep(25);
+  }
   const bytes = () => readFileSync(log, "utf8").split("\n").slice(0, -1).filter(Boolean).map((line) => JSON.parse(line) as string).join("");
   const waitBytes = async (ending: string) => {
     const deadline = Date.now() + 8_000;
@@ -1666,6 +1672,9 @@ describe("connection-owned pending input", () => {
     const from = f.socket.seen.length;
     f.socket.send({ type: "attach", pane_id: f.pane, cols: 120, rows: 30 });
     await f.socket.wait((frame) => frame.type === "input-ready" && frame.pane_id === f.pane && frame.ready !== false, from);
+    // herdr resizes the pane after that: a line as wide as the recording's rules reads whole only at 120 columns, and
+    // a box drawn while it was 100 wide wraps and reads as none
+    await f.showScreen("#".repeat(119));
     // recorded from Claude Code 2.1.311 after a turn: the live box shows its suggestion "do it", dim, under its own cursor
     const recorded = readFileSync(join(import.meta.dir, "fixtures", "claude-suggestion-2.1.311-119.ansi"), "utf8");
     const filler = Array.from({ length: 60 }, (_, index) => `  output line ${index + 1}`).join("\n");
