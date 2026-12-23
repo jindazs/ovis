@@ -51,6 +51,9 @@ export function chromeArgs({ profile, proxyPort }: Omit<ChromeStart, "program">)
     // loopback too (Chrome lets it bypass a proxy by default), and no QUIC or WebRTC UDP, which a proxy would not see
     `--proxy-server=http://127.0.0.1:${proxyPort}`, "--proxy-bypass-list=<-loopback>", "--disable-quic",
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+    // an agent drives each of its tabs, not only the one in front: a tab behind another keeps its renderer's priority
+    // and timers, or on a busy PC its every command waits for seconds (the switches Playwright's own launch passes)
+    "--disable-renderer-backgrounding", "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows",
     "about:blank",
   ];
 }

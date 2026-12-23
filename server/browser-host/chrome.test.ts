@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { attachEndpoint, ChromePipe, ChromeSocket } from "./chrome.ts";
+import { attachEndpoint, chromeArgs, ChromePipe, ChromeSocket } from "./chrome.ts";
 import { ServerBrowser } from "./host.ts";
 
 let root: string;
@@ -67,4 +67,10 @@ it("says the person's browser refused when it closes the connection before letti
   } finally {
     refusing.stop(true);
   }
+});
+
+it("keeps every tab an agent drives at full speed, not only the one in front", () => {
+  // regression: on a busy PC the renderer of a tab behind another was given a low priority, and a connectOverCDP that
+  // attached to it waited out its timeout
+  expect(chromeArgs({ profile: "p", proxyPort: 9 })).toEqual(expect.arrayContaining(["--disable-renderer-backgrounding", "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows"]));
 });
