@@ -130,6 +130,13 @@ class Pc {
     this.plugin("plugin");
   }
 
+  /** A Linux PC with no user service manager, even when the tests run on a Mac. */
+  withoutServiceManager(): this {
+    rmSync(join(this.bin, "uname"));
+    writeFileSync(join(this.bin, "uname"), '#!/bin/sh\ncase "$1" in -s) echo Linux ;; *) exec /usr/bin/uname "$@" ;; esac\n', { mode: 0o755 });
+    return this;
+  }
+
   /** `joins`: the release has `ovis join` (scripts/plugin-join.ts, the file install.sh knows it by) */
   plugin(name: string, knows: "add" | "link" | "neither" = "add", id = "devswha.ovis", reader: "new" | "old" | "before-account" = "new", joins = knows !== "neither"): string {
     const root = join(this.scratch, name);
@@ -872,7 +879,7 @@ describe.skipIf(platform() === "win32")("install.sh --add", () => {
   });
 
   it.concurrent("with --account on a fresh PC, starts herdr and adds the PC, all in one run", async () => {
-    const pc = new Pc().flag("herdr-starts");
+    const pc = new Pc().withoutServiceManager().flag("herdr-starts");
     const { out, exitCode } = await pc.unattended(["--add", "--account", ACCOUNT]);
     expect(exitCode, out).toBe(0);
     expect(pc.addCalls()).toEqual([{ command: "add", rest: ["--account", ACCOUNT], terminal: false }]);
@@ -1020,7 +1027,7 @@ describe.skipIf(platform() === "win32")("install.sh --add", () => {
     });
 
     it.concurrent("starts herdr where it is not running, so the app runs now and the add step goes on", async () => {
-      const pc = new Pc().flag("herdr-starts");
+      const pc = new Pc().withoutServiceManager().flag("herdr-starts");
       const { out, exitCode } = await pc.atTerminal("--add");
       expect(exitCode, out).toBe(0);
       expect(pc.addCalls()).toEqual([{ command: "add", rest: [], terminal: true }]);
@@ -1148,7 +1155,7 @@ describe.skipIf(platform() === "win32")("install.sh --join", () => {
   });
 
   it.concurrent("where herdr was not running, starts herdr, which is given no invite, and joins in the same run", async () => {
-    const pc = new Pc().flag("herdr-starts");
+    const pc = new Pc().withoutServiceManager().flag("herdr-starts");
     const { out, exitCode } = await pc.unattended([], { OVIS_JOIN: JOIN_LINE, OVIS_ADD_ACCOUNT: ACCOUNT });
     expect(exitCode, out).toBe(0);
     expect(out).toContain(STARTED_LINE);

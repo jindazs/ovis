@@ -450,6 +450,8 @@ it("does not observe an omo command from a transcript renamed over the one its l
   const ready = await holder.stdout.getReader().read();
   expect(new TextDecoder().decode(ready.value)).toContain("ready");
   const pane = { pane_id: "pane-omo", cwd, foreground_cwd: cwd, agent: "pi" } as HerdrPane;
+  // Without /proc/<pid>/fd, give the same path through herdr's session report.
+  if (process.platform !== "linux") pane.agent_session = { source: "herdr:omo", agent: "omo", kind: "path", value: path };
   const snapshot = spyOn(client, "sessionSnapshot").mockImplementation(async () => ({ panes: [pane] } as SessionSnapshot));
   const rpc = spyOn(client, "herdrRpc").mockImplementation(async (method: string) => {
     if (method === "pane.process_info") return { process_info: { foreground_processes: [{ pid: holder.pid, argv: ["/usr/bin/omo"], cwd }] } } as never;

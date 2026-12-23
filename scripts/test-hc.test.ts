@@ -291,8 +291,9 @@ it("waits for the core's pids after its socket went, and kills nothing that ends
   const core = Bun.spawn(["sh", "-c", 'read _ < "$0"', fifo], { env: { PATH: "/usr/bin:/bin", HC_SOCKET: env["HC_SOCKET"] } });
   // its stop removes the socket at once and lets the core go a moment after the stop returned, as hc's own stop does:
   // that delay is the behaviour under test (the helper must wait for the pid, not only for the socket)
+  // Opening both ends keeps the writer from blocking if the core has already exited.
   const early = join(root, "hc-early");
-  writeFileSync(early, `#!/bin/sh\ncase "$1 $2" in\n  "server status") echo '{"pid":${core.pid},"holder":null}' ;;\n  "server stop") rm -f "$HC_SOCKET"; (sleep 0.3; timeout 20 sh -c 'echo go > "$0"' '${fifo}') >/dev/null 2>&1 & ;;\nesac\nexit 0\n`);
+  writeFileSync(early, `#!/bin/sh\ncase "$1 $2" in\n  "server status") echo '{"pid":${core.pid},"holder":null}' ;;\n  "server stop") rm -f "$HC_SOCKET"; (sleep 0.3; exec 3<>'${fifo}'; echo go >&3) >/dev/null 2>&1 & ;;\nesac\nexit 0\n`);
   chmodSync(early, 0o755);
   try {
     expect(await stopTestCores(early, [{ env, pids: [core.pid] }])).toEqual({ stopped: [0], killed: [], unproven: [], socketsLeft: [] });

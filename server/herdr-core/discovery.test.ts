@@ -16,7 +16,7 @@ afterEach(() => {
 function scratch(): { root: string; log: string } {
   // under root's sticky /tmp: a candidate is run only when every folder above it is safe, which a
   // shared, group-writable TMPDIR need not be
-  const root = mkdtempSync(join(unix ? "/tmp" : tmpdir(), "ovis-hc-discovery-"));
+  const root = mkdtempSync(join(unix ? realpathSync("/tmp") : tmpdir(), "ovis-hc-discovery-"));
   cleanup = () => rmSync(root, { recursive: true, force: true });
   return { root, log: join(root, "argv.log") };
 }

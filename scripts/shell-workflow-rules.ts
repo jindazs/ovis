@@ -57,7 +57,10 @@ export function workflowAndActionFiles(): string[] {
 
 /** Why the workflow tests cannot be sure they read every workflow and action: a symlink there (never followed), a file GitHub loads under another spelling, or two names that differ only in case. */
 export function workflowFileProblems(base = root): string[] {
-  const entries = workflowEntries(base);
+  return workflowEntryProblems(workflowEntries(base));
+}
+
+export function workflowEntryProblems(entries: [string, Pick<Dirent, "isFile" | "isSymbolicLink">][]): string[] {
   return entries
     .flatMap(([path, entry]) => {
       const twin = entries.find(([other]) => other !== path && other.toLowerCase() === path.toLowerCase());
@@ -146,6 +149,8 @@ export const stepList = (job: Job): string[] => steps(job).map((step) => step.na
 
 /** Runs `script` as GitHub runs a `run:` (`bash -e -o pipefail`) in `cwd` with `env` added to a minimal environment. */
 export async function runScript(script: string, cwd: string, env: Record<string, string>): Promise<{ code: number; output: string }> {
+  // BSD sha256sum lacks --strict. shasum accepts the workflow's flags and checks the same digest.
+  if (process.platform === "darwin") script = 'sha256sum() { shasum -a 256 "$@"; }\n' + script;
   const child = Bun.spawn(["bash", "-e", "-o", "pipefail", "-c", script], {
     cwd, stdout: "pipe", stderr: "pipe",
     env: { PATH: `${dirname(process.execPath)}:${process.env.PATH}`, HOME: cwd, RUNNER_TEMP: cwd, ...env },
@@ -153,6 +158,12 @@ export async function runScript(script: string, cwd: string, env: Record<string,
   const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   return { code, output: stdout + stderr };
 }
+
+// bsdtar's -s takes the substitution without GNU tar's leading s.
+const renameEntry = (path: string) => {
+  const pattern = `,^\\./x$,${path},`;
+  return process.platform === "darwin" ? ["-s", pattern] : ["--transform", "s" + pattern];
+};
 
 /** What the deploy's unpack step must refuse: a complete shell plus these files, this setup or these tar arguments. */
 const REFUSED: Record<string, { files?: Record<string, string>; setup?: (src: string) => void; args?: string[] }> = {
@@ -166,8 +177,8 @@ const REFUSED: Record<string, { files?: Record<string, string>; setup?: (src: st
   "a nested functions/": { files: { "assets/functions/a.js": "export function onRequest() {}" } },
   "_routes.json": { files: { "_routes.json": "{}" } },
   "a nested _routes.json": { files: { "assets/_routes.json": "{}" } },
-  "../x": { files: { "x": "x" }, args: ["--transform", "s,^\\./x$,../x,"] },
-  "/abs": { files: { "x": "x" }, args: ["-P", "--transform", "s,^\\./x$,/abs,"] },
+  "../x": { files: { "x": "x" }, args: renameEntry("../x") },
+  "/abs": { files: { "x": "x" }, args: ["-P", ...renameEntry("/abs")] },
 };
 
 /**

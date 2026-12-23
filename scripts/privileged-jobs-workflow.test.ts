@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { GITHUB_HOSTED_LABELS, parseWorkflow, root, topLevelTerms, unreadWorkflowFiles, workflowFileProblems, type Job, type Step } from "./shell-workflow-rules.ts";
+import { GITHUB_HOSTED_LABELS, parseWorkflow, root, topLevelTerms, unreadWorkflowFiles, workflowEntryProblems, workflowFileProblems, type Job, type Step } from "./shell-workflow-rules.ts";
 
 const SECRET = /(?<![\w.-])secrets\b(?!\s*\.\s*GITHUB_TOKEN\b)(?:\s*\.\s*(?:\w+|\*)|\s*\[[^\]]*\])?/giu;
 /**
@@ -474,13 +474,14 @@ describe("jobs that hold a write permission, an environment or a secret", () => 
   });
 
   test("refuses workflow files or action folders whose names differ only in case: a case-insensitive checkout merges them", () => {
-    const base = mkdtempSync(join(tmpdir(), "privileged-jobs-"));
-    scratch.push(base);
-    mkdirSync(join(base, ".github/workflows"), { recursive: true });
-    mkdirSync(join(base, ".github/actions/setup"), { recursive: true });
-    mkdirSync(join(base, ".github/actions/Setup"), { recursive: true });
-    for (const file of [".github/workflows/pages.yml", ".github/workflows/Pages.yml", ".github/actions/setup/action.yml", ".github/actions/Setup/action.yml"]) writeFileSync(join(base, file), "name: x\n");
-    expect(workflowFileProblems(base)).toEqual([
+    // A case-insensitive volume cannot hold both entries. Supply the listing GitHub sees.
+    const file = { isFile: () => true, isSymbolicLink: () => false };
+    const folder = { isFile: () => false, isSymbolicLink: () => false };
+    expect(workflowEntryProblems([
+      [".github/workflows/pages.yml", file], [".github/workflows/Pages.yml", file],
+      [".github/actions/setup", folder], [".github/actions/Setup", folder],
+      [".github/actions/setup/action.yml", file], [".github/actions/Setup/action.yml", file],
+    ])).toEqual([
       ".github/actions/setup/action.yml: differs from .github/actions/Setup/action.yml only in case, which a case-insensitive checkout merges",
       ".github/actions/setup: differs from .github/actions/Setup only in case, which a case-insensitive checkout merges",
       ".github/workflows/pages.yml: differs from .github/workflows/Pages.yml only in case, which a case-insensitive checkout merges",

@@ -71,7 +71,7 @@ describe.skipIf(process.platform === "win32")("optional Ovis launcher in a signe
       const perform = async (fresh: boolean) => {
         if (shell) {
           if (!Bun.which("node") && !existsSync(join(root, "node"))) fs.symlinkSync(process.execPath, join(root, "node"));
-          const result = Bun.spawnSync(["sh", "-c", `${shell}\nos=linux; arch=x64; platform=linux-x64; install_binary ${version}`],
+          const result = Bun.spawnSync(["sh", "-c", `${shell}\nos=${process.platform}; arch=x64; platform=linux-x64; install_binary ${version}`],
             { env: { HOME: root, PATH: `${root}:${process.env["PATH"]}`, TMPDIR: tmpdir(), OVIS_RELEASES_URL: releases } });
           expect(result.exitCode, result.stderr.toString()).toBe(0);
         } else {
@@ -115,7 +115,7 @@ describe.skipIf(process.platform === "win32")("optional Ovis launcher in a signe
     release(root, launcher, "old release");
     const home = join(root, ".local/share/ovis");
     if (shell) {
-      const result = Bun.spawnSync(["sh", "-c", `${shell}\nos=linux; arch=x64; platform=linux-x64; install_binary ${version}`],
+      const result = Bun.spawnSync(["sh", "-c", `${shell}\nos=${process.platform}; arch=x64; platform=linux-x64; install_binary ${version}`],
         { env: { HOME: root, PATH: process.env["PATH"], TMPDIR: tmpdir(), OVIS_RELEASES_URL: pathToFileURL(root).href } });
       expect(result.exitCode, result.stderr.toString()).toBe(0);
       expect(result.stdout.toString()).toContain("no verified ovis-launcher-server.json for this release");

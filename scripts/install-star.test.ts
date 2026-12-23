@@ -101,7 +101,7 @@ class Pc {
     mkdirSync(bin);
     mkdirSync(join(this.scratch, "plugin", "scripts"), { recursive: true });
     writeFileSync(join(this.scratch, "plugin", "scripts", "plugin.ts"), `import { existsSync } from "node:fs";\nif (process.argv[2] === "phone") console.log("the phone step");\nif (process.argv[2] === "status" && existsSync(process.env.SCRATCH + "/running")) console.log("running http://127.0.0.1:7317 (pid 1234)");\n`);
-    for (const tool of ["sh", "bash", "cat", "uname", "ldd", "grep", "git", "tar", "awk", "sed", "mktemp", "rm", "sleep", "perl", "mv", "mkdir", "cp", "chmod"]) {
+    for (const tool of ["sh", "bash", "cat", "dirname", "id", "uname", "ldd", "grep", "git", "tar", "awk", "sed", "mktemp", "rm", "sleep", "perl", "mv", "mkdir", "cp", "chmod"]) {
       if (tool === "perl" && options.perl === false) continue;
       const real = Bun.which(tool);
       if (!real) continue;
@@ -541,6 +541,10 @@ describe.skipIf(platform() === "win32")("install.sh and the browser", () => {
 
   it.concurrent("opens nothing on a PC with no display and no BROWSER", async () => {
     const pc = new Pc().running();
+    // Only the Linux desktop opener depends on DISPLAY or WAYLAND_DISPLAY.
+    const uname = join(pc.scratch, "bin", "uname");
+    rmSync(uname);
+    writeFileSync(uname, '#!/bin/sh\ncase "$1" in -s) echo Linux ;; *) exec /usr/bin/uname "$@" ;; esac\n', { mode: 0o755 });
     const { out, exitCode } = await pc.unattended();
     expect(exitCode).toBe(0);
     expect(out).toContain("open http://127.0.0.1:7317 in your browser");

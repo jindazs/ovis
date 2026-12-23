@@ -635,13 +635,18 @@ describe.skipIf(process.platform === "win32")("CI runner route", () => {
     });
 
     it("takes windows-latest when the jobs' answer cannot be kept in its temporary file", () => {
-      const result = spawnSync("bash", ["-c", `trap '' XFSZ; ulimit -f 0; exec bash "$0"`, script], {
-        encoding: "utf8",
-        timeout: 5_000,
-        env: { PATH: `${bin}:${process.env.PATH ?? ""}`, REPOSITORY: repo, EVENT_NAME: "push", REF: "refs/heads/main", WINVM_READY: readyAgo(5), FAKE_GH: actions({ queued: { 1: waiting(1, 10, winvm) } }) },
-      });
+      // A file size limit breaks Bash 3's here-strings before the jobs are read. Lose just the cached answer.
+      const tools = tempDir();
+      const state = actions({ queued: { 1: waiting(1, 10, winvm) } });
+      writeFileSync(join(tools, "mktemp"), `#!/bin/sh
+if ln -s /dev/null "$FAKE_GH/pool" 2>/dev/null; then echo "$FAKE_GH/pool"
+else exec /usr/bin/mktemp "$FAKE_GH/errors.XXXXXX"; fi
+`, { mode: 0o755 });
+      const result = route({ PATH: `${tools}:${bin}:${process.env.PATH ?? ""}`, EVENT_NAME: "push", REF: "refs/heads/main", WINVM_READY: readyAgo(5), FAKE_GH: state });
       expect(result.status).toBe(0);
+      expect(readFileSync(join(state, "calls"), "utf8")).toContain("/runs/1/jobs");
       expect(result.stdout.split("\n")[4]).toBe('windows="windows-latest"');
+      expect(result.stderr).toContain("Windows: windows-latest (could not read the jobs of winvm's label)");
     });
 
     it("is not kept off winvm by a job of another runner whose times are missing", () => {

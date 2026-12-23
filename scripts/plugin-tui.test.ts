@@ -18,7 +18,8 @@ const ROOT = join(import.meta.dir, "..");
 let scratch: string;
 
 beforeEach(() => {
-  scratch = mkdtempSync(join(tmpdir(), "ovis-plugin-tui-"));
+  // Leave room for run/herdr-core/work.sock within Darwin’s 104-byte socket path.
+  scratch = mkdtempSync(join(tmpdir(), "tui-"));
 });
 
 afterEach(() => {
