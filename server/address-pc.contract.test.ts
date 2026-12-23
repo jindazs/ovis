@@ -220,9 +220,12 @@ it("listens on 127.0.0.1 alone, behind a bearer of its own for every forward", a
   expect(one.endpoint.token).not.toBe(two.endpoint.token);
   expect((await fetch(`${one.endpoint.url}/api/session`, { headers: { authorization: `Bearer ${two.endpoint.token}` } })).status).toBe(401);
   expect((await fetch(`${one.endpoint.url}/api/session`, { headers: { authorization: `Bearer ${one.endpoint.token}` } })).status).toBe(200);
-  // another loopback address of this PC reaches a listener bound to all of them, never one bound to 127.0.0.1
+  // another loopback address of this PC reaches a listener bound to all of them, never one bound to 127.0.0.1;
+  // Linux answers on all of 127/8, macOS only on 127.0.0.1 and ::1 (a dial to 127.0.0.2 there waits for no one),
+  // where a listener left at Bun's default host answers too
   const port = new URL(one.endpoint.url).port;
-  expect(await fetch(`http://127.0.0.2:${port}/api/session`, { headers: { authorization: `Bearer ${one.endpoint.token}` } }).then(() => "answered", () => "refused")).toBe("refused");
+  const other = process.platform === "linux" ? "127.0.0.2" : "[::1]";
+  expect(await fetch(`http://${other}:${port}/api/session`, { headers: { authorization: `Bearer ${one.endpoint.token}` } }).then(() => "answered", () => "refused")).toBe("refused");
 });
 
 it("looks a saved address up again before it reconnects, and dials none that is never a PC's Ovis", async () => {
