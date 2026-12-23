@@ -283,7 +283,7 @@ export function createServer(
     changeEvents?: { maxStreams?: number; keepAliveMs?: number; coalesceMs?: number };
     /** Step 2 defaults to on unless OVIS_ACCOUNT_OPENS_ALL=0; screen proof (server/account/local-confirm.ts) exists only with it. */
     accountOpensAll?: boolean;
-    /** the platform the key confirm is decided by; tests name another than this machine's */
+    /** the platform the screen proof (key confirm, confirm page, lock) is decided by; tests name another than this machine's */
     platform?: NodeJS.Platform;
     /** the desktop app's end of the desktop-owner channel (`takeDesktopOwnerFd`); used only with `accountOpensAll` */
     desktopOwner?: { input: ReadableStream<Uint8Array>; write(line: string): void };
@@ -851,7 +851,7 @@ export function createServer(
   // a page that cannot open leaves acts waiting for the desktop app's channel; it never fails the start
   const openConfirms = () => {
     if (!localConfirms) return null;
-    try { return openConfirmListener(localConfirms, { stateDir }); }
+    try { return openConfirmListener(localConfirms, { stateDir, ...(options.platform ? { platform: options.platform } : {}) }); }
     catch (error) { console.error(`The local confirm page did not open: ${error instanceof Error ? error.message : String(error)}`); return null; }
   };
   // Leaving an account does not end its denials. While one stands, the PC's screen still approves exact keys.
@@ -901,7 +901,7 @@ export function createServer(
   }) : null;
   // the lock is written only after this PC's screen approves it, then the rows it does not let in end (T46)
   const lockSignal = safetyLog ? new LockSignal() : undefined;
-  const lockHandler = localConfirms && safetyLog && pcAccount ? lockRoutes({ confirms: localConfirms, store: {
+  const lockHandler = localConfirms && safetyLog && pcAccount ? lockRoutes({ confirms: localConfirms, ...(options.platform ? { platform: options.platform } : {}), store: {
     bound: () => pcAccount.binding() !== null,
     state: () => ({ lock: safetyLog.state().locks.at(-1)?.record.id ?? null, strict: devices.failsClosed }),
     preview: () => ({ rows: devices.list(null).filter((row) => devices.lockOrigin(row.id)?.from !== "pc").map((row) => ({ id: row.id, label: row.label, origin: devices.originOf(row.id), file: "devices" as const })), grants: ["token", "portal", "tailscale", "open_lan", "loopback"] }),

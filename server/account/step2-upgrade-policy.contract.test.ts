@@ -62,7 +62,7 @@ test.skipIf(!available).each(["lock", "local-block", "snapshot-block", "standalo
       return { desktopOwner: { input: stream.readable, write: () => {} }, writer };
     };
     const initialScreen = screen();
-    const released = release(stateDir, { accountOpensAll: true, accountService, desktopOwner: initialScreen.desktopOwner });
+    const released = release(stateDir, { accountOpensAll: true, platform: "linux", accountService, desktopOwner: initialScreen.desktopOwner });
     const post = (app: ReturnType<typeof createServer>, path: string, body: object) => {
       const origin = `http://127.0.0.1:${app.port}`;
       return fetch(origin + path, { method: "POST", headers: {
@@ -127,7 +127,7 @@ test.skipIf(!available).each(["lock", "local-block", "snapshot-block", "standalo
     // Unlike v0.5.7, the upgrade can place this older cookie by its own, non-quarantined pairing time.
     const expected = policy === "snapshot-block" ? [401, 200] : baseline;
     const start = () => createServer({ stateDir, port: 0, hostname: "127.0.0.1", token: "matrix-owner",
-      tailscaleOwner: null, sidecar: false, accountOpensAll: true, accountService, desktopOwner: nextScreen.desktopOwner });
+      tailscaleOwner: null, sidecar: false, accountOpensAll: true, platform: "linux", accountService, desktopOwner: nextScreen.desktopOwner });
     online = false;
     const upgraded = start();
     try {
@@ -146,7 +146,7 @@ test.skipIf(!available).each(["lock", "local-block", "snapshot-block", "standalo
       nextScreen.writer.releaseLock();
     }
     const restarted = createServer({ stateDir, port: 0, hostname: "127.0.0.1", token: "matrix-owner",
-      tailscaleOwner: null, sidecar: false, accountOpensAll: true, accountService });
+      tailscaleOwner: null, sidecar: false, accountOpensAll: true, platform: "linux", accountService });
     try {
       const statuses = async () => [await credentialStatus(restarted.port, cookie), await credentialStatus(restarted.port, olderCookie)];
       expect(await statuses()).toEqual(expected);

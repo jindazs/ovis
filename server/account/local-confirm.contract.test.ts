@@ -17,7 +17,7 @@ const BRIDGE_TOKEN = "b".repeat(64);
 
 async function pc(accountOpensAll: boolean, desktop?: { input: ReadableStream<Uint8Array>; write(line: string): void }, openBrowser?: (url: string) => boolean) {
   const member = await memberRow("acct_1");
-  const made = Object.assign(await pairingPc({ rows: [member.row], server: { accountOpensAll, bridgeToken: BRIDGE_TOKEN, ...(desktop ? { desktopOwner: desktop } : {}), ...(openBrowser ? { openBrowser } : {}) } }), { member });
+  const made = Object.assign(await pairingPc({ rows: [member.row], server: { accountOpensAll, platform: "linux", bridgeToken: BRIDGE_TOKEN, ...(desktop ? { desktopOwner: desktop } : {}), ...(openBrowser ? { openBrowser } : {}) } }), { member });
   pcs.push(made);
   return made;
 }

@@ -33,7 +33,7 @@ async function expectLocalSnapshot(pc: Pc) {
 
 async function lockedPc() {
   const member = await memberRow("acct_1");
-  const made = await pairingPc({ rows: [member.row], server: { accountOpensAll: true, bridgeToken: BRIDGE_TOKEN } });
+  const made = await pairingPc({ rows: [member.row], server: { accountOpensAll: true, platform: "linux", bridgeToken: BRIDGE_TOKEN } });
   pcs.push(made);
   const receipt = made.app.context.services.safetyLog!.appendLock({ account: "acct_1" });
   expect(receipt.outcome).toBe("applied");
@@ -42,7 +42,7 @@ async function lockedPc() {
 
 test("T46: a locked PC refuses relay sign-in from a row that could sign in before the lock", async () => {
   const member = await memberRow("acct_1");
-  const made = await pairingPc({ rows: [member.row], server: { accountOpensAll: true } });
+  const made = await pairingPc({ rows: [member.row], server: { accountOpensAll: true, platform: "linux" } });
   pcs.push(made);
   await firstPairingRead(made);
   const signed = await signIn(made, member.row.id, member.key);
@@ -65,13 +65,13 @@ test("N6: this PC's own programs keep working while it is locked", async () => {
 });
 
 test("T46: an unlocked PC is as before", async () => {
-  const made = await pairingPc({ prepare: bindTestPc, server: { accountOpensAll: true } });
+  const made = await pairingPc({ prepare: bindTestPc, server: { accountOpensAll: true, platform: "linux" } });
   pcs.push(made);
   expect((await made.local("/api/devices")).status).toBe(200);
 });
 
 test("T46: a PC in no account offers no lock", async () => {
-  const made = await pairingPc({ server: { accountOpensAll: true } });
+  const made = await pairingPc({ server: { accountOpensAll: true, platform: "linux" } });
   pcs.push(made);
   const tried = await made.local("/api/account/lock", { method: "POST", headers: { "x-herdr-machine": "1" }, body: {} });
   expect([tried.status, tried.body.error?.code]).toEqual([404, "not_found"]);
@@ -98,7 +98,7 @@ test("T47: a forwarded window gets no such passage on a locked PC", async () => 
 
 test("P11: a lock holds whatever account it names, the PC's binding or another", async () => {
   const member = await memberRow("acct_1");
-  const made = await pairingPc({ rows: [member.row], server: { accountOpensAll: true } });
+  const made = await pairingPc({ rows: [member.row], server: { accountOpensAll: true, platform: "linux" } });
   pcs.push(made);
   expect(made.app.context.services.safetyLog!.appendLock({ account: "acct_other" }).outcome).toBe("applied");
   expect((await made.local("/api/devices")).body.error?.code).toBe("locked");
@@ -106,7 +106,7 @@ test("P11: a lock holds whatever account it names, the PC's binding or another",
 
 test("S19: a log that cannot be read is stricter than locked: no window without screen proof gets in, yet it can read why", async () => {
   const member = await memberRow("acct_1");
-  const made = await pairingPc({ rows: [member.row], server: { accountOpensAll: true, bridgeToken: BRIDGE_TOKEN },
+  const made = await pairingPc({ rows: [member.row], server: { accountOpensAll: true, platform: "linux", bridgeToken: BRIDGE_TOKEN },
     startRelay: false, prepare: (dir) => { writeFileSync(join(dir, "account-log.json"), "not json", { mode: 0o600 }); } });
   pcs.push(made);
   expect((await made.local("/api/devices")).body.error?.code).toBe("strict");
@@ -125,7 +125,7 @@ test("P11: a lock taken under the PC's account holds after that binding is clear
 test("S19: while the log cannot be read, the PC's screen still confirms acts", async () => {
   let push!: (line: string) => void;
   const input = new ReadableStream<Uint8Array>({ start(controller) { push = (line) => controller.enqueue(new TextEncoder().encode(line)); } });
-  const made = await pairingPc({ startRelay: false, server: { accountOpensAll: true, desktopOwner: { input, write: () => {} } },
+  const made = await pairingPc({ startRelay: false, server: { accountOpensAll: true, platform: "linux", desktopOwner: { input, write: () => {} } },
     prepare: (dir) => { writeFileSync(join(dir, "account-log.json"), "not json", { mode: 0o600 }); } });
   pcs.push(made);
   const confirms = made.app.context.services.localConfirms!;
@@ -185,7 +185,7 @@ async function screenedPc(serviceBound = false) {
     const state = PcAccountState.open(dir);
     state.migrate(null, true);
     state.bindByService("acct_1");
-  } } : {}), server: { accountOpensAll: true, desktopOwner: { input, write: (line) => { told.push(JSON.parse(line)); } } } });
+  } } : {}), server: { accountOpensAll: true, platform: "linux", desktopOwner: { input, write: (line) => { told.push(JSON.parse(line)); } } } });
   pcs.push(made);
   const approve = (kind: string) => {
     const open = told.at(-1)?.pending.find((entry) => entry.action.kind === kind);
@@ -211,7 +211,7 @@ test("T46/S24: the screen's approval of a lock ends a connection already open on
 
 test("S19/P11: an admission order that cannot be read refuses a loopback window as an unreadable log does, and the lock says strict", async () => {
   const member = await memberRow("acct_1");
-  const made = await pairingPc({ rows: [member.row], startRelay: false, server: { accountOpensAll: true },
+  const made = await pairingPc({ rows: [member.row], startRelay: false, server: { accountOpensAll: true, platform: "linux" },
     prepare: (dir) => { writeFileSync(join(dir, "account-pc.json"), "not json", { mode: 0o600 }); } });
   pcs.push(made);
   expect(made.devices.failsClosed).toBe(true);
@@ -236,7 +236,7 @@ test("P11/T47: an unlock the screen approves ends the lock it names, under the a
 
 test("T47/N4: on a PC with an access token, the owner's own window (loopback, the token) may read the lock and ask for an unlock, which only the screen grants", async () => {
   const member = await memberRow("acct_1");
-  const made = await pairingPc({ rows: [member.row], startRelay: false, server: { accountOpensAll: true, token: "owner-token" } });
+  const made = await pairingPc({ rows: [member.row], startRelay: false, server: { accountOpensAll: true, platform: "linux", token: "owner-token" } });
   pcs.push(made);
   const lock = made.app.context.services.safetyLog!.appendLock({ account: "acct_1" });
   const auth = { authorization: "Bearer owner-token" };
@@ -373,7 +373,7 @@ test("R10: health tells a window whether it is this PC's own (the lock routes' r
   expect(((await made.local("/api/health")).body.auth as { own_window?: true } | undefined)?.own_window).toBe(true);
   expect(((await made.local("/api/health", { headers: { "x-forwarded-for": "100.64.0.9" } })).body.auth as { own_window?: true } | undefined)?.own_window).toBeUndefined();
   const member = await memberRow("acct_1");
-  const tokened = await pairingPc({ rows: [member.row], startRelay: false, server: { accountOpensAll: true, token: "owner-token" } });
+  const tokened = await pairingPc({ rows: [member.row], startRelay: false, server: { accountOpensAll: true, platform: "linux", token: "owner-token" } });
   pcs.push(tokened);
   expect(((await tokened.local("/api/health", { headers: { authorization: "Bearer owner-token" } })).body.auth as { own_window?: true } | undefined)?.own_window).toBe(true);
 });
@@ -381,7 +381,7 @@ test("R10: health tells a window whether it is this PC's own (the lock routes' r
 test("S36-1: a lock or unlock asked by a window that is not this PC's own is refused local_required, locked or not", async () => {
   for (const lock of [true, false]) {
     const member = await memberRow("acct_1");
-    const made = await pairingPc({ rows: [member.row], server: { accountOpensAll: true } });
+    const made = await pairingPc({ rows: [member.row], server: { accountOpensAll: true, platform: "linux" } });
     pcs.push(made);
     const id = lock ? made.app.context.services.safetyLog!.appendLock({ account: "acct_1" }).id : null;
     for (const path of ["/api/account/lock", "/api/account/unlock"]) {

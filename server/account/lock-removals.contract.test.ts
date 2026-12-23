@@ -19,9 +19,10 @@ afterEach(() => {
   temps.cleanup();
 });
 
+// the lock's screen proof is Linux's in this release; the fixture names it so the unlock is asked on every platform
 const start = (dir: string, sibling?: string) => {
   bindTestPc(dir);
-  const made = relayFixture(false, { stateDir: dir, accountOpensAll: true, ...(sibling ? { siblingStateDir: sibling } : {}) });
+  const made = relayFixture(false, { stateDir: dir, accountOpensAll: true, platform: "linux", ...(sibling ? { siblingStateDir: sibling } : {}) });
   fixtures.push(made);
   return made;
 };
