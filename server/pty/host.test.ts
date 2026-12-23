@@ -129,7 +129,8 @@ describe.skipIf(process.platform === "win32")("probeRustHost", () => {
   };
 
   it("refuses a program that is not the host", () => {
-    expect(refused("/bin/true")).toContain("exit 0");
+    // `true` is /usr/bin/true on macOS, /bin/true on most Linux
+    expect(refused(Bun.which("true")!)).toContain("exit 0");
     const other = fakeHost('if [ "$#" -eq 0 ]; then printf "another usage line\\n" >&2; exit 2; fi\nexit 0');
     expect(refused(other)).toContain("exit 2");
   });
@@ -481,7 +482,8 @@ describe.skipIf(!built)("PtySession on the Rust PTY host", () => {
   }, 15_000);
 
   it.skipIf(process.platform === "win32")("ends a command that closed its terminal and ignores the hangup, as an end of its own", async () => {
-    const ended = run("sh", ["-c", "trap '' HUP; exec 0<&- 1>&- 2>&-; sleep 30"]);
+    // not sh: macOS's /bin/sh (bash 3.2) keeps the terminal open after it closed 0, 1 and 2, so its pty never ends
+    const ended = run(process.execPath, ["-e", 'process.on("SIGHUP", () => {}); for (const fd of [0, 1, 2]) require("node:fs").closeSync(fd); setTimeout(() => {}, 30_000);']);
     try {
       expect(await ended.exited).toBe(0);
     } finally { ended.session.kill(); }

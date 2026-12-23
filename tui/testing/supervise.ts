@@ -72,6 +72,14 @@ const deliver = (name: Signal) => {
 };
 
 let buffered = "";
+// a socket write takes what fits (macOS gives a unix socket 8 KiB, less than an end with its stderr): the rest waits
+// here for the socket's drain, and the end is sent in full before the socket is ended
+let unsent = Buffer.alloc(0);
+let flushed: () => void = () => {};
+const flush = () => {
+  if (unsent.length > 0) unsent = unsent.subarray(Math.max(0, socket.write(unsent)));
+  if (unsent.length === 0) flushed();
+};
 let socketClosed: () => void = () => {};
 const closed = new Promise<void>((resolve) => { socketClosed = resolve; });
 const socket = await Bun.connect({
@@ -88,10 +96,14 @@ const socket = await Bun.connect({
         } else if (message.t === "stty") void stty().then((text) => send({ t: "stty", id: message.id, text }));
       }
     },
-    close() { socketClosed(); },
+    drain() { flush(); },
+    close() { socketClosed(); flushed(); },
   },
 });
-const send = (message: Record<string, unknown>) => { socket.write(`${JSON.stringify(message)}\n`); };
+const send = (message: Record<string, unknown>) => {
+  unsent = Buffer.concat([unsent, Buffer.from(`${JSON.stringify(message)}\n`)]);
+  flush();
+};
 
 const before = await stty();
 child = Bun.spawn(entry, { env: process.env, stdin: "inherit", stdout: "inherit", stderr: "pipe" });
@@ -104,6 +116,7 @@ const signal = child.signalCode as NodeJS.Signals | null;
 const code = signal ? 128 + (constants.signals[signal] ?? 0) : child.exitCode ?? 1;
 const stderrEnd = await stderr.finish(STDERR_EOF_MS);
 send({ t: "ended", code, signal, before, after, stderr: stderrEnd === "complete" ? stderr.text() : `${stderr.text()}\n[stderr stayed open after the entry exited]` });
+if (unsent.length > 0) await new Promise<void>((resolve) => { flushed = resolve; });
 socket.end();
 await closed;
 process.exit(code);

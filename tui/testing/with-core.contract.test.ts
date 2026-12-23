@@ -141,6 +141,25 @@ function standInHc(name: string, block?: "start" | "status" | "stop") {
 }
 
 /**
+ * The bound on a gate's wait, called as `timeout SECONDS COMMAND...`: GNU timeout, or gtimeout as Homebrew names it,
+ * resolved from the caller's PATH before the restricted tool environment; where neither is (macOS has no coreutils),
+ * an alarm perl sets before it runs the command, which survives the exec.
+ */
+function gateTimer(): string {
+  const lookup = { PATH: process.env["PATH"] ?? "" };
+  const found = Bun.which("timeout", lookup) ?? Bun.which("gtimeout", lookup);
+  if (found) return found;
+  const perl = Bun.which("perl", lookup) ?? Bun.which("perl", TOOL_ENV);
+  if (!perl) throw new Error("the gate contract needs GNU timeout, gtimeout or perl");
+  const timer = join(scratch, "alarm-timeout");
+  if (!existsSync(timer)) {
+    writeFileSync(timer, `#!/bin/sh\nexec '${perl}' -e 'alarm shift; exec @ARGV or die $!' "$@"\n`);
+    chmodSync(timer, 0o755);
+  }
+  return timer;
+}
+
+/**
  * An hc that waits before `server <verb>` until the test writes to `<gate>` (bounded, so a failed
  * test still lets it through), or does nothing for `server stop` with `noStop`: run by its
  * absolute path, it hands everything else to the real hc.
@@ -149,11 +168,8 @@ function gatedHc(name: string, options: { gate?: "start" | "stop"; noStop?: bool
   const dir = join(scratch, name);
   mkdirSync(dir);
   const fifo = join(dir, "gate");
-  // Resolve before using the restricted tool environment: Homebrew supplies gtimeout, or timeout in gnubin.
-  const lookup = { PATH: process.env["PATH"] ?? "" };
-  const timeout = options.gate ? Bun.which("timeout", lookup) ?? Bun.which("gtimeout", lookup) : null;
+  const timeout = options.gate ? gateTimer() : null;
   if (options.gate) {
-    if (!timeout) throw new Error("the gate contract needs GNU timeout or gtimeout on PATH");
     const made = Bun.spawnSync(["mkfifo", fifo], { env: TOOL_ENV });
     if (made.exitCode !== 0) throw new Error("mkfifo failed");
   }
@@ -179,8 +195,7 @@ function gatedHc(name: string, options: { gate?: "start" | "stop"; noStop?: bool
 
 describe("with-core's options", () => {
   it("runs both gate waits through gtimeout found outside the system PATH", async () => {
-    const timer = Bun.which("timeout") ?? Bun.which("gtimeout");
-    if (!timer) throw new Error("the gate contract needs GNU timeout or gtimeout");
+    const timer = gateTimer();
     const tools = join(scratch, "homebrew-bin");
     mkdirSync(tools);
     const log = join(tools, "timer-ran");
@@ -397,7 +412,7 @@ describe("with-core cleanup with a CLI stand-in", () => {
       let status: Promise<boolean> | null = null;
       try {
         await until("listening");
-        run = folder ? null : helper(["--limit", "1", "--", "/bin/true"], callerEnv({ OVIS_TEST_HC_BIN: path }));
+        run = folder ? null : helper(["--limit", "1", "--", "true"], callerEnv({ OVIS_TEST_HC_BIN: path }));
         status = folder ? corePids(path, folder.env).then(() => false, (error: unknown) => error instanceof Error && error.message.includes("exited 124")) : null;
         await until("holding");
         holding = true;
@@ -429,7 +444,7 @@ describe("with-core cleanup with a CLI stand-in", () => {
   for (const verb of ["start", "status", "stop"] as const) {
     it(`an hc server ${verb} that ignores SIGTERM cannot strand cleanup`, async () => {
       const hc = standInHc(`blocked-${verb}`, verb);
-      const run = helper(["--limit", "1", "--", "/bin/true"], callerEnv({ OVIS_TEST_HC_BIN: hc.path }));
+      const run = helper(["--limit", "1", "--", "true"], callerEnv({ OVIS_TEST_HC_BIN: hc.path }));
       // Once the command ended, with-core clears --limit before normal cleanup; its successful exit still wins.
       expect(await run.exited).toBe(verb === "stop" ? 0 : 124);
       expect(readFileSync(hc.log, "utf8")).toContain(`${verb}\n`);
