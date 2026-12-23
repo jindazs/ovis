@@ -157,7 +157,7 @@ export function isolate(base: Record<string, string | undefined>, kept: string |
 /**
  * Stops every herdr server the run's sessions directory holds, trying each one even after another
  * failed, and throws what failed. A crash or SIGKILL can leave a stale socket behind: after a
- * failed stop, only a missing socket or a refused connection proves the session stopped.
+ * failed stop, only a missing socket, a non-socket path or a refused connection proves the session stopped.
  */
 export async function stopSessions(
   sessions: string,
@@ -178,7 +178,7 @@ export async function stopSessions(
     try { await probe(socket); }
     catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ECONNREFUSED" || code === "ENOENT") continue;
+      if (code === "ECONNREFUSED" || code === "ENOENT" || code === "ENOTSOCK") continue;
       failed.push(`${session} (stop failed and socket state is unproven: ${errorText(error)})`);
       continue;
     }

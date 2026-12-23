@@ -101,13 +101,18 @@ const listen = (path: string, token: string): Promise<Server | "in_use"> => new 
   server.listen(path, () => resolve(server));
 });
 
-const ask = (path: string): Promise<string | "none" | null> => new Promise((resolve) => {
+const notSocket = Symbol("not a socket");
+const ask = (path: string): Promise<string | typeof notSocket | null> => new Promise((resolve) => {
   let said = "";
   const socket = connect(path);
   const timer = setTimeout(() => { socket.destroy(); resolve(null); }, 2000);
   socket.on("data", (chunk) => { said += chunk.toString(); });
   socket.on("end", () => { clearTimeout(timer); resolve(said); });
-  socket.on("error", (error: NodeJS.ErrnoException) => { clearTimeout(timer); resolve(error.code === "ECONNREFUSED" || error.code === "ENOENT" ? "none" : null); });
+  socket.on("error", (error: NodeJS.ErrnoException) => {
+    clearTimeout(timer);
+    if (error.code === "ENOTSOCK") resolve(notSocket);
+    else resolve(error.code === "ECONNREFUSED" || error.code === "ENOENT" ? "none" : null);
+  });
 });
 
 /**
@@ -134,7 +139,9 @@ async function takeSocketLock(path: string, onStep: ((step: MoveLockStep) => Pro
   const token = randomUUID();
   let server = await listen(path, token);
   if (server === "in_use") {
-    if (await ask(path) !== "none") return null;
+    const holder = await ask(path);
+    if (holder === notSocket) throw new MoveLockUnsafe(MOVE_LOCK_UNSAFE);
+    if (holder !== "none") return null;
     await onStep?.("stale");
     // nobody listens: its holder died. Only a socket of this user's is removed, never another kind of file
     let info;

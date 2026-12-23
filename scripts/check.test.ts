@@ -1548,13 +1548,13 @@ describe("teardown", () => {
     await stopSessions(join(sessions, "none"), () => { throw new Error("nothing to stop"); });
   });
 
-  it("accepts refused or missing sockets after a failed stop, but not live or unproven sockets", async () => {
+  it("accepts refused, missing or non-socket paths after a failed stop, but not live or unproven sockets", async () => {
     const sessions = join(scratch(), "sessions");
     const socket = join(sessions, "stale", "herdr.sock");
     mkdirSync(join(sessions, "stale"), { recursive: true });
     writeFileSync(socket, "");
     const stop = () => ({ status: 1, signal: null, stderr: "Connection refused" });
-    for (const code of ["ECONNREFUSED", "ENOENT"]) {
+    for (const code of ["ECONNREFUSED", "ENOENT", "ENOTSOCK"]) {
       await stopSessions(sessions, stop, async (path) => { expect(path).toBe(socket); throw errno(code); });
     }
     await expect(stopSessions(sessions, stop, async () => {})).rejects.toThrow("stale");
@@ -1572,7 +1572,7 @@ describe("teardown", () => {
     } finally {
       await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
     }
-    // A file with no listener gives the same ECONNREFUSED as a socket left after SIGKILL.
+    // A regular file gives ECONNREFUSED on Linux and ENOTSOCK on macOS.
     writeFileSync(socket, "");
     await stopSessions(sessions, () => ({ status: 1, signal: null }));
     await stopSessions(sessions, () => { rmSync(socket); return { status: 1, signal: null }; });

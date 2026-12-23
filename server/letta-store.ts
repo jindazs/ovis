@@ -28,6 +28,7 @@ import { type FileHandle, lstat, open, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 import type { ConversationMetadata, HerdrPane } from "../shared/protocol.ts";
 import { darwinProcess } from "./claude-store.ts";
+import { darwinArgv } from "./darwin-process.ts";
 import { paneProcessInfo, type ProcessInfo } from "./herdr/client.ts";
 import { processStartIdentity, processStartLowerBound, processStartUpperBound } from "./process-start.ts";
 
@@ -155,14 +156,15 @@ export function isLettaProcess(argv: readonly string[]): boolean {
  * `startedBy`: no earlier than it started (processStartUpperBound), null where that is not known;
  * `identity`: processStartIdentity, the same on every read, so with the pid it names the process;
  * `verified`: the pid's live command line was read and is the one herdr reported, so its start and
- * environment are this letta's and not those of a process that reused the pid (Linux)
+ * environment are this letta's and not those of a process that reused the pid (Linux and macOS)
  */
 export interface LettaProcess { pid: number; cwd: string; startedAt: number; startedBy: number | null; identity: number; env: Env; argv: readonly string[]; verified?: boolean }
 
-/** A process's live command line, where the system tells it (Linux's /proc); null otherwise. */
+/** A process's live command line, from /proc or the macOS kernel; null otherwise. */
 function liveArgv(pid: number): string[] | null {
-  if (process.platform !== "linux") return null;
   try {
+    if (process.platform === "darwin") return darwinArgv(pid);
+    if (process.platform !== "linux") return null;
     const words = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
     if (words.at(-1) === "") words.pop();
     return words;

@@ -39,6 +39,7 @@ case "$*" in
   *) echo "ssh $*" >>"$STUB/unexpected";;
 esac
 `,
+  git: '#!/bin/sh\n[ "$3 $4" = "bundle create" ] && touch "$5"\n',
   scp: "#!/usr/bin/env bash\nexit 0\n",
 };
 

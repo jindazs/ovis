@@ -34,6 +34,11 @@ say() { printf '[relay-ios-sim] %s\n' "$*" >&2; }
 stop_seconds="${RELAY_IOS_SIM_STOP_SECONDS:-10}"
 remote_cleanup_seconds="${RELAY_IOS_SIM_REMOTE_CLEANUP_SECONDS:-180}"
 
+# macOS has no coreutils timeout. The alarm survives exec, including for ssh reading a here-document.
+if ! command -v timeout >/dev/null; then
+  timeout() { perl -e 'alarm shift; exec @ARGV or die $!' "$@"; }
+fi
+
 stop_child() {
   local pid="$1" grace="$2" timer
   kill -TERM "$pid" 2>/dev/null || { wait "$pid" 2>/dev/null; return 0; }
@@ -71,8 +76,8 @@ EOF
     then say "eamac's cleanup did not finish within $remote_cleanup_seconds s"; code=1; fi
   fi
   [ -n "$stack_pid" ] && { stop_child "$stack_pid" "$stop_seconds"; say "local stack stopped"; }
-  for port in "${serve_ports[@]}"; do timeout 30 tailscale serve --https="$port" off >/dev/null 2>&1 || true; done
   if [ "${#serve_ports[@]}" -gt 0 ]; then
+    for port in "${serve_ports[@]}"; do timeout 30 tailscale serve --https="$port" off >/dev/null 2>&1 || true; done
     local left
     left="$(timeout 30 tailscale serve status --json | jq -r '.TCP // {} | keys[]')"
     for port in "${serve_ports[@]}"; do
@@ -104,7 +109,7 @@ serve_port() {
   local taken port
   taken="$(tailscale serve status --json | jq -r '.TCP // {} | keys[]')"
   for port in $(seq 18930 18999); do
-    if ! grep -qx "$port" <<<"$taken" && [[ ! " ${serve_ports[*]} " == *" $port "* ]]; then echo "$port"; return; fi
+    if ! grep -qx "$port" <<<"$taken" && [[ " ${serve_ports[*]-} " != *" $port "* ]]; then echo "$port"; return; fi
   done
   return 1
 }
