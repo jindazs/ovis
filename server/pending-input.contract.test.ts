@@ -144,7 +144,8 @@ class Socket {
 beforeAll(() => {
   // The recorder polls its screen file: fs.watch can drop the change that follows writeFileSync's
   // truncation, leaving the cleared screen it read in between up for good.
-  writeFileSync(join(root, "record.cjs"), `const fs=require("node:fs");const out=process.argv[2];process.stdin.setRawMode(true);process.stdin.resume();process.stdout.write("\\x1b[?2004h"+(process.argv[3]||"").replace(/\\\\x1b/g,"\\x1b"),()=>fs.writeFileSync(out,""));process.stdin.on("data",c=>fs.appendFileSync(out,JSON.stringify(c.toString("utf8"))+"\\n"));let shown="";setInterval(()=>{const next=fs.readFileSync(process.argv[4],"utf8");if(next!==shown){shown=next;process.stdout.write("\\x1b[2J\\x1b[H"+next);}},20);`);
+  // the screen it draws comes after a "=": herdr reads no argv at all on macOS for a process with an empty argument
+  writeFileSync(join(root, "record.cjs"), `const fs=require("node:fs");const out=process.argv[2];process.stdin.setRawMode(true);process.stdin.resume();process.stdout.write("\\x1b[?2004h"+(process.argv[3]||"").replace(/^=/,"").replace(/\\\\x1b/g,"\\x1b"),()=>fs.writeFileSync(out,""));process.stdin.on("data",c=>fs.appendFileSync(out,JSON.stringify(c.toString("utf8"))+"\\n"));let shown="";setInterval(()=>{const next=fs.readFileSync(process.argv[4],"utf8");if(next!==shown){shown=next;process.stdout.write("\\x1b[2J\\x1b[H"+next);}},20);`);
   for (const name of ["claude", "codex", "omp", "pi", "plain", "node"]) { copyFileSync(process.execPath, join(root, name)); chmodSync(join(root, name), 0o755); }
   mkdirSync(join(root, "launcher"));
   writeFileSync(join(root, "launcher", "claude"), `const{spawn}=require("node:child_process");const[agent,recorder,log,screen,screenFile,replacementLog]=process.argv.slice(2);const run=(args,then)=>spawn(agent,[recorder,...args],{stdio:"inherit"}).on("exit",then);const second=()=>run([replacementLog,"SESSION2",screenFile],()=>process.exit(0));let replaced=false;const first=run([log,screen,screenFile],()=>{if(!replaced)second();});process.on("SIGUSR1",()=>{if(replaced)return;replaced=true;second().once("spawn",()=>first.kill("SIGKILL"));});`);
@@ -170,14 +171,14 @@ async function setup(label: string, agent = "claude", screen = "› Message\n", 
   const log = join(root, `${id}.jsonl`);
   const screenFile = join(root, `${id}.screen`);
   writeFileSync(screenFile, "");
-  const command = `'${join(root, agent)}' '${join(root, "record.cjs")}' '${log}' '${screen.replace(/\n/g, "\r\n")}' '${screenFile}'${ompStarting ? ` -e '${join(root, "herdr-omp-agent-state.ts")}'`
+  const command = `'${join(root, agent)}' '${join(root, "record.cjs")}' '${log}' '=${screen.replace(/\n/g, "\r\n")}' '${screenFile}'${ompStarting ? ` -e '${join(root, "herdr-omp-agent-state.ts")}'`
     // any other omp loads no integration, also where one is installed (a PC with omp): no send waits for it to report a
     // session (composer.ts untilOmpReported), and no session is reported, after which herdr drops the manual state
     // reports `state` makes about half the time, and a queued message never sees its turn end
     : agent === "omp" ? " --no-extensions" : ""}`;
   const replacementLog = join(root, `${id}-replacement.jsonl`);
   await herdrRpc("pane.send_text", { pane_id: pane, text: replaceable === "launcher"
-    ? `exec '${join(root, "node")}' '${join(root, "launcher", "claude")}' '${join(root, agent)}' '${join(root, "record.cjs")}' '${log}' '${screen.replace(/\n/g, "\r\n")}' '${screenFile}' '${replacementLog}'\n`
+    ? `exec '${join(root, "node")}' '${join(root, "launcher", "claude")}' '${join(root, agent)}' '${join(root, "record.cjs")}' '${log}' '=${screen.replace(/\n/g, "\r\n")}' '${screenFile}' '${replacementLog}'\n`
     : replaceable
     ? `${command}; exec '${join(root, agent)}' '${join(root, "record.cjs")}' '${replacementLog}' 'SESSION2' '${screenFile}'\n`
     : `exec ${command}\n` });
@@ -861,7 +862,9 @@ describe("connection-owned pending input", () => {
     const launcher = foreground.find((entry) => entry.argv?.[1] === join(root, "launcher", "claude"));
     const agent = foreground.find((entry) => entry.argv?.[0] === join(root, "claude"));
     if (!launcher || !agent) throw new Error(`SESSION1 has no launcher and agent in front: ${JSON.stringify(foreground)}`);
-    expect(foreground.indexOf(launcher)).toBeLessThan(foreground.indexOf(agent));
+    // control: herdr lists the launcher first on Linux; on macOS it lists the newer process, the agent, first, and the
+    // replacement is told without that order
+    if (process.platform === "linux") expect(foreground.indexOf(launcher)).toBeLessThan(foreground.indexOf(agent));
     const message = await f.queue(1545, "MSG-FOR-SESSION-1");
     const started = new Promise<void>((resolve, reject) => {
       const watcher = watch(root, () => {
@@ -2505,7 +2508,8 @@ describe("a create request's first message", () => {
     const foreground = (await herdrClient.paneProcessInfo(pane))?.foreground_processes ?? [];
     const agent = foreground.find((process) => process.name === "claude");
     if (!agent) throw new Error("the wrapped agent is not in front of the pane");
-    expect(foreground[0]?.pid).not.toBe(agent.pid); // control: herdr lists the wrapper before the agent
+    // control: herdr lists the wrapper before the agent on Linux; on macOS it lists the newer process, the agent, first
+    if (process.platform === "linux") expect(foreground[0]?.pid).not.toBe(agent.pid);
     await herdrRpc("pane.report_agent", { pane_id: pane, source: "manual", agent: "claude", state: "working" });
     await herdrNames(page, pane, "claude", before);
     const message = await server.queueFirstMessage(pane, "FIRST-WRAPPED", "claude", await page.connection(), agent.pid);
