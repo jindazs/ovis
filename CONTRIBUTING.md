@@ -46,11 +46,19 @@ Use Bun 1.4.4 to match `packageManager` and CI. Each checkout or worktree needs 
 `bun install --frozen-lockfile`. Repeat it after any merge or pull that changes `bun.lock`.
 Tests check direct dependencies against the lockfile before loading the test environment.
 
-Run `bun test conventions.test.ts` for all convention checks or `bun run test:unit` for the
-full unit suite. To run one file as the suite does, use `HERDR_TEST_MODE=unit bun test --timeout 60000
-./server/codex.test.ts`. The suite passes on Linux and macOS. On macOS it skips the tests of the
-scripts that run only on the Linux CI host: the self-hosted runner launcher and its build cache
-promoter, `winvm-runner.sh` and `pty-sidecar-attach.sh`.
+| Command | Runs | Rough time (14-core Mac) |
+| --- | --- | --- |
+| `bun test conventions.test.ts` | every convention check | under 1 min |
+| `bun run test:unit` | the unit suite, files in parallel; no herdr | about 5 min |
+| `bun run test:integration` | the files that need herdr, 4 at a time on `ovis-test-1` to `-4` | about 9 min |
+| `bun run test` | the full run: `build`, then `test:unit`, then `test:integration` | about 15 min |
+
+To run one file as the suite does, use `HERDR_TEST_MODE=unit bun test --timeout 60000
+./server/codex.test.ts`. A bare `bun test` that names no file or folder stops at once and names
+these commands: it would run every file serially in one process, for most of an hour. The unit
+suite passes on Linux and macOS. On macOS it skips the tests of the scripts that run only on the
+Linux CI host: the self-hosted runner launcher and its build cache promoter, `winvm-runner.sh`
+and `pty-sidecar-attach.sh`.
 
 ## Branches and pull requests
 
@@ -92,9 +100,10 @@ bun scripts/verify-ui.ts        # probes desktop/phone x dark/light on the dispo
                                 # (`.claude/skills/verify-ui/SKILL.md` covers independent UI QA)
 ```
 
-`bun test` runs the unit and integration suites together. Remote-PC changes also have
-`bun run test:ssh`. Native Windows pane-fit QA has its steps at the top of
-[scripts/windows-pane-fit-qa.ts](scripts/windows-pane-fit-qa.ts).
+`bun run test` runs `build`, the unit suite and then the integration suite. On macOS the
+integration suite needs GNU `timeout` (`brew install coreutils` for `gtimeout`), and some of its
+files still fail there. Remote-PC changes also have `bun run test:ssh`. Native Windows pane-fit
+QA has its steps at the top of [scripts/windows-pane-fit-qa.ts](scripts/windows-pane-fit-qa.ts).
 
 ## Terminology
 

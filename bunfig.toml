@@ -1,2 +1,4 @@
 [test]
-preload = ["./scripts/test-dependencies.ts", "./scripts/test-herdr.ts", "./scripts/test-dom.ts"]
+preload = ["./scripts/test-run.ts", "./scripts/test-dependencies.ts", "./scripts/test-herdr.ts", "./scripts/test-dom.ts"]
+# app/electron is its own package (own bun.lock and node_modules); its tests run from there (desktop-check.yml)
+pathIgnorePatterns = ["app/**"]

@@ -152,3 +152,20 @@ Each worktree has its own dependencies. A merge can add a test dependency such a
 `happy-dom` without updating that worktree's install. Before loading test helpers, check
 direct dependencies and devDependencies against `bun.lock` and point to
 `bun install --frozen-lockfile` when a package is missing or stale.
+
+## 2026-12-23: `bun run test` is the full test run; a bare `bun test` is refused
+
+A bare `bun test` at the root ran every test file one after another in one process: about 1,650
+files whose CI times add up to some 50 minutes, with Bun's 5 s test timeout, without the suites'
+`HERDR_TEST_MODE` (so the unit files reached the `ovis-test` herdr the integration files use),
+and with `app/electron`'s tests, which belong to that package's own `bun.lock` and run from
+`app/electron` in desktop-check.yml. It was not stuck on one file; it was the wrong command.
+
+`bun run test` now builds `dist/` (some integration files serve it), then runs `test:unit` and
+then `test:integration`, each file in its own process with its suite's mode and timeout, the unit
+files in parallel. A preload (`scripts/test-run.ts`) ends a `bun test` that names no file or
+folder, also with `--parallel`, with a message naming these commands. Bun gives a preload none
+of the command's arguments, so it reads the process's command line (`/proc` on Linux, `ps` on
+macOS); on Windows it cannot, and refuses nothing. bunfig's `pathIgnorePatterns` keeps `app/**`
+out of the root's test runs. Naming files or folders (`bun test conventions.test.ts`,
+`bun test ./server/x.test.ts`) and the CI jobs that list files keep working as before.
