@@ -91,7 +91,9 @@ function breakPath(): () => void {
   };
 }
 
-const FLOOD = `python3 -u -c 'import sys,time; [(sys.stdout.write("\\033[H"+(str(i%10)*79+"\\n")*23),sys.stdout.flush(),time.sleep(.01)) for i in range(1500)]'`;
+// paced by the terminal it writes to, not a timed sleep, which macOS stretched from 10 ms to about 60 ms a frame; each
+// test ends it with Ctrl+C
+const FLOOD = `python3 -u -c 'import sys,itertools; [(sys.stdout.write("\\033[H"+(str(i%10)*79+"\\n")*23),sys.stdout.flush()) for i in itertools.count()]'`;
 
 async function flood(paneId: string, command = FLOOD): Promise<void> {
   await Bun.sleep(150); // herdr's attach consumes very early keystrokes
@@ -169,9 +171,9 @@ describe("real terminal output flow control", () => {
     // btop's shape: a frame drawn once on the alternate screen, then only changing cells. herdr's
     // attach stream sends differences, so the frame is in the stream once, at its start.
     const MARK = "STATIC_FRAME_TITLE";
-    const program = `python3 -u -c 'import sys,time,itertools
+    const program = `python3 -u -c 'import sys,itertools
 sys.stdout.write("\\033[?1049h\\033[2J\\033[1;1H${MARK}\\033[2;1H"+"="*60); sys.stdout.flush()
-for i in itertools.count(): sys.stdout.write("".join("\\033[%d;1H%s" % (r, str((i+r)%10)*79) for r in range(5,25))); sys.stdout.flush(); time.sleep(.01)'`;
+for i in itertools.count(): sys.stdout.write("".join("\\033[%d;1H%s" % (r, str((i+r)%10)*79) for r in range(5,25))); sys.stdout.flush()'`;
     const paneId = await pane();
     const operator = await connect(paneId, true, false, server.port, MARK);
     let joiner: Awaited<ReturnType<typeof connect>> | undefined;
@@ -520,8 +522,9 @@ describe("herdr's attach-time terminal queries", () => {
       "saved=$(stty -g)",
       "stty raw -echo",
       "printf '\\033[?1016$p\\033[c'",
-      // --foreground: a background process group could not read the terminal
-      `timeout --foreground 5 head -c 18 > '${replies}'`,
+      // bounded by an alarm perl sets before it becomes head (macOS has no GNU timeout); head stays in the foreground
+      // process group, as a background one could not read the terminal
+      `perl -e 'alarm 5; exec @ARGV or die $!' head -c 18 > '${replies}'`,
       'stty "$saved"',
       `exec '${real}' "$@"`,
       "",
