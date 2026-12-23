@@ -4,6 +4,7 @@
  * check` runs in one group and which would otherwise end with no failure named. What a file leaves running is ended
  * with it. A unit run with one worker and the integration files share this runner's group.
  */
+import "./test-dependencies.ts";
 import { availableParallelism } from "node:os";
 import { probeRustHost, RUST_HOST_FIX, rustSidecarPath } from "../server/pty/host.ts";
 import { readTestTimings, testFiles, testQueue } from "./ci-test-timings.ts";

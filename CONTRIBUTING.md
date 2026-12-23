@@ -35,12 +35,19 @@ another project, with its license.
 ```bash
 git clone https://github.com/devswha/ovis.git
 cd ovis
-bun install
+bun install --frozen-lockfile
 bun run server   # API + WebSocket on :7317
 bun run dev      # Vite on :5173, proxies /api and /ws; run it in a second terminal
 ```
 
-Neither command updates itself; only `bun run start` and the plugin run the updater.
+Only `bun run start` and the plugin run the updater.
+
+Use Bun 1.4.4 to match `packageManager` and CI. Each checkout or worktree needs its own
+`bun install --frozen-lockfile`. Repeat it after any merge or pull that changes `bun.lock`.
+Tests check direct dependencies against the lockfile before loading the test environment.
+
+Run `bun test conventions.test.ts` for all convention checks or `bun run test:unit` for the
+full unit suite.
 
 ## Branches and pull requests
 

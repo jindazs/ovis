@@ -35,8 +35,9 @@ Ovis runs on the computer where your agents work, and your phone or any browser 
 
 ## Install
 
-This fork's herdr plugin always runs this checkout's sources. Prepare them with
-`bun install && bun run build`; `OVIS_FROM_SOURCE` is not required. See
+This fork's herdr plugin always runs this checkout's sources. With Bun 1.4.4, run
+`bun install --frozen-lockfile && bun run build` in each checkout or worktree.
+Repeat after pulling or merging changes to `bun.lock`. No `OVIS_FROM_SOURCE` flag is required. See
 [the fork decisions](docs/DECISIONS.md).
 
 **Desktop app:** [Mac](https://ovis.sh/Ovis-mac-arm64.dmg) ([Intel](https://ovis.sh/Ovis-mac-x64.dmg)) · [Windows](https://ovis.sh/Ovis-win-x64.exe) · [Linux](https://ovis.sh/Ovis-linux-x64.deb) ([all builds](docs/guide.md#the-desktop-app)). It needs nothing else, and its terminals are its own: to see the ones you already have in herdr or the Herdr app, install with the command below instead.

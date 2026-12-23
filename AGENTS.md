@@ -23,6 +23,8 @@ to change. Also read [server/AGENTS.md](server/AGENTS.md) and [src/AGENTS.md](sr
 - Prompt answers go through `POST /api/pane/prompt/answer`, never guessed digit keys.
 
 ## Tests and QA
+- Use Bun 1.4.4 (`packageManager`). Run `bun install --frozen-lockfile` in every checkout and
+  worktree and again after any merge or pull that changes `bun.lock`.
 - Tests, screenshots and recordings never touch the user's herdr session or real state: they use
   the demo or the isolated test session.
 - An Ovis server an agent starts for someone to open binds to this PC's Tailscale address
