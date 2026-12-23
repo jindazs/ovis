@@ -106,9 +106,15 @@ function ratchetBase(env: Record<string, string | undefined> = process.env, cwd:
     if (gitIn(cwd, "cat-file", "-e", `${named}^{commit}`).status !== 0) throw new Error(`RATCHET_BASE ${named} is not in this checkout: fetch it first, as ci.yml's Fast checks does.`);
     return named;
   }
-  const base = gitIn(cwd, "merge-base", "HEAD", "origin/main");
-  if (base.status === 0) return base.stdout.trim();
-  if (env["CI"]) console.log("No base for the ratchets here (no RATCHET_BASE, no origin/main): they compare with nothing.");
+  const bases = ["origin/main", "origin/kanban", "upstream/main"].flatMap((ref) => {
+    const base = gitIn(cwd, "merge-base", "HEAD", ref);
+    return base.status === 0 ? [base.stdout.trim()] : [];
+  });
+  const newest = bases.find((candidate) => bases.every((base) =>
+    base === candidate || gitIn(cwd, "merge-base", "--is-ancestor", base, candidate).status === 0));
+  if (newest) return newest;
+  if (bases.length) throw new Error("The integration bases diverge. Set RATCHET_BASE to the intended commit.");
+  if (env["CI"]) console.log("No base for the ratchets here (no RATCHET_BASE or integration merge-base): they compare with nothing.");
   return null;
 }
 
@@ -122,7 +128,7 @@ const atBase = (base: string, file: string): string | null => {
 };
 
 describe("the ratchets' base", () => {
-  it("is the commit CI names, fails when that commit is not in the checkout, and is else where the branch left origin/main", () => {
+  it("requires the commit CI names or uses the newest integration merge-base", () => {
     const root = mkdtempSync(join(tmpdir(), "ovis-ratchet-base-"));
     try {
       const git = (...args: string[]) => gitIn(root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", ...args);
@@ -133,6 +139,14 @@ describe("the ratchets' base", () => {
       git("update-ref", "refs/remotes/origin/main", first);
       git("commit", "-q", "--allow-empty", "-m", "change");
       expect(ratchetBase({}, root)).toBe(first);
+      const fork = git("rev-parse", "HEAD").stdout.trim();
+      git("branch", "kanban");
+      git("commit", "-q", "--allow-empty", "-m", "work");
+      git("switch", "-q", "kanban");
+      git("commit", "-q", "--allow-empty", "-m", "integration");
+      git("update-ref", "refs/remotes/origin/kanban", "HEAD");
+      git("switch", "-q", "work");
+      expect(ratchetBase({}, root)).toBe(fork);
       expect(ratchetBase({ RATCHET_BASE: first }, root)).toBe(first);
       expect(() => ratchetBase({ RATCHET_BASE: `${"0".repeat(39)}1` }, root)).toThrow("is not in this checkout");
     } finally {

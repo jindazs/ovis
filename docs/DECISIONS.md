@@ -139,3 +139,16 @@ home under the server environment) is main, sibling directories are subs in sort
 and hub accounts have no slot. Accounts without a slot use Account N among the shown accounts
 of that provider. Ovis does not read kd.accounts.json: it must not depend on kanban-dispatch.
 Account keys and identities stay unchanged for visibility and ordering settings.
+
+## 2026-12-23: Compare ratchets with the branch's integration point
+
+Ratchet limits can only shrink from where the branch started. This fork integrates on
+`kanban`, and its stale `origin/main` predates the tools typecheck exclusion list.
+CI supplies `RATCHET_BASE`. Without it, use the merge-base of HEAD with each available
+`origin/main`, `origin/kanban` and `upstream/main`, choosing the candidate that descends
+from all the others. If they diverge, set `RATCHET_BASE` explicitly.
+
+Each worktree has its own dependencies. A merge can add a test dependency such as
+`happy-dom` without updating that worktree's install. Before loading test helpers, check
+direct dependencies and devDependencies against `bun.lock` and point to
+`bun install --frozen-lockfile` when a package is missing or stale.
