@@ -5,7 +5,7 @@
  * on the Windows runners of reusable CI and the remote-bundle workflow (#271).
  */
 import { expect, it, spyOn } from "bun:test";
-import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, watch, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -41,13 +41,9 @@ function completeJson<T>(path: string): T | undefined {
   catch (error) { if (error instanceof SyntaxError) return undefined; throw error; }
 }
 
-/**
- * Waits for the whole JSON in `path`, looking once when the watch starts (it may be there already), again on every
- * change in `dir`, and a last time when `ms` runs out: a change whose event was merged or missed, or a look while the
- * file was busy with no change after it, still counts.
- */
-function watchJson<T>(dir: string, path: string, ms: number): { result: Promise<T>; looked: () => Promise<void>; close: () => Promise<void> } {
-  const watcher = watch(dir);
+/** Poll until the whole file is readable. A directory watch can miss both the partial write and the rename. */
+function watchJson<T>(path: string, ms: number): { result: Promise<T>; looked: () => Promise<void>; close: () => Promise<void> } {
+  let poll: ReturnType<typeof setInterval> | undefined;
   let deadline: ReturnType<typeof setTimeout> | undefined;
   const lookers: (() => void)[] = [];
   const result = new Promise<T>((resolve, reject) => {
@@ -61,21 +57,19 @@ function watchJson<T>(dir: string, path: string, ms: number): { result: Promise<
       return true;
     };
     deadline = setTimeout(() => { if (!look()) reject(new Error(`${path} was not written`)); }, ms);
-    watcher.on("change", () => {
+    poll = setInterval(() => {
       look();
       for (const looker of lookers.splice(0)) looker();
-    });
+    }, 25);
     look();
   });
-  void result.catch(() => {});
+  void result.then(() => clearInterval(poll), () => clearInterval(poll));
   return {
     result,
     looked: () => Promise.race([new Promise<void>((resolve) => lookers.push(resolve)), result.then(() => {})]),
     close: async () => {
       clearTimeout(deadline);
-      const closed = new Promise<void>((resolve) => watcher.once("close", resolve));
-      watcher.close();
-      await closed;
+      clearInterval(poll);
     },
   };
 }
@@ -83,7 +77,7 @@ function watchJson<T>(dir: string, path: string, ms: number): { result: Promise<
 it("waits past a half-written result until the whole file is renamed into place (#2165)", async () => {
   const root = mkdtempSync(join(tmpdir(), "ovis-result-wait-"));
   const path = join(root, "result.json");
-  const waiting = watchJson<{ pid: number }>(root, path, 15_000);
+  const waiting = watchJson<{ pid: number }>(path, 15_000);
   try {
     let settled = false;
     void waiting.result.then(() => { settled = true; }, () => { settled = true; });
@@ -163,7 +157,7 @@ it.skipIf(!onWindows)("starts a desktop child outside the launcher, preserving q
   const script = join(root, "child with spaces.ts");
   const sentinel = "private-launch-sentinel-\"&%!\n한글";
   const previous = process.env["OVIS_START_TEST_SECRET"];
-  const waiting = watchJson<{ pid: number; secret: string; args: string[]; session: number; priority: number }>(root, resultPath, 15_000);
+  const waiting = watchJson<{ pid: number; secret: string; args: string[]; session: number; priority: number }>(resultPath, 15_000);
   writeFileSync(script, `import { watch, existsSync, renameSync, writeFileSync } from 'node:fs';
 import { dlopen, FFIType } from 'bun:ffi';
 const { symbols } = dlopen('kernel32.dll', { ProcessIdToSessionId: { args: [FFIType.u32, FFIType.ptr], returns: FFIType.i32 }, GetCurrentProcess: { args: [], returns: FFIType.ptr }, GetPriorityClass: { args: [FFIType.ptr], returns: FFIType.u32 } });
@@ -239,7 +233,7 @@ probeUser.close(); probeKernel.close();
     if (previous === undefined) delete process.env["OVIS_START_TEST_SECRET"]; else process.env["OVIS_START_TEST_SECRET"] = previous;
     // The child ends itself on its stop file: nothing is signalled by the pid it wrote, which by now may be another
     // process's. Its watch keeps root busy until it exits, which the removal waits out.
-    const acknowledged = child === "running" ? watchJson<Record<string, never>>(root, stoppedPath, 20_000) : undefined;
+    const acknowledged = child === "running" ? watchJson<Record<string, never>>(stoppedPath, 20_000) : undefined;
     writeFileSync(stopPath, "");
     if (acknowledged) {
       try { await acknowledged.result; child = "none"; } finally { await acknowledged.close(); }
@@ -395,7 +389,7 @@ renameSync(${JSON.stringify(`${startedPath}.tmp`)}, ${JSON.stringify(startedPath
       writeFileSync(join(registry, files.status), "interactive_failed: stale attempt");
       // what the started bridge leaves, watched before the start; not its launcher's process, which can be gone before
       // anything looks it up
-      const started = watchJson<{ session: string; cwd: string; entry: string }>(home, startedPath, 30_000);
+      const started = watchJson<{ session: string; cwd: string; entry: string }>(startedPath, 30_000);
       try {
         await windowsHost.start(ssh, { session, herdrPath: "C:\\herdr.exe", inspection });
         const result = await started.result.catch((error: unknown) => {

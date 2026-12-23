@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
@@ -10,7 +11,7 @@ const FIXTURES = join(import.meta.dir, "../../src/lib/fixtures-input-rows");
 const recorded = (path: string): string => readFileSync(join(FIXTURES, path), "utf8");
 
 let root: string;
-let listener: ReturnType<typeof Bun.listen>;
+let listener: Server;
 let socketBefore: string | undefined;
 let pane: { agent: string; argv: string[]; status?: string };
 let screens: { visible: string; live?: string };
@@ -18,7 +19,7 @@ let next: typeof screens | undefined;
 let reads: number;
 let calls: { method: string; params: Record<string, unknown> }[];
 
-beforeEach(() => {
+beforeEach(async () => {
   root = mkdtempSync(join(tmpdir(), "ovis-agent-input-"));
   calls = [];
   screens = { visible: "" };
@@ -27,32 +28,35 @@ beforeEach(() => {
   socketBefore = process.env["HERDR_SOCKET"];
   const socket = join(root, "herdr.sock");
   process.env["HERDR_SOCKET"] = socket;
-  listener = Bun.listen<{ buffer: string }>({
-    unix: socket,
-    socket: {
-      open(socket) { socket.data = { buffer: "" }; },
-      data(socket, chunk) {
-        socket.data.buffer += chunk.toString();
-        if (!socket.data.buffer.includes("\n")) return;
-        const request = JSON.parse(socket.data.buffer) as { id: string; method: string; params?: Record<string, unknown> };
-        calls.push({ method: request.method, params: request.params ?? {} });
-        const result = request.method === "pane.get" ? { pane: {
-          pane_id: "w:p1", workspace_id: "w", tab_id: "w:t1", terminal_id: "t1", cwd: root, focused: false, revision: 0,
-          agent: pane.agent, agent_status: pane.status ?? "idle",
-        } }
-          : request.method === "pane.process_info" ? { process_info: { foreground_processes: [{ pid: 2147483646, argv: pane.argv, cwd: root }] } }
-          : request.method === "pane.read" ? { read: { text: shownBy(request.params?.["source"]) } }
-          : request.method === "agent.prompt" ? {}
-          : null;
-        if (result === null) throw new Error(`unexpected RPC ${request.method}`);
-        socket.end(`${JSON.stringify({ id: request.id, result })}\n`);
-      },
-    },
+  // node:net queues the rest of a large pane.read reply when the Unix socket fills.
+  listener = createServer((peer) => {
+    let buffer = "";
+    peer.setEncoding("utf8");
+    peer.on("data", (chunk) => {
+      buffer += chunk;
+      if (!buffer.includes("\n")) return;
+      const request = JSON.parse(buffer) as { id: string; method: string; params?: Record<string, unknown> };
+      calls.push({ method: request.method, params: request.params ?? {} });
+      const result = request.method === "pane.get" ? { pane: {
+        pane_id: "w:p1", workspace_id: "w", tab_id: "w:t1", terminal_id: "t1", cwd: root, focused: false, revision: 0,
+        agent: pane.agent, agent_status: pane.status ?? "idle",
+      } }
+        : request.method === "pane.process_info" ? { process_info: { foreground_processes: [{ pid: 2147483646, argv: pane.argv, cwd: root }] } }
+        : request.method === "pane.read" ? { read: { text: shownBy(request.params?.["source"]) } }
+        : request.method === "agent.prompt" ? {}
+        : null;
+      if (result === null) throw new Error(`unexpected RPC ${request.method}`);
+      peer.end(`${JSON.stringify({ id: request.id, result })}\n`);
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    listener.once("error", reject);
+    listener.listen(socket, resolve);
   });
 });
 
-afterEach(() => {
-  listener.stop(true);
+afterEach(async () => {
+  await new Promise<void>((resolve) => listener.close(() => resolve()));
   if (socketBefore === undefined) delete process.env["HERDR_SOCKET"];
   else process.env["HERDR_SOCKET"] = socketBefore;
   rmSync(root, { recursive: true, force: true });

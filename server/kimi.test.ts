@@ -8,7 +8,7 @@ import { forgetPaneTranscriptState, forgetTranscriptState, MAX_PAGE_PROMPTS, TRA
 import { recentProcessTable } from "./gjc-runtime.ts";
 import * as herdr from "./herdr/client.ts";
 import { kimiTranscriptForPane, kimiTranscriptPathForPane, kimiWireForPane, kimiWireForWindowsProcesses, parseKimiTranscript } from "./kimi.ts";
-import { processStartedAt } from "./process-start.ts";
+import { processStartedAt, processStartUpperBound } from "./process-start.ts";
 import * as windowsProcesses from "./windows-processes.ts";
 import { tryWindowsProcessTable, windowsTableWatermark, type ProcessRow } from "./windows-processes.ts";
 import type { HerdrPane } from "../shared/protocol.ts";
@@ -35,7 +35,9 @@ const testProcessIdentity = process.platform === "linux" || process.platform ===
 const kimiWireForTestPane = (paneId: string, pids: number[], home: string) => kimiWireForPane(paneId, pids, home, testProcessIdentity);
 let panes = 0;
 const kimiWireForProcesses = (pids: number[], home: string) => kimiWireForTestPane(`w1:p${++panes}`, pids, home);
-const liveLock = (pid = process.pid) => ({ version: 1, token: `${pid}:x`, pid, hostname: hostname(), startedAt: Date.now(), clientIdentity: "kimi_code_cli" });
+// The test process itself can still be inside the uncertainty of its recorded start.
+const lockTime = (pid: number) => Math.max(Date.now(), processStartUpperBound(pid) ?? TEST_PROCESS_START);
+const liveLock = (pid = process.pid) => ({ version: 1, token: `${pid}:x`, pid, hostname: hostname(), startedAt: lockTime(pid), clientIdentity: "kimi_code_cli" });
 
 const WIRE = [
   { type: "metadata", protocol_version: "1.5", created_at: 1793439028458 },
@@ -467,21 +469,22 @@ it("sees a switch typed while the old lock lingers, or written in two pieces", (
   mkdirSync(join(history, ".."), { recursive: true });
   writeFileSync(history, jsonl([{ content: "hello" }]));
   const lockA = join(home, ".kimi-code", "locks", "sessions", "session_a.lock");
-  lock("session_a", liveLock());
+  const first = liveLock();
+  lock("session_a", first);
   expect(kimiWireForTestPane("w6:p1", [process.pid], home)).toBe(wire("session_a"));
   appendFileSync(history, jsonl([{ content: "/sessions" }]));
-  const typed = new Date(Date.now() + 500);
+  const typed = new Date(first.startedAt + 500);
   utimesSync(history, typed, typed);
-  const writing = new Date(Date.now() + 1_000);
+  const writing = new Date(first.startedAt + 1_000);
   utimesSync(wire("session_a"), writing, writing);
   expect(kimiWireForTestPane("w6:p1", [process.pid], home)).toBe(wire("session_a"));
   appendFileSync(history, jsonl([{ content: "/sessions" }]));
-  const typedAgain = new Date(Date.now() + 1_500);
+  const typedAgain = new Date(first.startedAt + 1_500);
   utimesSync(history, typedAgain, typedAgain);
   expect(kimiWireForTestPane("w6:p1", [process.pid], home)).toBeNull();
   rmSync(lockA);
   expect(kimiWireForTestPane("w6:p1", [process.pid], home)).toBeNull();
-  lock("session_a", { ...liveLock(), startedAt: Date.now() + 1_000 });
+  lock("session_a", { ...liveLock(), startedAt: first.startedAt + 1_000 });
   expect(kimiWireForTestPane("w6:p1", [process.pid], home)).toBe(wire("session_a"));
   rmSync(lockA);
   expect(kimiWireForTestPane("w6:p1", [process.pid], home)).toBe(wire("session_a"));
@@ -489,10 +492,10 @@ it("sees a switch typed while the old lock lingers, or written in two pieces", (
   expect(kimiWireForTestPane("w6:p1", [process.pid], home)).toBe(wire("session_a"));
   appendFileSync(history, 'me session_b"}\n');
   expect(kimiWireForTestPane("w6:p1", [process.pid], home)).toBeNull();
-  lock("session_a", { ...liveLock(), startedAt: Date.now() + 2_000 });
+  lock("session_a", { ...liveLock(), startedAt: first.startedAt + 2_000 });
   expect(kimiWireForTestPane("w6:p1", [process.pid], home)).toBe(wire("session_a"));
   appendFileSync(history, jsonl([{ content: "/sessions" }, { content: "x".repeat(1024 * 1024) }]));
-  const later = new Date(Date.now() + 3_000);
+  const later = new Date(first.startedAt + 3_000);
   utimesSync(history, later, later);
   expect(kimiWireForTestPane("w6:p1", [process.pid], home)).toBeNull();
   rmSync(lockA);
