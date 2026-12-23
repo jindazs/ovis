@@ -47,7 +47,10 @@ Use Bun 1.4.4 to match `packageManager` and CI. Each checkout or worktree needs 
 Tests check direct dependencies against the lockfile before loading the test environment.
 
 Run `bun test conventions.test.ts` for all convention checks or `bun run test:unit` for the
-full unit suite.
+full unit suite. To run one file as the suite does, use `HERDR_TEST_MODE=unit bun test --timeout 60000
+./server/codex.test.ts`. The suite passes on Linux and macOS. On macOS it skips the tests of the
+scripts that run only on the Linux CI host: the self-hosted runner launcher and its build cache
+promoter, `winvm-runner.sh` and `pty-sidecar-attach.sh`.
 
 ## Branches and pull requests
 
