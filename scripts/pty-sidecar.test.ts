@@ -283,7 +283,8 @@ describe.skipIf(!("tree" in crateTree()) || !("tree" in crateTree(undefined, ACP
   });
 });
 
-describe("pty-sidecar-attach.sh", () => {
+// Only the Ubuntu attach job runs this release script, which requires modern Bash array handling.
+describe.skipIf(process.platform !== "linux")("pty-sidecar-attach.sh", () => {
   const ATTACH = join(import.meta.dir, "pty-sidecar-attach.sh");
   const LAUNCHERS = ["ovis-launcher-linux-x64", "ovis-launcher-linux-arm64", "ovis-launcher-darwin-universal", "ovis-launcher-windows-x64.exe"];
   function attach(view: string | null, signed?: "good" | "changed", launcher = false): { code: number; uploads: string[]; stderr: string } {

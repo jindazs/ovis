@@ -108,7 +108,8 @@ function setup(state: State = {}) {
   return { run, env, lines, vmCalls, lockFile: join(cache, "winvm-runner", "launcher.lock"), leaseHeld: () => existsSync(join(fake, "lease")) };
 }
 
-describe.skipIf(process.platform === "win32")("winvm-runner.sh", () => {
+// The Linux systemd user unit leases the Windows VM with flock.
+describe.skipIf(process.platform !== "linux")("winvm-runner.sh", () => {
   it("fences and resets winvm before the job and after it, offers it only while its runner listens, and frees it", () => {
     const { run, lines, vmCalls, leaseHeld } = setup({ services: 1 });
     const result = run();

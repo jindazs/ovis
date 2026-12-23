@@ -448,6 +448,8 @@ if (process.env.EDIT_DURING_BUILD) fs.writeFileSync("main.ts", process.env.EDIT_
     return dir;
   };
 
+  // Only the Linux runner host runs the promoter, which uses GNU stat and sha256sum.
+  const withPromoter = it.skipIf(process.platform !== "linux");
   const promoter = join(import.meta.dir, "self-hosted-runner/build-cache-promote.sh");
   function launcher(slots: string[], runs: Record<string, { slots: string[]; pull?: boolean }>, late = 0) {
     const base = temp("ovis-build-cache-launcher-");
@@ -697,7 +699,7 @@ echo "container-of-$slot true 2026-11-10T12:00:00.5Z"
     expect(readdirSync(locks)).toEqual([]);
   }, 60_000);
 
-  it("builds a commit once on the runner when its jobs start together, however slowly GitHub answers the launcher", async () => {
+  withPromoter("builds a commit once on the runner when its jobs start together, however slowly GitHub answers the launcher", async () => {
     const { root, runs } = project();
     const slots = ["s1", "s2", "s3", "s4"];
     const runner = launcher(slots, { "7": { slots } }, 0.5);
@@ -760,7 +762,7 @@ echo "container-of-$slot true 2026-11-10T12:00:00.5Z"
     expect(readdirSync(runner.locks).sort()).toEqual([`.lock-${key}`, `.lock-${key}-8`]);
   }, 60_000);
 
-  it("files a trusted run's build under that run, and nothing for a run GitHub does not confirm for the slot", () => {
+  withPromoter("files a trusted run's build under that run, and nothing for a run GitHub does not confirm for the slot", () => {
     const runner = launcher(["s1", "s2", "s3"], { "100": { slots: ["s1"] } });
     const [mine, theirs, none] = ["a", "b", "c"].map((letter) => letter.repeat(64)) as [string, string, string];
     deliver(join(runner.outboxes, "s1"), mine, built({ "index.html": "<p>" }), "100", "1");
@@ -781,7 +783,7 @@ echo "container-of-$slot true 2026-11-10T12:00:00.5Z"
     expect(readFileSync(join(runner.entries, "100", mine, "index.html"), "utf8")).toBe("<p>");
   });
 
-  it("never restores, in main's run, a build that a pull request's run handed in under the key of main's commit", async () => {
+  withPromoter("never restores, in main's run, a build that a pull request's run handed in under the key of main's commit", async () => {
     const { root } = project();
     const key = keyFor(root);
     const runner = launcher(["s1", "s2", "s3"], { "100": { slots: ["s1"] }, "200": { slots: ["s2", "s3"], pull: true } });
@@ -836,7 +838,7 @@ echo "container-of-$slot true 2026-11-10T12:00:00.5Z"
     expect(readdirSync(runner.locks)).toEqual([]);
   }, 60_000);
 
-  it("builds a commit once in a run even where the cache still holds it by its key alone, from before the launcher's update", async () => {
+  withPromoter("builds a commit once in a run even where the cache still holds it by its key alone, from before the launcher's update", async () => {
     const { root, runs } = project();
     const key = keyFor(root);
     const slots = ["s1", "s2", "s3"];
@@ -854,7 +856,7 @@ echo "container-of-$slot true 2026-11-10T12:00:00.5Z"
     expect(runs()).toBe(0);
   }, 60_000);
 
-  it("leaves a job from before entries were kept per run with a miss and its verdict, once the launcher files them per run", async () => {
+  withPromoter("leaves a job from before entries were kept per run with a miss and its verdict, once the launcher files them per run", async () => {
     const runner = launcher(["s1"], { "7": { slots: ["s1"] } });
     const key = "a".repeat(64);
     const outbox = join(runner.outboxes, "s1");
@@ -870,7 +872,7 @@ echo "container-of-$slot true 2026-11-10T12:00:00.5Z"
     expect(Date.now() - started).toBeLessThan(10_000);
   });
 
-  it("evicts the least recently used entries across runs, with what an older launcher left, and removes a run's directory once it is empty", () => {
+  withPromoter("evicts the least recently used entries across runs, with what an older launcher left, and removes a run's directory once it is empty", () => {
     const runner = launcher(["s1"], { "300": { slots: ["s1"] } });
     const [a, b, c, d, left, fresh] = ["a", "b", "c", "d", "e", "f"].map((letter) => letter.repeat(64)) as [string, string, string, string, string, string];
     const big = { "a.js": "x".repeat(600_000) };
@@ -891,7 +893,7 @@ echo "container-of-$slot true 2026-11-10T12:00:00.5Z"
     expect(readdirSync(join(runner.outboxes, "s1"))).toEqual([`judged-${fresh}`]);
   });
 
-  it("removes an entry whose directories its job left without the owner's write bit, and goes on to the next slot's build either way", () => {
+  withPromoter("removes an entry whose directories its job left without the owner's write bit, and goes on to the next slot's build either way", () => {
     const runner = launcher(["s1"], { "9": { slots: ["s1"] } });
     const [left, key] = ["e".repeat(64), "a".repeat(64)];
     store(runner.entries, left, built({ "index.html": "filed by the key alone" }), 1 << 30);
@@ -908,7 +910,7 @@ echo "container-of-$slot true 2026-11-10T12:00:00.5Z"
     }
   });
 
-  it("moves an old entry it cannot remove out of the names a job reads, and says so once", () => {
+  withPromoter("moves an old entry it cannot remove out of the names a job reads, and says so once", () => {
     const runner = launcher(["s1"], {});
     const left = "e".repeat(64);
     store(runner.entries, left, built({ "index.html": "filed by the key alone" }), 1 << 30);
@@ -920,7 +922,7 @@ echo "container-of-$slot true 2026-11-10T12:00:00.5Z"
     expect(passes.map((pass) => pass.stderr.split("\n").filter((line) => line.includes("could not")).length)).toEqual([1, 0, 0]);
   });
 
-  it("says once that an old entry cannot be moved away, and ends no pass on it", () => {
+  withPromoter("says once that an old entry cannot be moved away, and ends no pass on it", () => {
     const runner = launcher(["s1"], {});
     const left = "e".repeat(64);
     store(runner.entries, left, built({ "index.html": "filed by the key alone" }), 1 << 30);
@@ -937,7 +939,7 @@ echo "container-of-$slot true 2026-11-10T12:00:00.5Z"
     }
   });
 
-  it("clears what an admission cut short left behind, read-only directories included, when it next evicts", () => {
+  withPromoter("clears what an admission cut short left behind, read-only directories included, when it next evicts", () => {
     const runner = launcher(["s1"], { "9": { slots: ["s1"] } });
     const key = "a".repeat(64);
     const left = join(runner.entries, ".new-abc123");
@@ -955,7 +957,7 @@ echo "container-of-$slot true 2026-11-10T12:00:00.5Z"
     }
   });
 
-  it("files nothing for a claim whose run is no plain number, whatever GitHub would say of it", () => {
+  withPromoter("files nothing for a claim whose run is no plain number, whatever GitHub would say of it", () => {
     const odd = ["../escape", "7/../8", "7/", "/7", "-7", "+7", "0x7", "7.0", "7e1", "1".repeat(21), "7 1"];
     const slots = odd.map((_, index) => `s${index}`);
     const runner = launcher(slots, { any: { slots } });
@@ -968,7 +970,7 @@ echo "container-of-$slot true 2026-11-10T12:00:00.5Z"
     expect(slots.map((slot) => readdirSync(join(runner.outboxes, slot)))).toEqual(odd.map((_, index) => [`judged-${String(index).padStart(64, "a")}`]));
   });
 
-  it("never files or evicts through a run's directory that is a link", () => {
+  withPromoter("never files or evicts through a run's directory that is a link", () => {
     const runner = launcher(["s1", "s2"], { "7": { slots: ["s1"] }, "8": { slots: ["s2"] } });
     const [key, other] = ["a".repeat(64), "b".repeat(64)];
     // No job can make one (entries/ is mounted read-only in the runners). What it points at, were it followed:

@@ -683,7 +683,8 @@ const otherCommit = "3".repeat(40);
 const otherLock = "4".repeat(40);
 const cacheBuild = /^docker run --rm --init --name herdr-ci-.+-cache /;
 
-describe.skipIf(process.platform === "win32")("self-hosted runner launcher", () => {
+// The Docker launcher requires a Linux host. The Mac runner uses only the job-started hook.
+describe.skipIf(process.platform !== "linux")("self-hosted runner launcher", () => {
   it("prints its header as --help, and no shell of its own", () => {
     const result = spawnSync("bash", [script, "--help"], { encoding: "utf8" });
     expect(result.status).toBe(0);
@@ -1976,7 +1977,8 @@ describe.skipIf(!isolation.ok)("self-hosted runner job-started hook, isolated", 
   }, 60_000);
 });
 
-describe.skipIf(process.platform === "win32")("build cache promotion", () => {
+// The Linux runner host promotes outboxes with GNU stat and sha256sum.
+describe.skipIf(process.platform !== "linux")("build cache promotion", () => {
   const promoteScript = fileURLToPath(new URL("./self-hosted-runner/build-cache-promote.sh", import.meta.url));
   const key = "a".repeat(64);
   const slot = "herdr-ci-host-3";
