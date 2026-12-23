@@ -47,7 +47,7 @@ import { OmoStatus } from "./omo-status.ts";
 import { omoJobTasks } from "./omo-jobs.ts";
 import { ClaudeSubagentStatus } from "./claude-subagents.ts";
 import { setFilePoolOptions } from "./file-pool.ts";
-import { SLEEP } from "../scripts/fixtures/sleep.ts";
+import { copySleep, SLEEP } from "../scripts/fixtures/sleep.ts";
 
 /**
  * Contract test for Ovis's HTTP + WS surface.
@@ -107,7 +107,7 @@ describe("Grok conversation API", () => {
     utimesSync(events, 200, 200);
     const executable = join(root, "grok");
     const nativeExecutable = join(root, "grok-1.0.52-linux-x86_64");
-    copyFileSync(SLEEP, nativeExecutable); symlinkSync("grok-1.0.52-linux-x86_64", executable); chmodSync(executable, 0o755);
+    copySleep(nativeExecutable); symlinkSync("grok-1.0.52-linux-x86_64", executable); chmodSync(executable, 0o755);
     const created = await workspaceCreate({ cwd: root, label: "ovis-test-grok-api" });
     let app: ReturnType<typeof createServer> | undefined;
     try {
@@ -162,7 +162,7 @@ describe("Grok conversation API", () => {
         if (Date.now() > deadline) throw new Error("Herdr did not apply the second session report");
         await Bun.sleep(50);
       }
-      expect(await (await fetch(url)).json()).toEqual({ source: "scrollback", turns: [], unavailable: "not_found" });
+      expect(await (await fetch(url)).json()).toEqual({ source: "scrollback", turns: [], approval_request: null, unavailable: "not_found" });
     } finally {
       app?.stop(); await workspaceClose(created.workspace.workspace_id);
       forgetTranscriptState(); rmSync(root, { recursive: true, force: true });
@@ -182,7 +182,7 @@ describe("Agy conversation API", () => {
     // Another unheld lock in the same store must never select a conversation.
     writeFileSync(join(root, "presence", "00000000-0000-4000-8000-000000000032.lock"), "");
     const executable = join(root, "agy");
-    copyFileSync(SLEEP, executable); chmodSync(executable, 0o755);
+    copySleep(executable); chmodSync(executable, 0o755);
     const created = await workspaceCreate({ cwd: root, label: "ovis-test-agy-api" });
     let app: ReturnType<typeof createServer> | undefined, db: Database | undefined;
     let monitor: ConversationMonitor | undefined;
@@ -196,7 +196,7 @@ describe("Agy conversation API", () => {
       }
       app = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: join(root, "state") });
       const url = `http://127.0.0.1:${app.port}/api/pane/conversation?pane_id=${encodeURIComponent(paneId)}`;
-      expect(await (await fetch(url)).json()).toEqual({ source: "scrollback", turns: [], unavailable: "unreadable" });
+      expect(await (await fetch(url)).json()).toEqual({ source: "scrollback", turns: [], approval_request: null, unavailable: "unreadable" });
       db = new Database(join(root, "conversations", `${id}.db`));
       db.exec("PRAGMA journal_mode=WAL; CREATE TABLE steps(idx INTEGER PRIMARY KEY, status INTEGER NOT NULL DEFAULT 3)");
       const empty = await (await fetch(url)).json();
@@ -241,7 +241,7 @@ describe("Agy conversation API", () => {
       const local = await fetch(url.replace("/api/pane/", "/api/machines/local/pane/"));
       expect((await local.json()).turns).toHaveLength(1);
       db.exec("DROP TABLE steps");
-      expect(await (await fetch(url)).json()).toEqual({ source: "scrollback", turns: [], unavailable: "unreadable" });
+      expect(await (await fetch(url)).json()).toEqual({ source: "scrollback", turns: [], approval_request: null, unavailable: "unreadable" });
     } finally {
       monitor?.stop(); app?.stop(); db?.close(); await workspaceClose(created.workspace.workspace_id);
       forgetTranscriptState(); rmSync(root, { recursive: true, force: true });
@@ -283,7 +283,7 @@ describe("Muse conversation API", () => {
       // a session no lock ties to this process is never shown, whatever its folder or age
       writeFileSync(join(first, "session.jsonl"), live);
       writeFileSync(join(first, ".session.lock"), `pid=${pid! + 1}\nhost=${hostname()}\n`);
-      expect(await (await fetch(url)).json()).toEqual({ source: "scrollback", turns: [], unavailable: "not_found" });
+      expect(await (await fetch(url)).json()).toEqual({ source: "scrollback", turns: [], approval_request: null, unavailable: "not_found" });
       writeFileSync(join(first, ".session.lock"), `pid=${pid}\nhost=${hostname()}\n`);
       // the scan that found nothing stands for 2 s, as for a fresh Muse that has written no log yet
       let response: Response, body;
@@ -308,13 +308,13 @@ describe("Muse conversation API", () => {
       expect((await fetch(outputUrl)).status).toBe(404);
       const log = join(second, "session.jsonl");
       appendFileSync(log, `${prompt.replace('"runtime.user_intent.accepted"', '"runtime.user_intent.renamed"')}\n`);
-      expect(await (await fetch(url)).json()).toEqual({ source: "scrollback", turns: [], unavailable: "unreadable" });
+      expect(await (await fetch(url)).json()).toEqual({ source: "scrollback", turns: [], approval_request: null, unavailable: "unreadable" });
       writeFileSync(log, `${prompt}\n`);
       expect((await (await fetch(url)).json()).source).toBe("muse-transcript");
       // root reads a file whatever its mode
       if (process.getuid?.() !== 0) {
         chmodSync(log, 0);
-        expect(await (await fetch(url)).json()).toEqual({ source: "scrollback", turns: [], unavailable: "unreadable" });
+        expect(await (await fetch(url)).json()).toEqual({ source: "scrollback", turns: [], approval_request: null, unavailable: "unreadable" });
       }
     } finally {
       app?.stop(); await workspaceClose(created.workspace.workspace_id);
@@ -394,7 +394,7 @@ describe("Devin conversation API", () => {
       bridge = createServer({ port: 0, stateDir: state, devinDbPath: dbPath });
       const response = await fetch(`http://localhost:${bridge.port}/api/pane/conversation?pane_id=${encodeURIComponent(paneId)}`);
       expect(response.status).toBe(200);
-      expect(await response.json()).toEqual({ source: "scrollback", turns: [] });
+      expect(await response.json()).toEqual({ source: "scrollback", turns: [], approval_request: null });
     } finally {
       bridge?.stop();
       await workspaceClose(created.workspace.workspace_id);
@@ -450,7 +450,7 @@ describe("native tool call id and state on GET /api/pane/conversation", () => {
       // Codex is found by the rollout its process holds open: a native stand-in that only sleeps
       const codexExe = join(cwd, "bin", "codex");
       mkdirSync(join(cwd, "bin"));
-      copyFileSync(SLEEP, codexExe); chmodSync(codexExe, 0o755);
+      copySleep(codexExe); chmodSync(codexExe, 0o755);
       const codexCreated = await workspaceCreate({ cwd, label: "herdr-web-ui-test-call-state-codex" });
       workspaces.push(codexCreated.workspace.workspace_id);
       const codex = codexCreated.root_pane.pane_id;
@@ -461,7 +461,7 @@ describe("native tool call id and state on GET /api/pane/conversation", () => {
         await Bun.sleep(50);
       }
       const ompExe = join(cwd, "bin", "omp");
-      copyFileSync(SLEEP, ompExe); chmodSync(ompExe, 0o755);
+      copySleep(ompExe); chmodSync(ompExe, 0o755);
       const ompCreated = await workspaceCreate({ cwd, label: "herdr-web-ui-test-call-state-omp" });
       workspaces.push(ompCreated.workspace.workspace_id);
       const omp = ompCreated.root_pane.pane_id;

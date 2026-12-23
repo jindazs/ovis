@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, expect, it } from "bun:test";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -10,7 +10,7 @@ import { herdrRpc, sessionSnapshot, workspaceClose, workspaceCreate } from "./he
 import type { ConversationPart, ConversationResponse } from "../shared/protocol.ts";
 import { forgetTranscriptState } from "./conversation.ts";
 import { hermesTerminalId, isHermesProcess, processHermesHome } from "./hermes.ts";
-import { SLEEP } from "../scripts/fixtures/sleep.ts";
+import { copySleep } from "../scripts/fixtures/sleep.ts";
 
 interface RunningServer {
   port: number;
@@ -357,7 +357,7 @@ it.skipIf(process.platform !== "linux" && process.platform !== "darwin")("select
   ]);
   hermesStore(fallback, [{ id: fallbackSession, answer: "Answer from the bridge default" }]);
   const executable = join(root, "hermes");
-  copyFileSync(SLEEP, executable);
+  copySleep(executable);
   chmodSync(executable, 0o755);
   const workspaces: string[] = [];
   const servers: RunningServer[] = [];

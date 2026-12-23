@@ -82,7 +82,7 @@ it("serves native Codex conversations and invalidates replaced files even at the
   expect(replaced.history_id).not.toBe(first.history_id);
   expect(replaced.turns.at(-1)?.parts[0]).toMatchObject({ text: `${answerPrefix}Answer two` });
   rmSync(rollout);
-  expect(await read()).toEqual({ source: "scrollback", turns: [], unavailable: "not_found" });
+  expect(await read()).toEqual({ source: "scrollback", turns: [], approval_request: null, unavailable: "not_found" });
 });
 
 it("answers an unchanged conversation with a bodyless 304 and a changed one in full", async () => {
@@ -91,7 +91,8 @@ it("answers an unchanged conversation with a bodyless 304 and a changed one in f
   const first = await fetch(url);
   const etag = first.headers.get("etag");
   expect(first.status).toBe(200);
-  expect(etag).toMatch(/^W\/"[\w-]+"$/);
+  // the conversation's version, then the approval request it carries (none here)
+  expect(etag).toMatch(/^W\/"[\w-]+-approval:none"$/);
   expect(first.headers.get("cache-control")).toBe("no-store");
   await first.json();
   const unchanged = await fetch(url, { headers: { "if-none-match": etag! } });

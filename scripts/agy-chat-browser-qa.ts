@@ -1,14 +1,14 @@
 import "./test-herdr.ts";
 import { Database } from "bun:sqlite";
 import assert from "node:assert/strict";
-import { appendFileSync, chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
 import { resolveAgyStore } from "../server/agy-store.ts";
 import { createServer } from "../server/index.ts";
 import { herdrRpc, sessionSnapshot, workspaceCreate, workspaceClose } from "../server/herdr/client.ts";
-import { SLEEP } from "./fixtures/sleep.ts";
+import { copySleep } from "./fixtures/sleep.ts";
 import { appContext } from "./app-context.ts";
 import { checkChromeTmpdir } from "./chrome-path.ts";
 
@@ -31,7 +31,7 @@ const add = (type: string, content = "", extra = {}) => {
   db.query("INSERT INTO steps(idx) VALUES (?)").run(step_index);
 };
 const executable = join(root, "agy");
-copyFileSync(SLEEP, executable); chmodSync(executable, 0o755);
+copySleep(executable); chmodSync(executable, 0o755);
 let workspace: string | undefined;
 let server: ReturnType<typeof createServer> | undefined;
 let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;

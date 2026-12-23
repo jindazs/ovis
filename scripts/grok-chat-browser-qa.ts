@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { appendFileSync, chmodSync, copyFileSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { herdrRpc, sessionSnapshot } from "../server/herdr/client.ts";
 import { waitUntil } from "./browser-page.ts";
-import { SLEEP } from "./fixtures/sleep.ts";
+import { copySleep } from "./fixtures/sleep.ts";
 import { withLiveBrowser } from "./live-browser-harness.ts";
 
 if (process.platform !== "linux") { console.log("SKIP Grok browser QA stand-in uses Linux /proc"); process.exit(0); }
@@ -24,7 +24,7 @@ await withLiveBrowser({
   const output = (text: string) => event({ sessionUpdate: "tool_call_update", toolCallId: "fictional-call", content: [{ type: "content", content: { type: "text", text } }], status: "completed" });
   writeFileSync(path, user("Show a fictional Grok conversation.") + event({ sessionUpdate: "tool_call", toolCallId: "fictional-call", _meta: { "x.ai/tool": { name: "read_file" } }, title: "Read fictional file", rawInput: { path: "fiction.txt" } }) + output("FIRST ".repeat(900) + "FIRST_END") + event({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Fictional Grok answer." } }));
   const executable = join(root, "grok");
-  copyFileSync(SLEEP, join(root, "grok-1.0.50-linux-x86_64")); symlinkSync("grok-1.0.50-linux-x86_64", executable); chmodSync(executable, 0o755);
+  copySleep(join(root, "grok-1.0.50-linux-x86_64")); symlinkSync("grok-1.0.50-linux-x86_64", executable); chmodSync(executable, 0o755);
 
   const created = await createWorkspace({ cwd: root, label: "ovis-test-grok-browser" });
   const pane = created.root_pane.pane_id;

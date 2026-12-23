@@ -208,7 +208,7 @@ it("does not cache OpenCode image refs while parallel tool results stream in", a
 it("keeps the terminal for a session the store does not hold", async () => {
   await reportSession("ses_notInTheStore");
   try {
-    expect(await read()).toEqual({ source: "scrollback", turns: [] });
+    expect(await read()).toEqual({ source: "scrollback", turns: [], approval_request: null });
   } finally {
     await reportSession(SESSION);
   }

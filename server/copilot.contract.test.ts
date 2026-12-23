@@ -351,7 +351,7 @@ it.skipIf(process.platform !== "linux")("reads the live API without a report, fo
   };
   const url = `http://127.0.0.1:${app.port}/api/pane/conversation?pane_id=${encodeURIComponent(current)}`;
   const read = async () => (await fetch(url)).json() as Promise<{
-    source: string; history_id?: string; cursor?: string;
+    source: string; history_id?: string; cursor?: string; approval_request?: unknown;
     turns: { parts: { text?: string; kind?: string; output_ref?: string }[] }[];
   }>;
   const toolUrl = (ref: string) => `http://127.0.0.1:${app.port}/api/pane/conversation/tool-output?${new URLSearchParams({ pane_id: current, ref })}`;
@@ -402,7 +402,7 @@ it.skipIf(process.platform !== "linux")("reads the live API without a report, fo
     expect((await fetch(toolUrl(outputRef))).status).toBe(404);
     await command(current, pid, ":api-race");
     expect((await readCopilotForeground(pid, true)).state).toBe("unavailable");
-    expect(await read()).toEqual({ source: "scrollback", turns: [] });
+    expect(await read()).toEqual({ source: "scrollback", turns: [], approval_request: null });
     await command(current, pid, ":api-stable");
     expect((await read()).source).toBe("copilot-transcript");
     // herdr 0.9.3 leaves out the argv of a process it finds in uninterruptible sleep (D) or exiting:
@@ -427,7 +427,7 @@ it.skipIf(process.platform !== "linux")("reads the live API without a report, fo
       expect(answers.slice(0, 2)).toEqual(["unread", "read"]);
       answers.length = 0;
       unreadLeft = 2;
-      expect(await read()).toEqual({ source: "scrollback", turns: [] });
+      expect(await read()).toEqual({ source: "scrollback", turns: [], approval_request: null });
       expect(answers).toEqual(["unread", "unread"]);
     } finally { unread.mockRestore(); omoRead.mockRestore(); }
     expect((await read()).source).toBe("copilot-transcript");
@@ -438,7 +438,7 @@ it.skipIf(process.platform !== "linux")("reads the live API without a report, fo
       await Bun.sleep(20);
     }
     await command(current, pid, ":api-reject");
-    expect(await read()).toEqual({ source: "scrollback", turns: [] });
+    expect(await read()).toEqual({ source: "scrollback", turns: [], approval_request: null });
     await command(current, pid, ":api-allow");
     const recovered = await read();
     expect(recovered.source).toBe("copilot-transcript");
@@ -451,7 +451,7 @@ it.skipIf(process.platform !== "linux")("reads the live API without a report, fo
       if (peerPid === undefined) throw new Error("isolated API peer has no foreground process");
       expect((await read()).source).toBe("copilot-transcript");
       await command(peerPane, peerPid, `:api-switch ${first}`);
-      expect(await read()).toEqual({ source: "scrollback", turns: [] });
+      expect(await read()).toEqual({ source: "scrollback", turns: [], approval_request: null });
       await command(peerPane, peerPid, `:api-switch ${second}`);
       expect((await read()).source).toBe("copilot-transcript");
     } finally { await workspaceClose(peer.workspace.workspace_id); }
@@ -461,10 +461,10 @@ it.skipIf(process.platform !== "linux")("reads the live API without a report, fo
     expect(reconnected.source).toBe("copilot-transcript");
     expect(reconnected.history_id).not.toBe(recovered.history_id);
     writeFileSync(file(first), fixture(second, "wrong header"));
-    expect(await read()).toEqual({ source: "scrollback", turns: [] });
+    expect(await read()).toEqual({ source: "scrollback", turns: [], approval_request: null });
     rmSync(file(first));
     symlinkSync(file(second), file(first));
-    expect(await read()).toEqual({ source: "scrollback", turns: [] });
+    expect(await read()).toEqual({ source: "scrollback", turns: [], approval_request: null });
     rmSync(file(first));
     writeFileSync(file(first), original);
     expect((await read()).source).toBe("copilot-transcript");
@@ -647,7 +647,7 @@ it.skipIf(process.platform !== "linux")("retries failed Copilot page reads only 
     append(); fail = true;
     const legacyFailure = await fetch(url);
     expect(legacyFailure.status).toBe(200);
-    expect(await legacyFailure.json()).toEqual({ source: "scrollback", turns: [] });
+    expect(await legacyFailure.json()).toEqual({ source: "scrollback", turns: [], approval_request: null });
     expect(fail).toBe(false);
     for (const query of [`&history_id=${encodeURIComponent(initial.history_id)}`, `&from=${encodeURIComponent(initial.cursor)}`, `&before=${encodeURIComponent(initial.cursor)}`]) {
       append(); fail = true;
@@ -684,7 +684,7 @@ it.skipIf(process.platform !== "linux")("retries failed Copilot page reads only 
       const revoked = await fetch(url + (selector ? `&${selector}=${encodeURIComponent(before.cursor)}` : ""));
       expect(fail).toBe(false);
       expect(revoked.status).toBe(selector ? 409 : 200);
-      if (!selector) expect(await revoked.json()).toEqual({ source: "scrollback", turns: [] });
+      if (!selector) expect(await revoked.json()).toEqual({ source: "scrollback", turns: [], approval_request: null });
     }
     for (const paged of [false, true]) {
       lifecycle(session);
@@ -694,7 +694,7 @@ it.skipIf(process.platform !== "linux")("retries failed Copilot page reads only 
       const changed = await fetch(url + (paged ? `&from=${encodeURIComponent(before.cursor)}` : ""));
       expect(fail).toBe(false);
       expect(changed.status).toBe(paged ? 409 : 200);
-      if (!paged) expect(await changed.json()).toEqual({ source: "scrollback", turns: [] });
+      if (!paged) expect(await changed.json()).toEqual({ source: "scrollback", turns: [], approval_request: null });
     }
     lifecycle(session);
     await fetch(url);
@@ -705,7 +705,7 @@ it.skipIf(process.platform !== "linux")("retries failed Copilot page reads only 
     const replaced = await fetch(url);
     expect(fail).toBe(false);
     expect(replaced.status).toBe(200);
-    expect(await replaced.json()).toEqual({ source: "scrollback", turns: [] });
+    expect(await replaced.json()).toEqual({ source: "scrollback", turns: [], approval_request: null });
     onFailure = () => {};
     const displayed = await (await fetch(url)).json() as { history_id: string };
     expect(displayed.history_id).toBeString();
@@ -845,7 +845,7 @@ it.skipIf(process.platform !== "linux")("never mistakes an explicitly resumed la
   try {
     await startFixture(current, resumed, `--resume=${resumed} --no-proof`);
     const url = `http://127.0.0.1:${app.port}/api/pane/conversation?pane_id=${encodeURIComponent(current)}`;
-    expect(await (await fetch(url)).json()).toEqual({ source: "scrollback", turns: [], hint: "copilot_ui_server" });
+    expect(await (await fetch(url)).json()).toEqual({ source: "scrollback", turns: [], approval_request: null, hint: "copilot_ui_server" });
     expect((await fetch(`${url}&from=stale`)).status).toBe(409);
   } finally {
     await workspaceClose(created.workspace.workspace_id);

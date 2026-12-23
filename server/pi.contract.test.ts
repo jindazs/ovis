@@ -271,7 +271,7 @@ it("answers a session pi has not written yet as an empty conversation, then foll
   // report carries the session too: one without it would drop the session herdr holds)
   await herdrRpc("pane.report_agent", { pane_id: target, source: "herdr:pi", agent: "pi", state: "working", seq: nextSeq(), agent_session_path: fresh });
   try {
-    expect(await read(target)).toEqual({ source: "scrollback", turns: [] });
+    expect(await read(target)).toEqual({ source: "scrollback", turns: [], approval_request: null });
     const stale = await fetch(`http://127.0.0.1:${server.port}/api/pane/conversation?pane_id=${encodeURIComponent(target)}&from=${encodeURIComponent("other:0")}`);
     expect(stale.status).toBe(409);
   } finally {
@@ -283,7 +283,7 @@ it("answers a session pi has not written yet as an empty conversation, then foll
   expect(written.history_id).not.toBe("unwritten:fresh");
   expect(written.turns[0]!.parts).toEqual([{ kind: "text", text: "First prompt" }]);
   rmSync(fresh);
-  expect(await read(target)).toEqual({ source: "scrollback", turns: [], unavailable: "unreadable" });
+  expect(await read(target)).toEqual({ source: "scrollback", turns: [], approval_request: null, unavailable: "unreadable" });
 });
 
 it("distinguishes unwritten sessions with the same filename in different folders", async () => {
@@ -300,11 +300,11 @@ it("distinguishes unwritten sessions with the same filename in different folders
   writeFileSync(fresh, turns("Fresh prompt", "Fresh answer"));
   expect((await read(target)).turns[0]!.parts).toEqual([{ kind: "text", text: "Fresh prompt" }]);
   rmSync(fresh);
-  expect(await read(target)).toEqual({ source: "scrollback", turns: [], unavailable: "unreadable" });
+  expect(await read(target)).toEqual({ source: "scrollback", turns: [], approval_request: null, unavailable: "unreadable" });
   const alias = join(sessionDir, "alias-project");
   symlinkSync(other, alias, "dir");
   await reportSession(join(alias, "shared-name.jsonl"), target);
-  expect(await read(target)).toEqual({ source: "scrollback", turns: [], unavailable: "unreadable" });
+  expect(await read(target)).toEqual({ source: "scrollback", turns: [], approval_request: null, unavailable: "unreadable" });
 });
 
 it.skipIf(process.platform !== "linux")("serves the chat of a pane herdr labels gentle-shell from the pi it runs (#4198)", async () => {
@@ -333,7 +333,7 @@ it.skipIf(process.platform !== "linux")("serves the chat of a pane herdr labels 
   expect([labelled?.agent, labelled?.agent_session ?? null]).toEqual(["gentle-shell", null]);
 
   // herdr keeps no session for that source: only the web UI's extension, in gentle-shell's home, names it
-  expect(await read(target)).toEqual({ source: "scrollback", turns: [], unavailable: "not_found" });
+  expect(await read(target)).toEqual({ source: "scrollback", turns: [], approval_request: null, unavailable: "not_found" });
   mkdirSync(join(home, "herdr-web-ui-ask"), { mode: 0o700 });
   const extension = Bun.serve({ unix: join(home, "herdr-web-ui-ask", `${pid}.sock`), fetch: () => Response.json({ version: 1, flows: [], openCalls: [], pid, sessionFile: file }) });
   try {
@@ -351,5 +351,5 @@ it("falls back to the scrollback when the reported path leaves the store", async
   await reportSession(outside);
   const response = await fetch(`http://127.0.0.1:${server.port}/api/pane/conversation?pane_id=${encodeURIComponent(paneId)}`);
   expect(response.status).toBe(200);
-  expect(await response.json()).toEqual({ source: "scrollback", turns: [], unavailable: "not_found" });
+  expect(await response.json()).toEqual({ source: "scrollback", turns: [], approval_request: null, unavailable: "not_found" });
 });

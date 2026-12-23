@@ -100,16 +100,16 @@ const read = async (paneId: string): Promise<ConversationResponse> => {
 
 it("carries the model a Codex without a session states with the scrollback standing in", async () => {
   expect(await read(codexPane)).toEqual({
-    source: "scrollback", turns: [], unavailable: "not_found", screen: true, metadata: { model: "gpt-6.1-sol", reasoning_effort: "low" },
+    source: "scrollback", turns: [], approval_request: null, unavailable: "not_found", screen: true, metadata: { model: "gpt-6.1-sol", reasoning_effort: "low" },
   });
 });
 
 it("names no model while the terminal is scrolled up to an older Codex frame, and the live one once back at the bottom", async () => {
-  expect(await read(scrolledPane)).toEqual({ source: "scrollback", turns: [], unavailable: "not_found" });
+  expect(await read(scrolledPane)).toEqual({ source: "scrollback", turns: [], approval_request: null, unavailable: "not_found" });
   expect((await paneScrollInfo(scrolledPane))?.offset_from_bottom).toBe(scrolledTop);
   expect((await paneScroll(scrolledPane, 0))?.offset_from_bottom).toBe(0);
   expect(await read(scrolledPane)).toEqual({
-    source: "scrollback", turns: [], unavailable: "not_found", screen: true, metadata: { model: "gpt-6.1-sol", reasoning_effort: "low" },
+    source: "scrollback", turns: [], approval_request: null, unavailable: "not_found", screen: true, metadata: { model: "gpt-6.1-sol", reasoning_effort: "low" },
   });
 });
 
