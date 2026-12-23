@@ -9,7 +9,7 @@
  * HERDR_TEST_MODE=unit points HERDR_SOCKET at a socket that does not exist, so a test that
  * reaches for herdr in a unit run fails instead of working in the user's herdr.
  */
-import { chmodSync, existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { HerdrError, herdrRpc, ping, sessionSnapshot, workspaceCreate } from "../server/herdr/client.ts";
@@ -163,6 +163,9 @@ export async function useTestHerdr(): Promise<string | null> {
     // no network checks for a new herdr version or agent manifests in a test run
     mkdirSync(join(config, "herdr"), { recursive: true });
     if (!existsSync(join(config, "herdr", "config.toml"))) writeFileSync(join(config, "herdr", "config.toml"), "[update]\nversion_check = false\nmanifest_check = false\n");
+    // nor the workspaces of a run before: herdr brings back what its session.json holds, and a workspace a test
+    // left open there (its folder long deleted, its panes dead) reads as busy forever (runtime-move-wait)
+    rmSync(join(config, "herdr", "session.json"), { force: true });
     const path = standIns === null ? {} : { PATH: [agentStandIns(standIns), process.env["PATH"]].filter(Boolean).join(delimiter) };
     Bun.spawn([herdr, "server"], {
       stdin: "ignore",
