@@ -1658,52 +1658,57 @@ describe("a thread of another folder Codex has loaded, as a resume through the p
     expect(await resolve()).toBeNull();
   });
 
-  heldIt("weighs another loaded conversation's answer in any layout Codex shows it in: a link by its target, a table, an escape decoded", async () => {
-    const target = "docs/investigations/codex-resume-picker-cross-folder-session-identification-verification-results-896.md";
-    const shown = `Verification results (${target}:12), as the run left them.`;
-    const rollout = otherFolderThread([{ type: "agent_message", message: shown }]);
+  // a link Codex shows as its label and its target relative to the folder, a `#L12` as `:12`: the other one's screen
+  const layoutTarget = "docs/investigations/codex-resume-picker-cross-folder-session-identification-verification-results-896.md";
+  const layoutShown = `Verification results (${layoutTarget}:12), as the run left them.`;
+  const shownByOther = () => {
+    const rollout = otherFolderThread([{ type: "agent_message", message: layoutShown }]);
     foreground = picker;
-    // Codex shows a link as its label and its target relative to the folder, a `#L12` as `:12`: the
-    // other one's screen
-    screen = `• ${shown}`;
-    const alone = await loaded(other);
+    screen = `• ${layoutShown}`;
+    return rollout;
+  };
+
+  heldIt("finds the conversation whose answer shows a link by its target while it alone is loaded", async () => {
+    const rollout = shownByOther();
+    await loaded(other);
     expect(await resolve()).toBe(rollout);
-    alone.kill();
-    await alone.exited;
-    // in each form Codex shows so: a path in its folder, a file URL, percent-encoded, a <destination>
-    // with a title, references, a path through a symlink to its folder (which the store keeps
-    // resolved while the TUI shows it relative to the folder as it was given), escapes it decodes,
-    // and a table, whose cells it may show as records in another order
-    const forms = [
-      (folder: string) => `[Verification results](${join(folder, target)}:12), as the run left them.`,
-      (folder: string) => `[Verification results](file://${join(folder, target)}#L12), as the run left them.`,
-      (folder: string) => `[Verification results](${join(folder, target).replaceAll("-", "%2D")}:12), as the run left them.`,
-      (folder: string) => `[Verification results](<${join(folder, target)}#L12> "the results"), as the run left them.`,
-      (folder: string) => `[Verification results][results], as the run left them.\n\n[results]: ${join(folder, target)}:12`,
-      (folder: string) => `[Verification results][], as the run left them.\n\n[verification  results]: ${join(folder, target)}:12`,
-      (folder: string) => `[Verification results], as the run left them.\n\n[Verification Results]: <${join(folder, target)}#L12>`,
-      (folder: string) => {
-        symlinkSync(folder, `${folder}-link`);
-        return `[Verification results](${join(`${folder}-link`, target)}#L12), as the run left them.`;
-      },
-      (folder: string) => `[Verification results][report], as the run left them.\n\n[report]: ${join(folder, target)}:12\n[report]: /unrelated/no-evidence.txt`,
-      (folder: string) => `[Verification results][report], as the run left them.\n\n> [report]:\n>   ${join(folder, target)}:12`,
-      (folder: string) => `[Verification results](${join(folder, target).replace("resume-picker", "resume&#45;picker")}:12), as the run l&#101;ft them.`,
-      (folder: string) => `[Verification results](${join(folder, target).replace("picker", "pick%65r")}:12), as the run left them.`,
-      (folder: string) => `[Verification results](${join(folder, target)}:12 "An \\"escaped\\" title"), as the run left them.`,
-      (folder: string) => `[Verification results](file://${join(folder, target)}?download=yes#L12), as the run left them.`,
-      (folder: string) => `| Item | Link |\n| --- | --- |\n| Verification | [results](${join(folder, target)}:12) |\n\nThat is as the run left them.`,
-      (folder: string) => `[Verification results](${join(folder, target)}#L1C2), as the run left them.`,
-    ];
-    for (const [index, form] of forms.entries()) {
+  });
+
+  // in each form Codex shows so: a path in its folder, a file URL, percent-encoded, a <destination>
+  // with a title, references, a path through a symlink to its folder (which the store keeps
+  // resolved while the TUI shows it relative to the folder as it was given), escapes it decodes,
+  // and a table, whose cells it may show as records in another order. One test each: every one loads
+  // and weighs real processes, which on a busy PC takes seconds
+  const layouts: [string, (folder: string) => string][] = [
+    ["a path in its folder", (folder) => `[Verification results](${join(folder, layoutTarget)}:12), as the run left them.`],
+    ["a file URL", (folder) => `[Verification results](file://${join(folder, layoutTarget)}#L12), as the run left them.`],
+    ["a percent-encoded path", (folder) => `[Verification results](${join(folder, layoutTarget).replaceAll("-", "%2D")}:12), as the run left them.`],
+    ["a <destination> with a title", (folder) => `[Verification results](<${join(folder, layoutTarget)}#L12> "the results"), as the run left them.`],
+    ["a full reference", (folder) => `[Verification results][results], as the run left them.\n\n[results]: ${join(folder, layoutTarget)}:12`],
+    ["a collapsed reference matched loosely", (folder) => `[Verification results][], as the run left them.\n\n[verification  results]: ${join(folder, layoutTarget)}:12`],
+    ["a shortcut reference to a <destination>", (folder) => `[Verification results], as the run left them.\n\n[Verification Results]: <${join(folder, layoutTarget)}#L12>`],
+    ["a path through a symlink to its folder", (folder) => {
+      symlinkSync(folder, `${folder}-link`);
+      return `[Verification results](${join(`${folder}-link`, layoutTarget)}#L12), as the run left them.`;
+    }],
+    ["a reference defined twice, the first counting", (folder) => `[Verification results][report], as the run left them.\n\n[report]: ${join(folder, layoutTarget)}:12\n[report]: /unrelated/no-evidence.txt`],
+    ["a reference defined in a block quote", (folder) => `[Verification results][report], as the run left them.\n\n> [report]:\n>   ${join(folder, layoutTarget)}:12`],
+    ["character references decoded", (folder) => `[Verification results](${join(folder, layoutTarget).replace("resume-picker", "resume&#45;picker")}:12), as the run l&#101;ft them.`],
+    ["a percent-encoded letter", (folder) => `[Verification results](${join(folder, layoutTarget).replace("picker", "pick%65r")}:12), as the run left them.`],
+    ["a title with escaped quotes", (folder) => `[Verification results](${join(folder, layoutTarget)}:12 "An \\"escaped\\" title"), as the run left them.`],
+    ["a file URL with a query", (folder) => `[Verification results](file://${join(folder, layoutTarget)}?download=yes#L12), as the run left them.`],
+    ["a table", (folder) => `| Item | Link |\n| --- | --- |\n| Verification | [results](${join(folder, layoutTarget)}:12) |\n\nThat is as the run left them.`],
+    ["a line and column", (folder) => `[Verification results](${join(folder, layoutTarget)}#L1C2), as the run left them.`],
+  ];
+  for (const [index, [layout, form]] of layouts.entries()) {
+    heldIt(`weighs another loaded conversation's answer shown as ${layout}`, async () => {
+      shownByOther();
       const peer = `01a16b22-7e1f-7072-8897-dddddddd${String(index).padStart(4, "0")}`;
       elsewhereThread(peer, [form(join(root, `elsewhere-${peer.slice(-4)}`))]);
-      const both = await loaded(other, peer);
-      expect({ index, found: await resolve() }).toEqual({ index, found: null });
-      both.kill();
-      await both.exited;
-    }
-  });
+      await loaded(other, peer);
+      expect(await resolve()).toBeNull();
+    });
+  }
 
   heldIt("weighs an autolink another loaded conversation answered with, which Codex shows with its address after it", async () => {
     const url = "https://example.com/investigations/codex-resume-picker-cross-folder-results-896";
