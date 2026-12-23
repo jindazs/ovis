@@ -35,10 +35,11 @@ async function pane(f: ReturnType<typeof fixture>, animate = false) {
   workspaces.push(created.workspace.workspace_id);
   const id = created.root_pane.pane_id;
   if (animate) {
-    // A paced real terminal animation, not a test synchronization delay. Start before attaching:
-    // herdr's attach-time terminal queries must never swallow the program's initial keystrokes.
-    await paneSendText(id, `python3 -u -c 'import sys,time,itertools
-for i in itertools.count(): sys.stdout.write("\\033[H"+(str(i%10)*79+"\\n")*23); sys.stdout.flush(); time.sleep(.01)'`);
+    // A real terminal animation, paced by the terminal it writes to: a timed sleep between frames was stretched to
+    // about 60 ms on macOS, too slow to fill the output window in time. Start before attaching: herdr's attach-time
+    // terminal queries must never swallow the program's initial keystrokes.
+    await paneSendText(id, `python3 -u -c 'import sys,itertools
+for i in itertools.count(): sys.stdout.write("\\033[H"+(str(i%10)*79+"\\n")*23); sys.stdout.flush()'`);
     await paneSendKeys(id, ["Enter"]);
   }
   return id;
