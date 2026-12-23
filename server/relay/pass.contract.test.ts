@@ -397,10 +397,13 @@ test("naming the same account again asks the account service nothing more", asyn
 test("naming the same account again asks again while this PC holds no pass (it was not listed a moment ago)", async () => {
   const f = await fixture("grace");
   f.listed.clear();
-  f.hooks.refused = () => f.listed.add("acct_1");
+  const notListed = deferred<void>();
+  f.hooks.refused = () => { f.listed.add("acct_1"); notListed.resolve(); };
   expect((await f.nameAccount("acct_1")).status).toBe(204);
   await f.start();
   await bounded(f.synced);
+  // named again only once the ask the start made was refused: one named while that ask runs is answered by it
+  await bounded(notListed.promise);
   expect((await f.nameAccount("acct_1")).status).toBe(204);
   expect(JSON.parse(await bounded(f.renewal))).toEqual({ type: "relay_pass", pass: expect.stringMatching(/^ovp1\./) });
 });
