@@ -253,13 +253,26 @@ describe("loopback relay", () => {
     expect(Buffer.compare(received, payload)).toBe(0);
   });
 
-  async function stuckUpstream(total: number): Promise<{ client: Socket; relay: { stop(): void }; written: Promise<void>; clientClosed: Promise<void>; upstreamClosed: Promise<void> }> {
-    const upstreamClosed = Promise.withResolvers<void>();
+  async function stuckUpstream(total: number): Promise<{ client: Socket; relay: { stop(): void }; written: Promise<void>; clientClosed: Promise<void>; upstreamClosed: () => Promise<void> }> {
+    let upstream: Socket | undefined;
+    let closed = false;
     const server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: {
-      open(socket) { socket.pause(); },
+      open(socket) { upstream = socket; socket.pause(); },
       data() {},
-      close() { upstreamClosed.resolve(); },
+      close() { closed = true; },
     } });
+    /**
+     * the relay let go of the server's connection. A paused socket may never hear its peer close (macOS often does
+     * not tell it), so the server, still reading nothing, writes a byte at a time until a write finds the connection gone
+     */
+    const upstreamClosed = async () => {
+      const deadline = Date.now() + 20_000;
+      while (!closed) {
+        if (Date.now() > deadline) throw new Error("the relay still holds the server's connection");
+        upstream?.write(new Uint8Array(1));
+        await Bun.sleep(25);
+      }
+    };
     stops.push(() => server.stop(true));
     const relay = loopbackRelay("127.0.0.1", server.port);
     stops.push(() => relay.stop());
@@ -278,26 +291,26 @@ describe("loopback relay", () => {
       written.resolve();
     };
     const client = await Bun.connect({ hostname: "127.0.0.1", port: relay.port, socket: { open: push, drain: push, data() {}, close() { clientClosed.resolve(); } } });
-    return { client, relay, written: written.promise, clientClosed: clientClosed.promise, upstreamClosed: upstreamClosed.promise };
+    return { client, relay, written: written.promise, clientClosed: clientClosed.promise, upstreamClosed };
   }
 
   it("lets go of a server that reads nothing once its client leaves", async () => {
     const { client, written, upstreamClosed } = await stuckUpstream(16 * 1024 * 1024);
     await written;
     client.terminate();
-    await upstreamClosed;
+    await upstreamClosed();
   });
 
   it("lets go of a server that reads nothing when it stops", async () => {
     const { relay, written, upstreamClosed } = await stuckUpstream(16 * 1024 * 1024);
     await written;
     relay.stop();
-    await upstreamClosed;
+    await upstreamClosed();
   });
 
   it("cuts off a client that gets too far ahead of a server that reads nothing", async () => {
     const { clientClosed, upstreamClosed } = await stuckUpstream(RELAY_CLIENT_AHEAD_BYTES + 16 * 1024 * 1024);
-    await Promise.all([clientClosed, upstreamClosed]);
+    await Promise.all([clientClosed, upstreamClosed()]);
   });
 
   // macOS gives its loopback interface 127.0.0.1 alone
