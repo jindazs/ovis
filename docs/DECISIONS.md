@@ -195,3 +195,17 @@ follow-ups due by today's server-local calendar date. `check` counts projects wi
 hygiene signals. It stays separate from `attention`: attention counts only explicit user asks
 and card approvals, things the user must act on. Soft checks never increase attention counts.
 Both dashboard and project-status reads share the same computation and injectable clock.
+
+## 2026-12-26: APNs for new user asks and due follow-ups
+
+`AskAlerts` watches project-status changes and checks every 15 minutes for follow-ups due by
+server-local date. It shares the card alerts' two-second debounce and chat preview truncation.
+A missing `apns-ask-state.json` baselines existing open asks and due follow-ups without sending;
+later candidates are marked before delivery. Marks are pruned when no longer open or due, with
+200 per kind persisted and all live marks retained in memory to avoid repeat alerts on large boards.
+
+Delivery reuses `deliverCard` and the existing `card_approval_enabled` device setting. Preview
+text respects `chat_preview`, and titles and generic bodies follow the device's Japanese/English
+language choice. No iOS change is needed: ovis-ios `NotificationDestination` maps any notification
+with route `dashboard` to the dashboard regardless of kind. Web push is skipped because
+`server/push.ts` alerts are pane-scoped (`pane_id`/`tag`) with no small hook for project alerts.

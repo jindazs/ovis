@@ -1,3 +1,4 @@
+import { AskAlerts } from "./apns/ask-alerts.ts";
 import { CardAlerts } from "./apns/card-alerts.ts";
 import { ChatAlerts } from "./apns/chat-alerts.ts";
 import { dashboardContext } from "./kanban-dashboard.ts";
@@ -722,6 +723,7 @@ export function createServer(
       return Object.entries(readProjectConfig(stateDir).projects).find(([, project]) => projectKey(project.path) === root)?.[0] ?? basename(card.repo_root);
     },
   }) : undefined;
+  const askAlerts = apns.config.configured ? new AskAlerts({ stateDir, apns, statuses: () => kanban.projectStatus() }) : undefined;
   const changeEvents = new ChangeEvents(bootId, { onBoard: (listener) => kanban.onChange(listener), ...core.changeSources }, options.changeEvents);
   const kanbanBoard = kanbanDeps({ queueFirstMessage, sessionChanged: () => core.broadcastAll({ type: "session-changed" }), shellAgents, sessionSnapshot: core.clientSnapshot, usageReport: (refresh) => usage.report(refresh) });
   // a card merged and its branch deleted outside the board closes without the board open, and an agent
@@ -1078,6 +1080,8 @@ export function createServer(
   approvals.resume();
   const unsubscribeChat = chat && core.changeSources.onSession(() => { void chat.changed(); });
   const unsubscribeCards = cardAlerts && kanban.onChange(() => cardAlerts.changed());
+  const unsubscribeAsks = askAlerts && kanban.onChange(() => askAlerts.changed());
+  askAlerts?.start();
   cardAlerts?.changed();
   void chat?.changed();
   apns.changed();
@@ -1097,6 +1101,7 @@ export function createServer(
       });
     },
     stop() {
+      unsubscribeAsks?.(); askAlerts?.stop();
       unsubscribeCards?.(); cardAlerts?.stop();
       unsubscribeChat?.(); chat?.stop();
       const stoppingApns = apns.stop();

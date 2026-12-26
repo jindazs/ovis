@@ -6,7 +6,7 @@ import { readPrivateDocument } from "./devices.ts";
 import type { ApnsMonitor } from "./monitor.ts";
 
 const limit = 200;
-function schedule(fire: () => Promise<void>) {
+export function schedule(fire: () => Promise<void>) {
   const timer = setTimeout(() => { void fire(); }, 2000);
   timer.unref();
   return () => clearTimeout(timer);
