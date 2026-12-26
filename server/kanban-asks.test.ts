@@ -88,9 +88,19 @@ describe("project status and asks store", () => {
     const status = store.projectStatus().App!;
     writeFileSync(path, JSON.stringify({ cards: [], project_status: {
       App: { ...status, future: { todos: [] }, asks: [null, {}, ...bad.map((patch) => ({ ...valid, ...patch })), { ...valid, future: true }] },
-      "Bad/name": status, badText: { ...status, goal: "x".repeat(501) }, badTime: { ...status, reported_at: -1 }, badAsks: { ...status, asks: {} },
+      "Bad/name": status, badText: { ...status, goal: "x".repeat(501) }, missingTexts: { asks: [], reported_at: null }, badTime: { ...status, reported_at: -1 }, badAsks: { ...status, asks: {} },
     } }));
-    expect(reload().projectStatus()).toEqual({ App: status });
+    expect(reload().projectStatus()).toEqual({ App: status, badText: { ...status, goal: null, asks: [] }, missingTexts: { ...status, asks: [], reported_at: null } });
+  });
+
+  it("keeps asks when individual loaded report fields are missing or invalid", () => {
+    const { store, path, reload } = fixture();
+    const ask = create(store);
+    const status = store.projectStatus().App!;
+    for (const patch of [{ goal: 3, report: "x".repeat(501), next: "One\nTwo" }, { goal: undefined, report: undefined, next: undefined }]) {
+      writeFileSync(path, JSON.stringify({ cards: [], project_status: { App: { ...status, ...patch } } }));
+      expect(reload().projectStatus().App).toEqual({ ...status, goal: null, report: null, next: null, asks: [ask] });
+    }
   });
 
   it("never reuses global ids after closing, trimming or reload, including a lost counter", () => {

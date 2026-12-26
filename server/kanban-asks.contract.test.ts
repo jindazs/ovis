@@ -1,0 +1,250 @@
+import { afterEach, describe, expect, it, mock } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { KanbanUserAsk } from "../shared/kanban.ts";
+import type { PaneSendRequest, PaneSendResponse, SessionSnapshot } from "../shared/protocol.ts";
+import { accountRouteAction, accountReadAllowed } from "./account/account-row-rights.ts";
+import { DISPATCH_READS, dispatchMutationRegistered } from "./dispatch-routes.ts";
+import { handleKanbanRequest, KanbanStore, type KanbanDeps } from "./kanban.ts";
+import { PendingInputError } from "./pending-input.ts";
+
+// Only fake snapshots/sends and disposable state: no herdr session or real user data.
+const roots: string[] = [];
+afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+const base = "/api/kanban";
+const createPath = `${base}/projects/Project%20%E6%97%A5%E6%9C%AC%E8%AA%9E/asks`;
+const statusPath = createPath.replace(/asks$/, "status");
+const answerPath = `${base}/asks/answer`;
+const resolvePath = `${base}/asks/resolve`;
+const cancelPath = `${base}/asks/cancel`;
+const readPath = `${base}/project-status`;
+function fixture() {
+  const root = mkdtempSync(join(tmpdir(), "ovis-ask-contract-")); roots.push(root);
+  const store = new KanbanStore(root, () => 100);
+  const ask = store.createAsk("Project 日本語", { kind: "question", text: "Choose?", options: ["Yes", "No"] });
+  const panes = [{ pane_id: "fake:dispatcher", workspace_id: "fake", cwd: root, agent: "claude", agent_status: "idle" }];
+  const snapshot = { workspaces: [{ workspace_id: "project", label: "Project 日本語", worktree: { repo_root: root, repo_name: "repo", is_linked_worktree: false } }], panes } as unknown as SessionSnapshot;
+  const config = (value: unknown) => writeFileSync(join(root, "projects.json"), JSON.stringify(value));
+  config({ dispatcher: { pane_id: panes[0]!.pane_id }, projects: { "Project 日本語": { path: root } } });
+  const deps = { sessionSnapshot: async () => snapshot, now: () => 123, git: mock(() => { throw new Error("asks must not read git"); }) } as unknown as KanbanDeps;
+  const send = mock<(request: PaneSendRequest) => Promise<PaneSendResponse>>(async (request) => ({ ok: true, request_id: request.request_id, pane_id: request.pane_id, state: "queued", duplicate: false }));
+  const options = { stateDir: root, sendPane: send };
+  const request = async (path: string, method: string, body?: unknown, selected = store) => (await handleKanbanRequest(new Request(`http://localhost${path}`, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }), path, selected, deps, { timeout() {} }, options))!;
+  const post = (body: Record<string, unknown>, path = answerPath, selected = store) => request(path, "POST", body, selected);
+  const body = { id: ask.id, revision: 0, request_id: "one", option: "Yes", text: " Comment " };
+  return { root, store, ask, panes, deps, send, options, request, post, body, config };
+}
+const code = async (response: Response) => (await response.json() as { error: { code: string } }).error.code;
+
+describe("project asks API with fake dependencies", () => {
+  it("creates, reports, clears, resolves and cancels with persisted results and idempotent final states", async () => {
+    const f = fixture();
+    const made = await f.post({ kind: "action", text: "  Help\nplease  ", blocking: true }, createPath);
+    expect(made.status).toBe(201);
+    const { ask } = await made.json() as { ask: KanbanUserAsk };
+    expect(ask).toMatchObject({ project: "Project 日本語", revision: 0, state: "open", text: "Help\nplease", options: [], card_id: null, blocking: true });
+    const put = await f.request(statusPath, "PUT", { goal: " Goal ", report: "First\nSecond", next: "Next" });
+    expect(put.status).toBe(200);
+    expect(await put.json()).toMatchObject({ project: "Project 日本語", status: { goal: "Goal", report: "First\nSecond", next: "Next", reported_at: 100 } });
+    expect(await (await f.request(statusPath, "PUT", { goal: "", next: null })).json()).toMatchObject({ status: { goal: null, next: null, report: "First\nSecond" } });
+    const resolved = await f.post({ id: ask.id, answer_text: " Done " }, resolvePath);
+    expect(resolved.status).toBe(200);
+    const resolvedBody = await resolved.json();
+    expect(resolvedBody).toMatchObject({ ask: { state: "resolved", revision: 1, answer: { source: "kd", text: "Done", option: null, request_id: null } } });
+    expect(await (await f.post({ id: ask.id }, resolvePath)).json()).toEqual(resolvedBody);
+    expect(await code(await f.post({ id: ask.id }, cancelPath))).toBe("ask_resolved");
+    const cancelled = await f.post({ id: f.ask.id, reason: " Obsolete " }, cancelPath);
+    const cancelledBody = await cancelled.json();
+    expect(cancelledBody).toMatchObject({ ask: { state: "cancelled", cancel_reason: "Obsolete", revision: 1 } });
+    expect(await (await f.post({ id: f.ask.id }, cancelPath)).json()).toEqual(cancelledBody);
+    expect(await code(await f.post({ id: f.ask.id }, resolvePath))).toBe("ask_cancelled");
+    expect(new KanbanStore(f.root).projectStatus()).toEqual(f.store.projectStatus());
+  });
+
+  it("returns status records and deduplicated attention without git or services", async () => {
+    const f = fixture();
+    const card = f.store.add("Approval", "", "project");
+    f.store.change(card.id, { awaiting_approval: true });
+    f.store.createAsk("Project 日本語", { kind: "approval", text: "Approve?", card_id: card.id });
+    f.store.createAsk("Unknown", { kind: "action", text: "Help" });
+    const res = await f.request(readPath, "GET");
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ project_status: f.store.projectStatus(), attention: { count: 3, projects: [{ project: "Project 日本語", count: 2 }, { project: "Unknown", count: 1 }] } });
+    f.store.answerAsk(f.ask.id, 0, { text: "", option: "Yes", at: 123, source: "ui", request_id: "record" });
+    expect(await (await f.request(readPath, "GET")).json()).toMatchObject({ attention: { count: 2 } });
+    expect(f.deps.git).not.toHaveBeenCalled();
+  });
+
+  it("records a successful send once, peeks replay receipts, and survives resolution and restart without resending", async () => {
+    const f = fixture();
+    const result = await f.post(f.body);
+    expect(result.status).toBe(200);
+    const first = await result.json() as { send: PaneSendResponse };
+    expect(first).toMatchObject({ ask: { state: "answered", revision: 1, answer: { text: "Comment", option: "Yes", at: 123, source: "ui", request_id: "one" } } });
+    expect(f.send).toHaveBeenCalledWith({ pane_id: "fake:dispatcher", request_id: `kanban-ask:${f.ask.id}:one`, delivery: "queue", agent_only: true, text: `[Project 日本語] Q#${f.ask.id}: Yes — Comment [ask:${f.ask.id}]` });
+    Object.assign(f.options, { peekPaneSend: async (paneId: string, requestId: string) => {
+      expect(paneId).toBe("fake:dispatcher"); expect(requestId).toBe(`kanban-ask:${f.ask.id}:one`);
+      return { ...first.send, duplicate: true };
+    } });
+    f.deps.sessionSnapshot = async () => { throw new Error("replays must not discover the dispatcher"); };
+    expect(await (await f.post(f.body)).json()).toMatchObject({ duplicate: true, send: { duplicate: true }, ask: { revision: 1 } });
+    f.store.resolveAsk(f.ask.id);
+    expect(await (await f.post(f.body)).json()).toMatchObject({ duplicate: true, ask: { state: "resolved", revision: 2 } });
+    expect(await (await f.post(f.body, answerPath, new KanbanStore(f.root))).json()).toMatchObject({ duplicate: true, dispatcher_pane_id: null, ask: { state: "resolved" } });
+    expect(f.send).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["sent", "queued", "held"] as const)("accepts %s and supports text-only and option-only messages", async (state) => {
+    const f = fixture();
+    f.send.mockImplementation(async (request) => ({ ok: true, state, duplicate: false, pane_id: request.pane_id, request_id: request.request_id }));
+    expect(await (await f.post({ ...f.body, text: undefined })).json()).toMatchObject({ ask: { state: "answered", answer: { text: "", option: "Yes" } } });
+    expect(f.send.mock.calls[0]![0].text).toBe(`[Project 日本語] Q#${f.ask.id}: Yes [ask:${f.ask.id}]`);
+    const other = f.store.createAsk("Other", { kind: "question", text: "Free text" });
+    await f.post({ id: other.id, revision: 0, request_id: "one", text: "Only text" });
+    expect(f.send.mock.calls[1]![0].text).toBe(`[Other] Q#${other.id}: Only text [ask:${other.id}]`);
+    expect(f.send.mock.calls[1]![0].request_id).not.toBe(f.send.mock.calls[0]![0].request_id);
+  });
+
+  it("rejects stale revisions and already answered requests with the current ask", async () => {
+    const f = fixture();
+    const stale = await f.post({ ...f.body, revision: 10 });
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toMatchObject({ error: { code: "stale_ask" }, ask: f.ask });
+    expect(f.send).not.toHaveBeenCalled();
+    await f.post(f.body);
+    const answered = await f.post({ ...f.body, request_id: "different" });
+    expect(answered.status).toBe(409);
+    expect(await answered.json()).toMatchObject({ error: { code: "stale_ask" }, ask: { state: "answered", revision: 1 } });
+    expect(f.send).toHaveBeenCalledTimes(1);
+  });
+
+  it("rechecks state after dispatcher discovery and after send before recording", async () => {
+    const f = fixture();
+    const snapshot = await f.deps.sessionSnapshot();
+    f.deps.sessionSnapshot = async () => { f.store.cancelAsk(f.ask.id); return snapshot; };
+    expect(await (await f.post(f.body)).json()).toMatchObject({ error: { code: "stale_ask" }, ask: { state: "cancelled" } });
+    expect(f.send).not.toHaveBeenCalled();
+    const other = f.store.createAsk("Other", { kind: "action", text: "Help" });
+    f.deps.sessionSnapshot = async () => snapshot;
+    f.send.mockImplementation(async (request) => { f.store.resolveAsk(other.id); return { ok: true, state: "sent", duplicate: false, pane_id: request.pane_id, request_id: request.request_id }; });
+    const raced = await f.post({ id: other.id, revision: 0, request_id: "race", text: "Comment" });
+    expect(raced.status).toBe(409);
+    expect(await raced.json()).toMatchObject({ error: { code: "stale_ask" }, ask: { state: "resolved", answer: null } });
+  });
+
+  it("shares concurrent identical answers and rejects another request while in flight", async () => {
+    const f = fixture();
+    let release!: () => void;
+    let started!: () => void;
+    const sending = new Promise<void>((resolve) => { started = resolve; });
+    f.send.mockImplementation(async (request) => { await new Promise<void>((resolve) => { release = resolve; started(); }); return { ok: true, state: "sent", duplicate: false, pane_id: request.pane_id, request_id: request.request_id }; });
+    const first = f.post(f.body), same = f.post(f.body);
+    await sending;
+    expect(await code(await f.post({ ...f.body, request_id: "other" }))).toBe("ask_in_flight");
+    release();
+    expect(await (await first).json()).toEqual(await (await same).json());
+    expect(f.send).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["refused", "uncertain"] as const)("leaves %s sends open and records no answer", async (state) => {
+    const f = fixture();
+    f.send.mockImplementation(async (request) => ({ ok: false, state, duplicate: false, pane_id: request.pane_id, request_id: request.request_id }));
+    expect(await (await f.post(f.body)).json()).toMatchObject({ ask: { state: "open", revision: 0, answer: null }, send: { state } });
+    expect(f.send).toHaveBeenCalledTimes(1);
+    expect(new KanbanStore(f.root).getAsk(f.ask.id)).toEqual(f.ask);
+  });
+
+  it.each([["request_id_conflict", 409], ["pending_limit", 503]] as const)("maps %s send errors", async (error, status) => {
+    const f = fixture();
+    f.send.mockRejectedValue(new PendingInputError(error, "fixture"));
+    expect((await f.post(f.body)).status).toBe(status);
+    expect(f.store.getAsk(f.ask.id)).toEqual(f.ask);
+    expect(f.send).toHaveBeenCalledTimes(1);
+  });
+
+  it("requires a choice for ambiguous dispatchers and rejects missing, none and mismatched dispatchers", async () => {
+    const f = fixture();
+    expect(await code(await f.post({ ...f.body, dispatcher_pane_id: "wrong" }))).toBe("dispatcher_mismatch");
+    f.panes.splice(0);
+    expect(await code(await f.post(f.body))).toBe("dispatcher_not_found");
+    f.config({ projects: {} });
+    expect(await code(await f.post(f.body))).toBe("dispatcher_not_found");
+    f.config({ dispatcher: { cwd: f.root } });
+    f.panes.push(...["fake:a", "fake:b"].map((pane_id) => ({ pane_id, workspace_id: "fake", cwd: f.root, agent: "claude", agent_status: "idle" })));
+    expect(await code(await f.post(f.body))).toBe("dispatcher_ambiguous");
+    expect(await code(await f.post({ ...f.body, dispatcher_pane_id: "wrong" }))).toBe("dispatcher_ambiguous");
+    expect(f.send).not.toHaveBeenCalled();
+    expect((await f.post({ ...f.body, dispatcher_pane_id: "fake:b" })).status).toBe(200);
+    expect(f.send.mock.calls[0]![0].pane_id).toBe("fake:b");
+  });
+
+  it("returns 404 when native sends are unavailable or the ask is missing", async () => {
+    const f = fixture();
+    Object.assign(f.options, { sendPane: undefined });
+    expect((await f.post(f.body)).status).toBe(404);
+    for (const path of [answerPath, resolvePath, cancelPath]) {
+      const response = await f.post({ ...f.body, id: 999 }, path);
+      expect(response.status).toBe(404);
+      expect(await code(response)).toBe("ask_not_found");
+    }
+    expect(f.store.getAsk(f.ask.id)).toEqual(f.ask);
+  });
+
+  it("registers the new endpoints with the same account drive/read policy", () => {
+    for (const [path, method] of [[createPath, "POST"], [statusPath, "PUT"], [answerPath, "POST"], [resolvePath, "POST"], [cancelPath, "POST"]]) {
+      expect(dispatchMutationRegistered(method!, path!)).toBe(true);
+      expect(accountRouteAction(method!, path!)).toEqual({ action: "drive" });
+      expect(dispatchMutationRegistered("DELETE", path!)).toBe(false);
+    }
+    expect(DISPATCH_READS.has(readPath)).toBe(true);
+    expect(accountReadAllowed("GET", readPath)).toBe(true);
+  });
+
+  it("validates project names consistently across request, asks and status routes", async () => {
+    const f = fixture();
+    for (const suffix of ["request", "asks", "status"]) for (const name of ["%zz", "%20", "A%2FB", "A%5CB"]) {
+      const response = await f.request(`${base}/projects/${name}/${suffix}`, suffix === "asks" ? "POST" : "PUT", { summary: "x", kind: "question", text: "x" });
+      expect(response.status).toBe(400);
+      expect(await code(response)).toBe("invalid_project");
+    }
+  });
+
+  it("validates create, resolve, cancel and status payloads, limits, methods and JSON", async () => {
+    const f = fixture();
+    for (const body of [{}, { kind: "bad", text: "x" }, { kind: "question", text: "" }, { kind: "action", text: "x", options: ["A", " A "] }, { kind: "question", text: "x", blocking: "yes" }]) {
+      expect(await code(await f.post(body, createPath))).toBe("invalid_ask");
+    }
+    for (const path of [resolvePath, cancelPath]) {
+      for (const id of [undefined, "1", 0, -1, 1.5]) expect(await code(await f.post({ id }, path))).toBe("invalid_ask");
+      const field = path === resolvePath ? "answer_text" : "reason";
+      for (const value of [null, 3, "", "x".repeat(1001)]) expect(await code(await f.post({ id: f.ask.id, [field]: value }, path))).toBe("invalid_ask");
+    }
+    for (const body of [{ goal: 3 }, { report: "x".repeat(501) }, { next: "One\nTwo" }]) expect(await code(await f.request(statusPath, "PUT", body))).toBe("invalid_status");
+    for (let i = 1; i < 30; i++) f.store.createAsk(f.ask.project, { kind: "question", text: "x" });
+    const limited = await f.post({ kind: "question", text: "x" }, createPath);
+    expect(limited.status).toBe(409); expect(await code(limited)).toBe("too_many_asks");
+    for (const path of [createPath, statusPath, answerPath, resolvePath, cancelPath, readPath]) {
+      expect(await code(await f.request(path, "DELETE", {}))).toBe("method_not_allowed");
+      if (path === readPath) continue;
+      const method = path === statusPath ? "PUT" : "POST";
+      for (const raw of ["{", "[]", "null"]) {
+        const res = (await handleKanbanRequest(new Request(`http://localhost${path}`, { method, body: raw }), path, f.store, f.deps, { timeout() {} }, f.options))!;
+        expect(res.status).toBe(400);
+      }
+    }
+    expect(f.send).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { id: 0 }, { id: "1" }, { revision: -1 }, { revision: 1.5 }, { revision: undefined },
+    { request_id: "" }, { request_id: "bad id" }, { request_id: "x".repeat(129) }, { locale: "fr" }, { locale: null },
+    { dispatcher_pane_id: "" }, { dispatcher_pane_id: 1 }, { option: "Unknown" }, { option: null }, { option: 3 },
+    { option: undefined, text: "" }, { text: null }, { text: 3 }, { text: "x".repeat(1001) },
+  ])("rejects malformed answer %j", async (patch) => {
+    const f = fixture();
+    expect((await f.post({ ...f.body, ...patch })).status).toBe(400);
+    expect(f.store.getAsk(f.ask.id)).toEqual(f.ask);
+    expect(f.send).not.toHaveBeenCalled();
+  });
+});

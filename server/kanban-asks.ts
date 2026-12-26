@@ -4,6 +4,16 @@ import { isJsonObject } from "./http.ts";
 export class KanbanAskValidation extends Error {
   constructor(readonly code: string, message: string) { super(message); }
 }
+export class KanbanAskNotFound extends Error {
+  readonly code = "ask_not_found";
+  constructor() { super("no ask with that id"); }
+}
+export function askProject(encoded: string): string {
+  let project: string;
+  try { project = decodeURIComponent(encoded); } catch { throw new KanbanAskValidation("invalid_project", "project must be URL encoded correctly"); }
+  if (!validAskProject(project)) throw new KanbanAskValidation("invalid_project", "project must be a non-empty name without path separators");
+  return project;
+}
 const invalid = (message: string): never => { throw new KanbanAskValidation("invalid_ask", message); };
 export const validAskProject = (project: unknown): project is string => typeof project === "string" && !!project.trim() && !/[/\\]/.test(project);
 export const askInteger = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
@@ -77,8 +87,9 @@ export function trimAsks(asks: KanbanUserAsk[]): KanbanUserAsk[] {
 }
 export function projectStatusOf(value: unknown, project: string): KanbanProjectStatus | null {
   if (!validAskProject(project) || !isJsonObject(value) || !Array.isArray(value["asks"]) || !(value["reported_at"] === null || timestamp(value["reported_at"]))) return null;
-  try {
-    if (["goal", "report", "next"].some((key) => value[key] === undefined)) return null;
-    return { ...emptyProjectStatus(), ...statusPatch(value), reported_at: value["reported_at"] as number | null, asks: trimAsks(value["asks"].map((ask) => askOf(ask, project)).filter((ask): ask is KanbanUserAsk => ask !== null)) };
-  } catch { return null; }
+  const texts = emptyProjectStatus();
+  for (const key of ["goal", "report", "next"] as const) {
+    try { texts[key] = statusPatch({ [key]: value[key] })[key] ?? null; } catch { texts[key] = null; }
+  }
+  return { ...texts, reported_at: value["reported_at"] as number | null, asks: trimAsks(value["asks"].map((ask) => askOf(ask, project)).filter((ask): ask is KanbanUserAsk => ask !== null)) };
 }

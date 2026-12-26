@@ -16,7 +16,7 @@ export const TAILSCALE_CONTROLS = { serve: "/api/access/tailscale/serve", open: 
 
 // P5: driving the terminal on this PC, not administering its relay or other PCs.
 export const LOCAL_DRIVE_POSTS: readonly string[] = [
-  "kanban/approval", "pane/approval", "kanban/cards", "kanban/update", "kanban/image", "kanban/image/delete", "kanban/delete", "kanban/start", "kanban/close",
+  "kanban/approval", "kanban/asks/answer", "kanban/asks/resolve", "kanban/asks/cancel", "pane/approval", "kanban/cards", "kanban/update", "kanban/image", "kanban/image/delete", "kanban/delete", "kanban/start", "kanban/close",
   "pane/send", "pane/pending/action", "pane/input", "pane/keys", "pane/find", "pane/scroll", "pane/rename", "pane/close", "pane/image", "pane/image/delete",
   "pane/split", "pane/zoom", "pane/swap", "pane/move", "pane/resize", "pane/clear", "pane/focus",
   "pane/prompt/answer", "layout/ratio", "workspace/create", "workspace/rename", "workspace/close",
@@ -63,15 +63,19 @@ export const SERVER_BROWSER_DRIVES = /^\/api\/browser\/tabs\/[A-Za-z0-9_-]{1,64}
 
 export const KANBAN_REQUEST_ROUTE = /^\/api\/kanban\/projects\/[^/]+\/request$/;
 
+export const KANBAN_STATUS_ROUTE = /^\/api\/kanban\/projects\/[^/]+\/status$/;
+export const KANBAN_ASKS_ROUTE = /^\/api\/kanban\/projects\/[^/]+\/asks$/;
+
 export function dispatchMutationRegistered(method: string, pathname: string): boolean {
-  if (method === "PUT" && KANBAN_REQUEST_ROUTE.test(pathname)) return true;
+  if (method === "POST" && KANBAN_ASKS_ROUTE.test(pathname)) return true;
+  if (method === "PUT" && (KANBAN_REQUEST_ROUTE.test(pathname) || KANBAN_STATUS_ROUTE.test(pathname))) return true;
   if ((method === "PUT" || method === "POST") && SERVER_BROWSER_DRIVES.test(pathname)) return true;
   const row = pathname.replace(/^\/api\/devices\/[0-9a-f]{16}$/, "/api/devices/:id");
   return Object.entries(DISPATCH_MUTATIONS).some(([verb, paths]) => verb === method && paths.some(path => path === row));
 }
 
 export const DISPATCH_READS: ReadonlySet<string> = new Set([
-  "apns/status", "apns/settings", "events", "kanban", "kanban/dashboard", "kanban/image",
+  "apns/status", "apns/settings", "events", "kanban", "kanban/dashboard", "kanban/project-status", "kanban/image",
   "machines", "preferences", "seen", "session", "sessions/history", "health", "agent-tools/always", "system", "herdr-ui", "devices", "access",
   "account/introduction", "account/status", "push", "relay", "updates", "updates/notes", "updates/installed", "runtime/move",
   "usage", "usage/statusline", "usage/login", "usage/login/prompt", "voice", "fonts", "cliproxy", "cliproxy/login", "telemetry",

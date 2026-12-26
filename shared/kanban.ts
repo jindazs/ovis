@@ -18,7 +18,7 @@
  *    Status fields accept null or "" to clear; omitted fields stay unchanged. Resolve/cancel are
  *    idempotent for the same final state. Answer requires option or text, and option must match.
  *    Validation: 400 invalid_project/invalid_ask/invalid_status/invalid_revision/invalid_request_id/
- *    invalid_locale/invalid_dispatcher_pane_id. Conflicts: 409 ask_not_found, too_many_asks,
+ *    invalid_locale/invalid_dispatcher_pane_id. Missing ask: 404 ask_not_found. Conflicts: 409 too_many_asks,
  *    ask_id_exhausted, stale_ask (includes current ask), already_answered, ask_cancelled/ask_resolved,
  *    ask_in_flight, dispatcher_ambiguous/dispatcher_not_found/dispatcher_mismatch, request_id_conflict.
  *    Native sends unavailable: 404 not_found. Delivery errors follow approval's send error codes.

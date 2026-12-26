@@ -6,7 +6,10 @@
  * that cannot go on safely, and each step is skipped when it is already done, so a close that
  * stopped is retried as it is.
  */
-import { askAnswer, askInput, askInteger, askText, emptyProjectStatus, isClosedAsk, KanbanAskValidation, projectStatusOf, statusPatch, trimAsks, validAskProject, type CreateAskInput, type StatusPatch } from "./kanban-asks.ts";
+import { askAnswer, askInput, askProject, KanbanAskNotFound, askInteger, askText, emptyProjectStatus, isClosedAsk, KanbanAskValidation, projectStatusOf, statusPatch, trimAsks, validAskProject, type CreateAskInput, type StatusPatch } from "./kanban-asks.ts";
+import { kanbanAskAnswer } from "./kanban-ask-answer.ts";
+import { kanbanAttention } from "./kanban-attention.ts";
+import { dashboardContext } from "./kanban-dashboard.ts";
 import { kanbanApproval, type KanbanApprovalOptions } from "./kanban-approval.ts";
 import { randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -227,7 +230,7 @@ export class KanbanStore {
   private requireAsk(id: number): KanbanUserAsk {
     if (!askInteger(id) || id === 0) throw new KanbanAskValidation("invalid_ask", "id must be a positive integer");
     const ask = this.getAsk(id);
-    if (!ask) throw new KanbanConflict("ask_not_found", "no ask with that id");
+    if (!ask) throw new KanbanAskNotFound();
     return ask;
   }
 
@@ -712,7 +715,11 @@ const workspaceIdOf = (value: unknown): string | null | Response => {
 };
 
 /** How the board's errors answer: a refused step is a 409 with its code, herdr's and the rest as every route answers them. */
-const kanbanError = (error: unknown): Response => error instanceof KanbanConflict ? conflictResponse(error.code, error.message) : errorResponse(error);
+const kanbanError = (error: unknown): Response => {
+  if (error instanceof KanbanAskValidation) return badRequest(error.code, error.message);
+  if (error instanceof KanbanAskNotFound) return jsonResponse({ error: { code: error.code, message: error.message } }, 404);
+  return error instanceof KanbanConflict ? conflictResponse(error.code, error.message) : errorResponse(error);
+};
 
 /** The board's routes, or null when the path is not one. */
 export async function handleKanbanRequest(request: Request, pathname: string, store: KanbanStore, deps: KanbanDeps, bunServer: { timeout: (request: Request, seconds: number) => void }, options: KanbanApprovalOptions = {}): Promise<Response | null> {
@@ -722,12 +729,31 @@ export async function handleKanbanRequest(request: Request, pathname: string, st
     if (request.method !== "GET") return badRequest("method_not_allowed", "use GET");
     try { return jsonResponse(await kanbanDashboard(store.list(), deps, { ...options, requests: store.projectRequests() })); } catch (error) { return errorResponse(error); }
   }
+  if (pathname === "/api/kanban/project-status") {
+    if (request.method !== "GET") return badRequest("method_not_allowed", "use GET");
+    try {
+      const { snapshot, config } = await dashboardContext(deps, options);
+      const statuses = store.projectStatus();
+      return jsonResponse({ project_status: statuses, attention: kanbanAttention(store.list(), statuses, snapshot.workspaces, config) });
+    } catch (error) { return kanbanError(error); }
+  }
+  const projectRoute = /^\/api\/kanban\/projects\/([^/]+)\/(asks|status)$/.exec(pathname);
+  if (projectRoute) {
+    const method = projectRoute[2] === "asks" ? "POST" : "PUT";
+    if (request.method !== method) return badRequest("method_not_allowed", `use ${method}`);
+    try {
+      const project = askProject(projectRoute[1]!);
+      const payload = await readJsonObject<Record<string, unknown>>(request);
+      if (payload instanceof Response) return payload;
+      if (projectRoute[2] === "asks") return jsonResponse({ ask: store.createAsk(project, askInput(payload)) }, 201);
+      return jsonResponse({ project, status: store.setStatus(project, statusPatch(payload)) });
+    } catch (error) { return kanbanError(error); }
+  }
   const requestRoute = /^\/api\/kanban\/projects\/([^/]+)\/request$/.exec(pathname);
   if (requestRoute) {
     if (request.method !== "PUT") return badRequest("method_not_allowed", "use PUT");
     let project: string;
-    try { project = decodeURIComponent(requestRoute[1]!); } catch { return badRequest("invalid_project", "project must be URL encoded correctly"); }
-    if (!project.trim() || /[/\\]/.test(project)) return badRequest("invalid_project", "project must be a non-empty name without path separators");
+    try { project = askProject(requestRoute[1]!); } catch (error) { return kanbanError(error); }
     const payload = await readJsonObject<Record<string, unknown>>(request);
     if (payload instanceof Response) return payload;
     if (typeof payload["summary"] !== "string") return badRequest("invalid_summary", "summary must be a string");
@@ -774,6 +800,17 @@ export async function handleKanbanRequest(request: Request, pathname: string, st
   if (request.method !== "POST") return badRequest("method_not_allowed", "use POST");
   const payload = await readJsonObject<Record<string, unknown>>(request);
   if (payload instanceof Response) return payload;
+
+  if (pathname === "/api/kanban/asks/answer") return kanbanAskAnswer(payload, store, deps, options);
+  if (pathname === "/api/kanban/asks/resolve" || pathname === "/api/kanban/asks/cancel") {
+    try {
+      const id = payload["id"];
+      if (!askInteger(id) || id === 0) throw new KanbanAskValidation("invalid_ask", "id must be a positive integer");
+      const field = pathname.endsWith("/resolve") ? "answer_text" : "reason";
+      const text = payload[field] === undefined ? undefined : askText(payload[field], field);
+      return jsonResponse({ ask: field === "answer_text" ? store.resolveAsk(id, text) : store.cancelAsk(id, text) });
+    } catch (error) { return kanbanError(error); }
+  }
 
   if (pathname === "/api/kanban/approval") return kanbanApproval(payload, store, deps, options);
 
