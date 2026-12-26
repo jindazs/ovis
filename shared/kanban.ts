@@ -9,22 +9,51 @@
  *  POST /api/kanban/cards  { title, note?, source_workspace_id?, origin? }  -> { card }
  *  POST /api/kanban/update { id, title?, note?, source_workspace_id?, column?, awaiting_approval?, approval_prompt? } -> { card }
  *  PUT  /api/kanban/projects/:project/request { summary }                     -> { project, request }
- *  POST /api/kanban/projects/:project/asks { kind, text, options?, card_id?, blocking? } -> { ask }
- *  POST /api/kanban/asks/resolve { id, answer_text? } -> { ask }
- *  POST /api/kanban/asks/cancel { id, reason? } -> { ask }
- *  PUT  /api/kanban/projects/:project/status { goal?, report?, next? } -> { project, status }
- *  GET  /api/kanban/project-status -> { project_status: Record<string, KanbanProjectStatus>, attention: KanbanAttention }
- *  POST /api/kanban/asks/answer { id, revision, request_id, option?, text?, locale?, dispatcher_pane_id? } -> { ask, duplicate?, send?, dispatcher_pane_id? }
- *    Status fields accept null or "" to clear; omitted fields stay unchanged. Resolve/cancel are
- *    idempotent for the same final state. Answer requires option or text, and option must match.
- *    Validation: 400 invalid_project/invalid_ask/invalid_status/invalid_revision/invalid_request_id/
- *    invalid_locale/invalid_dispatcher_pane_id. Missing ask: 404 ask_not_found. Conflicts: 409 too_many_asks,
- *    ask_id_exhausted, stale_ask (includes current ask), already_answered, ask_cancelled/ask_resolved,
- *    ask_in_flight, dispatcher_ambiguous/dispatcher_not_found/dispatcher_mismatch, request_id_conflict.
- *    Native sends unavailable: 404 not_found. Delivery errors follow approval's send error codes.
- *    Replay of the same request_id returns duplicate: true and never resends. Sends must succeed
- *    (sent/queued/held) before recording. Delivery text: [<project>] Q#<id>: <option> — <text> [ask:<id>]
- *    (omit the option and separator for text only, or the separator and text for option only).
+ *  POST /api/kanban/projects/:project/asks { kind, text, options?, card_id?, blocking? } -> 201 { ask }
+ *    Creates state open, revision 0. kind: question|approval|action; trimmed text: 1..1000 Unicode
+ *    characters (newlines allowed). options defaults [], at most 6 unique trimmed single-line
+ *    strings of 1..60 characters; card_id defaults null, blocking defaults false. Global numeric
+ *    ids increase across projects and are never reused; at most 30 open+answered asks per project.
+ *  POST /api/kanban/asks/resolve { id, answer_text? } -> 200 { ask }
+ *    open|answered -> resolved, revision+1, resolved_at set. An open ask with answer_text records
+ *    answer { text, option:null, at, request_id:null, source:"kd" }; an existing answer is preserved.
+ *    Already resolved: idempotent 200. Cancelled: 409 ask_cancelled. No dispatcher send.
+ *  POST /api/kanban/asks/cancel { id, reason? } -> 200 { ask }
+ *    open|answered -> cancelled, revision+1, resolved_at set, cancel_reason = reason or null.
+ *    Already cancelled: idempotent 200. Resolved: 409 ask_resolved. No dispatcher send.
+ *    answer_text/reason, when supplied, must trim to 1..1000 characters. Per project retain the
+ *    20 newest resolved/cancelled asks by resolved_at (id descending breaks ties).
+ *  PUT /api/kanban/projects/:project/status { goal?, report?, next? } -> 200 { project, status }
+ *    Texts trim to at most 500 characters; goal/next single-line, report allows newlines.
+ *    null or blank clears; omitted unchanged. Sets reported_at (epoch ms).
+ *  GET /api/kanban/project-status -> 200 { project_status: Record<string, KanbanProjectStatus>, attention }
+ *    Full stored records: { goal, report, next, reported_at, asks }; texts/timestamp nullable.
+ *    Includes all retained asks, including the 20 most recent closed, unlike the dashboard's 5.
+ *  POST /api/kanban/asks/answer { id, revision, request_id, option?, text?, locale?, dispatcher_pane_id? }
+ *    id positive integer; revision non-negative integer. request_id: 1..128 [A-Za-z0-9._:-].
+ *    locale: en|ja|ko|zh (optional). dispatcher_pane_id: nonblank string; required to choose an
+ *    ambiguous candidate. At least one of option/text; option must match ask.options. text trims
+ *    to 1..1000 characters, or may be omitted/empty with an option. Sends only from open at revision.
+ *    Fresh send -> 200 { ask, send: PaneSendResponse (shared/protocol.ts), dispatcher_pane_id: string }.
+ *    Only send.ok with state sent|queued|held records answer { text, option, at, request_id,
+ *    source:"ui" } (option null for text only; text "" for option only), state answered, revision+1.
+ *    Other send results return 200 with the unchanged open ask and the send receipt; no automatic
+ *    retry. Answer means delivered, resolve means acted on.
+ *    Settled same-request_id replay -> 200 { ask, duplicate:true, dispatcher_pane_id:string|null,
+ *    send?:PaneSendResponse }, even after resolution/restart. Never resends; peeks receipt if possible.
+ *    Concurrent same-request_id callers share the original response; different ids get 409 ask_in_flight.
+ *    Revision/state mismatch or another recorded request_id -> 409
+ *    { error:{ code:"stale_ask", message:string }, ask:<current ask> }, including races during send.
+ *    Other failures -> { error:{ code, message } }. Validation: 400 invalid_project/invalid_ask/
+ *    invalid_status/invalid_revision/invalid_request_id/invalid_locale/invalid_dispatcher_pane_id.
+ *    All routes use 400 method_not_allowed for a wrong method, invalid_json for malformed JSON,
+ *    invalid_body for non-object JSON; existing authentication gates apply.
+ *    Missing ask: 404 ask_not_found. Limits: 409 too_many_asks/ask_id_exhausted.
+ *    Dispatcher: 409 dispatcher_ambiguous/dispatcher_not_found/dispatcher_mismatch; native sends
+ *    unavailable: 404 not_found; send request_id_conflict: 409, other pending send errors: 503.
+ *    Delivery text: [<project>] Q#<id>: <option> — <text> [ask:<id>] (omit option and separator for
+ *    text only, or separator and text for option only). Delivery is queue, agent_only true.
+ *    Project names use the request route's URL decoding and nonblank/no-path-separators rules.
  *  POST /api/kanban/delete { id }                                           -> { ok }
  *  POST /api/kanban/start  { id, source_workspace_id, branch, agent?, first_message?, first_message_connection?, implementer?, fallback?, auto_continue? } -> KanbanStarted
  *  POST /api/kanban/close  { id }                                           -> { card }
@@ -35,6 +64,21 @@
  * The dashboard has its own route: the header polls GET /api/kanban even while the board is
  * closed; git and file reads run only while the dashboard is open. Its projects include main-checkout
  * git and service status; client_local controls Open URLs and config_error reports invalid config.
+ *
+ * Dashboard additions (optional for compatibility): projects[].status is
+ * { goal, report, next, reported_at, asks, attention_count:number, answered_unhandled:boolean }.
+ * asks lists all open+answered in creation order, then at most 5 resolved/cancelled by resolved_at
+ * descending (id descending breaks ties). answered_unhandled is true iff any ask is answered.
+ * status is present for a stored record or nonzero attention; legacy project fields stay intact.
+ * Top-level attention is { count:number, projects:{ project:string, count:number }[] }; projects
+ * contains positive counts only, and count is their sum. This server always emits attention.
+ * attention_count counts open asks plus owned awaiting_approval
+ * cards without an open approval ask whose card_id matches that card. Answered asks do not count
+ * or dedupe a card; agent states do not count. Legacy counts.attention retains its old meaning.
+ * Status names match displayed project names before canonical repository keys. Unmatched records
+ * still appear: key="status:<name>", repo_root="", missing=true, null metadata, empty arrays and
+ * zero legacy counts (request/activity may reflect an existing project request). Both GET routes
+ * use the same attention calculation; stored records are never discarded for lack of config.
  *
  * A card's images are kept with the board and copied into the worktree's `.ovis/` when it starts, their
  * paths given to the agent as `@path` mentions after the card's text, as a pasted image is.

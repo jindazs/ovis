@@ -1,6 +1,9 @@
-import type { KanbanAttention, KanbanCard, KanbanProjectStatus } from "../shared/kanban.ts";
+import type { KanbanAttention, KanbanCard, KanbanDashboardProject, KanbanProjectStatus } from "../shared/kanban.ts";
 import type { SessionSnapshot } from "../shared/protocol.ts";
 import { assignProjects, projectOwns, type ProjectsConfig } from "./kanban-projects.ts";
+
+/** Match displayed names before canonical repository keys, as project requests do. */
+export const projectStatusKey = (project: Pick<KanbanDashboardProject, "name" | "key">, statuses: Record<string, KanbanProjectStatus>): string | null => Object.hasOwn(statuses, project.name) ? project.name : Object.hasOwn(statuses, project.key) ? project.key : null;
 
 /** No git or service scans: shared by the status endpoint and dashboard. */
 export function kanbanAttention(cards: KanbanCard[], statuses: Record<string, KanbanProjectStatus>, workspaces: SessionSnapshot["workspaces"], config: ProjectsConfig): KanbanAttention {
@@ -8,7 +11,7 @@ export function kanbanAttention(cards: KanbanCard[], statuses: Record<string, Ka
   const counts = new Map<string, number>();
   const matched = new Set<string>();
   for (const project of projects.values()) {
-    const key = statuses[project.name] ? project.name : statuses[project.key] ? project.key : null;
+    const key = projectStatusKey(project, statuses);
     if (key) matched.add(key);
     const asks = key ? statuses[key]!.asks : [];
     const open = asks.filter((ask) => ask.state === "open");

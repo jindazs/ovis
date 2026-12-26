@@ -727,7 +727,7 @@ export async function handleKanbanRequest(request: Request, pathname: string, st
   setRequestRoute(pathname);
   if (pathname === "/api/kanban/dashboard") {
     if (request.method !== "GET") return badRequest("method_not_allowed", "use GET");
-    try { return jsonResponse(await kanbanDashboard(store.list(), deps, { ...options, requests: store.projectRequests() })); } catch (error) { return errorResponse(error); }
+    try { return jsonResponse(await kanbanDashboard(store.list(), deps, { ...options, requests: store.projectRequests(), project_status: store.projectStatus() })); } catch (error) { return errorResponse(error); }
   }
   if (pathname === "/api/kanban/project-status") {
     if (request.method !== "GET") return badRequest("method_not_allowed", "use GET");

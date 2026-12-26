@@ -169,3 +169,16 @@ of the command's arguments, so it reads the process's command line (`/proc` on L
 macOS); on Windows it cannot, and refuses nothing. bunfig's `pathIgnorePatterns` keeps `app/**`
 out of the root's test runs. Naming files or folders (`bun test conventions.test.ts`,
 `bun test ./server/x.test.ts`) and the CI jobs that list files keep working as before.
+
+## 2026-12-26: Project reports and user asks persist independently of cards
+
+`kanban.json` keeps per-project goal/report/next and asks in `project_status`, with a global
+persisted `ask_seq` so a trimmed ask's number is never reused. Reports and asks survive missing
+project configuration; the dashboard keeps those projects visible with empty repository metadata.
+Its attention count includes open asks and card approvals, deduplicating a card when it already
+has an open approval ask. Agent activity remains separate from this count.
+
+Answering in the UI delivers the response to the dispatcher through the same guarded send
+machinery as card approvals and records `answered` only after acceptance. It does not mean the
+dispatcher has acted: `resolve` records that separate step, while `cancel` withdraws the ask.
+Persisted request IDs make accepted answers replayable without another send, even after restart.
