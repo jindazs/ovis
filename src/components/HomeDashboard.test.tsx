@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, mock, spyOn, jest } from "bun:test";
 import { act, createElement } from "react";
-import type { KanbanDashboard, KanbanDashboardProject, KanbanUserAsk } from "../../shared/kanban.ts";
+import type { KanbanDashboard, KanbanDashboardProject, KanbanUserAsk, KanbanTodo, KanbanFollowup } from "../../shared/kanban.ts";
 import * as api from "../lib/api.ts";
 import * as usage from "../lib/usage.ts";
 import { openPage, type Page } from "../lib/page.fixture.ts";
@@ -13,8 +13,9 @@ const dashboard = (projects = [project("Alpha", [ask(1)])]): KanbanDashboard => 
 const delivered = (item: KanbanUserAsk) => ({ ask: { ...item, revision: item.revision + 1, state: "answered" as const }, send: { ok: true as const, state: "queued" as const, duplicate: false, pane_id: "fake:p1", request_id: "fixture" }, dispatcher_pane_id: "fake:p1" });
 let page: Page | undefined;
 afterEach(async () => { jest.useRealTimers(); await page?.close(); page = undefined; mock.restore(); });
-async function mount(data = dashboard(), patch: Partial<HomeDashboardProps> = {}) {
+async function mount(data = dashboard(), patch: Partial<HomeDashboardProps> = {}, appearance: Record<string, string> = {}) {
   page = openPage();
+  page.window.localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", ...appearance }));
   spyOn(usage, "useUsage").mockReturnValue({ report: null, loading: false, refresh() {} });
   const props: HomeDashboardProps = { dashboard: data, error: null, sending: false, canSend: true, paneId: "fake:p1", onProject() {}, onCard() {}, onParked() {}, onSend: async () => true, onReload: mock(() => {}), ...patch };
   const view = () => createElement(SettingsProvider, { children: createElement(HomeDashboard, props) });
@@ -202,9 +203,128 @@ describe("Home project cards and answers", () => {
     expect(page.container.querySelector(".home-answers-bar")).toBeNull();
     expect(page.one(".home-request").textContent).toBe("Fallback goal");
     expect(page.one("article").textContent).toContain("Legacy approval");
+    expect([...page.one(".home-project-filters").querySelectorAll("button")].map((item) => item.textContent)).toEqual(["All 1", "Waiting for answer 0", "In progress 1"]);
+    expect(page.container.querySelector(".home-project-check, .home-todos, .home-followups")).toBeNull();
   });
   it("shows a calm empty attention state", async () => {
     await mount({ ...dashboard([project("Alpha")]), attention: { count: 0, projects: [] } });
     expect(page!.one(".home-answers-bar").textContent).toBe("No answers needed");
+  });
+});
+
+const todo = (id: number, patch: Partial<KanbanTodo> = {}): KanbanTodo => ({ id, project: "Alpha", text: `Instruction ${id}`, card_ids: [], state: "open", created_at: id, done_at: null, drop_reason: null, ...patch });
+const followup = (id: number, due_date: string, patch: Partial<KanbanFollowup> = {}): KanbanFollowup => ({ id, project: "Alpha", text: `Follow-up ${id}`, due_date, card_id: null, state: "open", created_at: id, done_at: null, drop_reason: null, ...patch });
+
+describe("Home checks, instructions and follow-ups", () => {
+  it("counts flagged projects, filters them, shows every reason and preserves explicit attention", async () => {
+    const data = dashboard([project("Working"), project("Check"), project("Other"), project("Ask", [ask(1)])]);
+    data.entries = [{ card: { id: "work", column: "active", title: "Task" }, state: "working", updated_at: 1 }] as never;
+    data.projects[0]!.card_ids = ["work"];
+    data.projects[1]!.last_activity_at = null;
+    Object.assign(data.projects[1]!.status!, { flags: ["stale_report", "todo_without_next", "answered_unhandled", "followup_due"], due_followup_count: 2 });
+    data.projects[3]!.status!.flags = ["stale_report"];
+    // Filter counts projects from flags, independently of the server attention/check totals.
+    data.check = { count: 99, projects: [] };
+    const { page } = await mount(data);
+    expect(keys()).toEqual(["Ask", "Check", "Working", "Other"]);
+    expect(page.container.querySelector(".home-idle")).toBeNull();
+    expect(page.one(".home-answers-bar").textContent).toContain("Waiting for your answer: 17 · 1 projects");
+    expect([...page.one(".home-project-filters").querySelectorAll("button")].map((item) => item.textContent)).toEqual(["All 4", "Waiting for answer 1", "Needs check 2", "In progress 1"]);
+    const card = page.one('[data-project-key="Check"]');
+    expect(card.classList.contains("has-check")).toBe(true);
+    expect(card.querySelector(".home-check-badge")!.textContent).toBe("Needs check");
+    expect(card.querySelector(".home-check-badge svg")).not.toBeNull();
+    expect(card.querySelector(".home-check-reasons")!.textContent).toBe("No report in 24 hours · Instructions without a next step · Answered · waiting for action · 2 follow-ups due");
+    const urgent = page.one('[data-project-key="Ask"]');
+    expect(urgent.classList.contains("has-attention")).toBe(true);
+    expect(urgent.classList.contains("has-check")).toBe(false);
+    expect(urgent.querySelector(".home-check-badge")).not.toBeNull();
+    await click("Needs check 2"); expect(keys()).toEqual(["Ask", "Check"]);
+    expect(button("Needs check 2").getAttribute("aria-pressed")).toBe("true");
+    await click("Waiting for answer 1"); expect(keys()).toEqual(["Ask"]);
+  });
+  it("shows a zero check filter for a new server and retains order while typing across new flags", async () => {
+    const data = dashboard([project("Alpha", [ask(1)]), project("Beta"), project("Zulu")]);
+    data.check = { count: 0, projects: [] };
+    const { page, props, view } = await mount(data);
+    expect(button("Needs check 0")).toBeDefined();
+    await page.type(page.one("textarea"), "Draft stays");
+    const changed = structuredClone(data);
+    changed.projects[2]!.status!.flags = ["stale_report"];
+    props.dashboard = changed; await page.render(view());
+    expect(keys()).toEqual(["Alpha", "Beta", "Zulu"]);
+    expect(page.one<HTMLTextAreaElement>("textarea").value).toBe("Draft stays");
+    await act(async () => { button("All 3").focus(); });
+    expect(keys()).toEqual(["Alpha", "Zulu", "Beta"]);
+  });
+  it("falls back to All if a later poll comes from a server without check fields", async () => {
+    const data = dashboard([project("Alpha"), project("Beta")]);
+    data.projects[0]!.status!.flags = ["stale_report"];
+    const { page, props, view } = await mount(data);
+    await click("Needs check 1"); expect(keys()).toEqual(["Alpha"]);
+    props.dashboard = dashboard([project("Alpha"), project("Beta")]);
+    await page.render(view());
+    expect(keys()).toEqual(["Alpha", "Beta"]);
+    expect(button("All 2").getAttribute("aria-pressed")).toBe("true");
+    expect(page.container.textContent).not.toContain("Needs check");
+  });
+  it("previews the first open instruction and expands only open instructions with short linked card ids", async () => {
+    const data = dashboard([project("Alpha")]);
+    data.projects[0]!.status!.todos = [todo(1), todo(2, { card_ids: ["12345678-abcdef", "short"] }), todo(3, { state: "done", done_at: 100 }), todo(4, { state: "dropped", done_at: 100 })];
+    const { page, props, view } = await mount(data);
+    const section = page.one(".home-todos");
+    expect(section.previousElementSibling!.className).toBe("home-project-next");
+    expect(button("Open instructions 2").getAttribute("aria-expanded")).toBe("false");
+    expect(page.one(".home-todo-preview").textContent).toBe("Instruction 1");
+    expect(section.querySelector("ul")).toBeNull();
+    await click("Open instructions 2");
+    expect(button("Open instructions 2").getAttribute("aria-expanded")).toBe("true");
+    expect([...section.querySelectorAll("li")].map((item) => item.textContent)).toEqual(["T#1 Instruction 1", "T#2 Instruction 212345678short"]);
+    expect([...section.querySelectorAll(".home-todo-card-id")].map((item) => [item.textContent, item.getAttribute("title")])).toEqual([["12345678", "12345678-abcdef"], ["short", "short"]]);
+    expect(section.querySelectorAll("button")).toHaveLength(1);
+    await click("Open instructions 2"); expect(page.one(".home-todo-preview").textContent).toBe("Instruction 1");
+    props.dashboard = structuredClone(data); props.dashboard.projects[0]!.status!.todos = [todo(3, { state: "done", done_at: 100 })];
+    await page.render(view()); expect(page.container.querySelector(".home-todos")).toBeNull();
+  });
+  it("shows three open follow-ups in date order, highlights due dates from generated time and expands the rest", async () => {
+    const data = dashboard([project("Alpha")]);
+    data.generated_at = new Date(2026, 11, 30, 0).getTime();
+    data.projects[0]!.status!.followups = [followup(5, "2027-01-03"), followup(1, "2026-12-30"), followup(3, "2027-01-01"), followup(2, "2026-12-31"), followup(4, "2027-01-02"), followup(6, "2026-12-01", { state: "done", done_at: 100 }), followup(7, "2026-12-01", { state: "dropped", done_at: 100 })];
+    const { page, props, view } = await mount(data);
+    const section = page.one(".home-followups");
+    expect([...section.querySelectorAll("time")].map((item) => item.textContent)).toEqual(["12/30", "12/31", "1/1"]);
+    expect(section.querySelectorAll("li.is-due")).toHaveLength(1);
+    expect(section.querySelector(".home-followup-due")!.textContent).toBe("Due");
+    expect(section.querySelector("svg.lucide-alarm-clock")).not.toBeNull();
+    expect(button("2 more follow-ups").getAttribute("aria-expanded")).toBe("false");
+    await click("2 more follow-ups");
+    expect(section.querySelectorAll("li")).toHaveLength(5);
+    expect(button("Show fewer follow-ups").getAttribute("aria-expanded")).toBe("true");
+    expect(section.textContent).not.toContain("Follow-up 6");
+    expect(section.textContent).not.toContain("Follow-up 7");
+    await click("Show fewer follow-ups"); expect(section.querySelectorAll("li")).toHaveLength(3);
+    props.dashboard = { ...data, generated_at: new Date(2026, 11, 29, 23, 59, 59, 999).getTime() };
+    await page.render(view()); expect(section.querySelectorAll("li.is-due")).toHaveLength(0);
+  });
+  it.each([390, 1280])("places usage before the adjacent answers bar and filters at width %i, even with alerts", async (width) => {
+    const { page } = await mount(dashboard(), { error: "Reload failed" });
+    page.window.innerWidth = width;
+    const head = page.one(".home-pane-head"), bar = page.one(".home-answers-bar"), filters = page.one(".home-project-filters");
+    expect(head.nextElementSibling).toBe(bar);
+    expect(bar.nextElementSibling).toBe(filters);
+    expect(filters.nextElementSibling!.getAttribute("role")).toBe("alert");
+    expect(head.querySelector('button[aria-label="Refresh"]')).not.toBeNull();
+  });
+  it.each(["dark", "light"])("renders Japanese check reasons and due labels in the %s theme", async (theme) => {
+    const data = dashboard([project("Alpha")]);
+    data.generated_at = new Date(2026, 11, 30).getTime();
+    Object.assign(data.projects[0]!.status!, { flags: ["stale_report", "todo_without_next", "answered_unhandled", "followup_due"], due_followup_count: 1, todos: [todo(1)], followups: [followup(1, "2026-12-30")] });
+    const { page } = await mount(data, {}, { language: "ja", theme });
+    expect(page.one(".home-check-badge").textContent).toBe("要確認");
+    expect(page.one(".home-check-reasons").textContent).toBe("24時間報告なし · 指示あり・次の一手なし · 回答済み・対応待ち · 期限到来 1件");
+    expect(button("要確認 1")).toBeDefined();
+    expect(button("未完了の指示 1件")).toBeDefined();
+    expect(page.one(".home-followup-due").textContent).toBe("期限");
+    expect(page.window.document.documentElement.dataset.theme).toBe(theme);
   });
 });

@@ -1,10 +1,11 @@
-import { Check, ChevronDown, ChevronRight, Circle, CircleCheck, CirclePause, OctagonAlert, RefreshCw, ShieldCheck } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Circle, CircleCheck, CirclePause, ClipboardCheck, OctagonAlert, RefreshCw, ShieldCheck } from "lucide-react";
 import type { KanbanDashboard, KanbanDashboardEntry, KanbanUserAsk } from "../../shared/kanban.ts";
 import { useEffect, useRef, useState } from "react";
 import { buildHomeRows, HOME_PARKED_SHOWN, type HomeMark, type HomeRow } from "../lib/home.ts";
-import { filterHomeRows, openHomeAsks, prioritizeAsks, retainHomeOrder, sortHomeAskRows, type HomeFilter } from "../lib/home-asks.ts";
+import { filterHomeRows, homeNeedsCheck, openHomeAsks, prioritizeAsks, retainHomeOrder, sortHomeAskRows, type HomeFilter } from "../lib/home-asks.ts";
 import { useLocale, useT } from "../lib/i18n.ts";
 import { DashboardUsage } from "./KanbanDashboard.tsx";
+import { HomeProjectTasks } from "./HomeProjectTasks.tsx";
 import { HomeAsk } from "./HomeAsk.tsx";
 
 export interface HomeDashboardProps {
@@ -53,8 +54,10 @@ export function HomeDashboard({ dashboard, error, sending, canSend, paneId = nul
     const local = localAsks.get(ask.id); return local && local.revision > ask.revision ? local : ask;
   }) } } : project) } : null;
   const rows = retainHomeOrder(sortHomeAskRows(projected ? buildHomeRows(projected) : []), order.current, frozen !== null);
-  const idleKey = (row: HomeRow) => frozen && order.current.includes(row.project.key) ? previousIdle.current.has(row.project.key) : row.tier === 6 && !row.project.status?.attention_count && !row.project.status?.asks.some((ask) => ask.state === "open" || ask.state === "answered");
-  const filtered = filterHomeRows(rows, filter);
+  const idleKey = (row: HomeRow) => !homeNeedsCheck(row) && (frozen && order.current.includes(row.project.key) ? previousIdle.current.has(row.project.key) : row.tier === 6 && !row.project.status?.attention_count && !row.project.status?.asks.some((ask) => ask.state === "open" || ask.state === "answered"));
+  const supportsCheck = dashboard?.check !== undefined || rows.some((row) => row.project.status?.flags !== undefined);
+  const selectedFilter = filter === "check" && !supportsCheck ? "all" : filter;
+  const filtered = filterHomeRows(rows, selectedFilter);
   const active = filtered.filter((row) => !idleKey(row)), idle = filtered.filter(idleKey);
   useEffect(() => { order.current = rows.map((row) => row.project.key); if (!frozen) previousIdle.current = new Set(rows.filter(idleKey).map((row) => row.project.key)); });
   const label = (mark: HomeMark) => mark === "approval" ? t("Awaiting approval|home") : mark === "stopped" ? t("Stopped|home") : mark === "review" ? t("Ready for review|home") : mark === "working" ? t("Working|home") : t("Waiting to close|home");
@@ -72,15 +75,24 @@ export function HomeDashboard({ dashboard, error, sending, canSend, paneId = nul
     nextId.current = ask.id; setFilter("all"); setExpanded((previous) => new Set(previous).add(ask.id));
     window.requestAnimationFrame(() => scroll(host.current?.querySelector<HTMLElement>(`[data-ask-id="${ask.id}"]`) ?? null));
   };
+  const filters: [HomeFilter, string][] = [
+    ["all", t("All {n}|projects", { n: rows.length })],
+    ["waiting", t("Waiting for answer {n}", { n: filterHomeRows(rows, "waiting").length })],
+    ["progress", t("In progress {n}", { n: filterHomeRows(rows, "progress").length })],
+  ];
+  if (supportsCheck) filters.splice(2, 0, ["check", t("Needs check {n}", { n: filterHomeRows(rows, "check").length })]);
   const grid = (projects: HomeRow[]) => <div className="home-project-grid">{projects.map(({ project, cards, parked }) => {
     const asks = prioritizeAsks(project.status?.asks.filter((ask) => ask.state === "open") ?? []);
     const answered = project.status?.asks.filter((ask) => ask.state === "answered") ?? [];
     const updatedClosed = project.status?.asks.filter((ask) => (ask.state === "resolved" || ask.state === "cancelled") && localAsks.has(ask.id)) ?? [];
+    const flags = project.status?.flags ?? [];
+    const checkReasons = flags.map((flag) => flag === "stale_report" ? t("No report in 24 hours") : flag === "todo_without_next" ? t("Instructions without a next step") : flag === "answered_unhandled" ? t("Answered · waiting for action") : t("{n} follow-ups due", { n: project.status?.due_followup_count ?? 0 }));
     const reported = project.status?.reported_at;
     const minutes = reported == null ? 0 : Math.round((reported - (dashboard?.generated_at ?? Date.now())) / 60000);
-    return <article className={`home-project-card${project.status?.attention_count ? " has-attention" : ""}`} data-project-key={project.key} key={project.key} tabIndex={-1} onInput={() => interact(project.key)} onKeyDown={() => interact(project.key)} onClick={() => interact(project.key)}>
+    return <article className={`home-project-card${project.status?.attention_count ? " has-attention" : flags.length ? " has-check" : ""}`} data-project-key={project.key} key={project.key} tabIndex={-1} onInput={() => interact(project.key)} onKeyDown={() => interact(project.key)} onClick={() => interact(project.key)}>
       <header><button type="button" className="home-project-name" onClick={() => onProject(project.name)}>{project.name}</button>
-        {!!project.status?.attention_count && <span className="home-waiting"><OctagonAlert aria-hidden="true" />{t("Waiting {n}|ask", { n: project.status.attention_count })}</span>}</header>
+        {!!project.status?.attention_count && <span className="home-waiting"><OctagonAlert aria-hidden="true" />{t("Waiting {n}|ask", { n: project.status.attention_count })}</span>}
+        {flags.length > 0 && <div className="home-project-check"><span className="home-check-badge"><ClipboardCheck aria-hidden="true" />{t("Needs check|home")}</span><span className="home-check-reasons">{checkReasons.join(" · ")}</span></div>}</header>
       {(project.status?.goal || project.request?.summary) && <p className="home-request">{project.status?.goal || project.request?.summary}</p>}
       <div className="home-project-asks">{[...asks, ...answered, ...updatedClosed].map((ask, index) => {
         const full = ask.state !== "open" || index === 0 || expanded.has(ask.id);
@@ -95,6 +107,7 @@ export function HomeDashboard({ dashboard, error, sending, canSend, paneId = nul
       })}</div>
       {project.status?.report && <p className="home-project-report">{project.status.report}</p>}
       {project.status?.next && <p className="home-project-next">{t("Next|project")}: {project.status.next}</p>}
+      {project.status && <HomeProjectTasks status={project.status} now={dashboard!.generated_at} />}
       <footer>
       <p className="home-project-counts">{t("Working|home")}: {project.counts?.working ?? 0} · {t("Ready for review|home")}: {project.counts?.review ?? 0} · {t("Usage limit")}: {project.counts?.limit ?? 0}</p>
       {cards.map(({ entry, mark }) => { const Icon = icons[mark]; const decided = entry.card.approval_decision && entry.card.approval_decision.revision === entry.card.approval_revision ? entry.card.approval_decision.decision : null; return <div key={entry.card.id} className={`home-card home-mark-${mark}`}>
@@ -117,16 +130,16 @@ export function HomeDashboard({ dashboard, error, sending, canSend, paneId = nul
     </article>;
   })}</div>;
   return <section ref={host} className="home-dashboard" aria-label={t("Dashboard")}>
+    <div className="home-pane-head"><DashboardUsage compact /><button type="button" className="icon-button" aria-label={t("Refresh")} title={t("Refresh")} onClick={onReload}><RefreshCw aria-hidden="true" /></button></div>
     {dashboard?.attention && <div className="home-answers-bar" role="region" aria-label={t("Waiting for your answer")}>
       <span className="home-answer-count">{dashboard.attention.count > 0 ? <><Circle className="home-attention-dot" aria-hidden="true" />{t("Waiting for your answer: {n} · {m} projects", { n: dashboard.attention.count, m: dashboard.attention.projects.length })}</> : t("No answers needed")}</span>
       {dashboard.attention.projects.map((project) => <button type="button" className="btn" key={project.project} onClick={() => { setFilter("all"); window.requestAnimationFrame(() => scroll(Array.from(host.current?.querySelectorAll<HTMLElement>("[data-project-key]") ?? []).find((element) => rows.find((row) => row.project.key === element.dataset.projectKey)?.project.name === project.project) ?? null)); }}>{project.project} · {project.count}</button>)}
       {dashboard.attention.count > 0 && <button type="button" className="btn" disabled={!rows.some((row) => openHomeAsks(row).length)} onClick={nextAsk}>{t("Next →")}</button>}
     </div>}
-    <div className="home-pane-head"><DashboardUsage compact /><button type="button" className="icon-button" aria-label={t("Refresh")} title={t("Refresh")} onClick={onReload}><RefreshCw aria-hidden="true" /></button></div>
+    {dashboard && <div className="home-project-filters">{filters.map(([value, text]) => <button type="button" className="btn" key={value} aria-pressed={selectedFilter === value} onClick={() => setFilter(value)}>{text}</button>)}</div>}
     {error && <p role="alert">{error}</p>}
     {!dashboard && !error && <p>{t("Loading…")}</p>}
     {dashboard?.config_error && <p role="alert">{dashboard.config_error}</p>}
-    {dashboard && <div className="home-project-filters">{([ ["all", t("All {n}|projects", { n: rows.length })], ["waiting", t("Waiting for answer {n}", { n: filterHomeRows(rows, "waiting").length })], ["progress", t("In progress {n}", { n: filterHomeRows(rows, "progress").length })] ] as const).map(([value, text]) => <button type="button" className="btn" key={value} aria-pressed={filter === value} onClick={() => setFilter(value)}>{text}</button>)}</div>}
     {active.length > 0 && grid(active)}
     {idle.length > 0 && <details className="home-idle"><summary>{t("No activity for 30+ days ({n})", { n: idle.length })}</summary>{grid(idle)}</details>}
     {dashboard && rows.length === 0 && <p>{t("No projects yet")}</p>}

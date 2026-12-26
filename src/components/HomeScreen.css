@@ -132,3 +132,24 @@ button.home-ask-heading { cursor: pointer; padding-block: var(--space-1); }
   .home-ask-content textarea { font-size: var(--fs-input); }
 }
 .home-project-counts { font-size: var(--fs-xs); color: var(--text-dim); }
+
+/* Soft checks use the blue state palette; explicit attention keeps its stronger accent. */
+.home-project-card.has-check { border-left: var(--hairline) solid var(--status-working); }
+.home-project-check { flex-basis: 100%; color: var(--status-working); font-size: var(--fs-xs); }
+.home-check-badge { display: inline-flex; align-items: center; gap: var(--space-1); padding: var(--space-1) var(--space-2); margin-right: var(--space-2); border-radius: var(--radius-pill); background: var(--status-working-tint); font-weight: var(--fw-semibold); }
+.home-check-badge svg, .home-task-toggle svg, .home-followups svg { width: 14px; height: 14px; flex-shrink: 0; }
+.home-check-reasons { line-height: var(--lh-base); }
+.home-todos, .home-followups { margin-block: var(--space-2); font-size: var(--fs-sm); }
+.home-todos { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); }
+.home-task-toggle { display: inline-flex; align-items: center; gap: var(--space-1); color: var(--text-dim); background: transparent; border: 0; padding: var(--space-1) 0; font: inherit; text-align: left; cursor: pointer; }
+.home-todos ul, .home-followups ul { list-style: none; padding: 0; margin: 0; }
+.home-todos ul { flex-basis: 100%; }
+.home-todos li, .home-followups li { padding-block: var(--space-1); }
+.home-todo-preview { flex: 1; min-width: 0; margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.home-task-id, .home-todo-card-id { color: var(--text-dim); font-size: var(--fs-xs); }
+.home-todo-card-id { display: inline-block; margin-left: var(--space-2); }
+.home-followups li { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1); }
+.home-followups li > span:not(.home-followup-due) { min-width: 0; }
+.home-followups time { white-space: nowrap; }
+.home-followups .is-due { color: var(--status-working); }
+.home-followup-due { padding-inline: var(--space-1); border-radius: var(--radius-sm); background: var(--status-working-tint); font-size: var(--fs-xs); font-weight: var(--fw-semibold); }

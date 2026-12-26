@@ -3,6 +3,17 @@
  * Register and fixed terms follow ../i18n.zh.ts; a key another feature also uses goes there.
  */
 export const KANBAN_ZH: Record<string, string> = {
+  "Needs check|home": "待检查",
+  "Needs check {n}": "待检查 {n}",
+  "No report in 24 hours": "24小时无报告",
+  "Instructions without a next step": "有指示・无下一步",
+  "{n} follow-ups due": "已到期 {n} 项",
+  "Open instructions": "未完成的指示",
+  "Open instructions {n}": "未完成的指示 {n} 项",
+  "Follow-ups": "后续事项",
+  "Due|followup": "到期",
+  "Show fewer follow-ups": "收起后续事项",
+  "{n} more follow-ups": "另有 {n} 项后续事项",
   "Waiting for your answer: {n} · {m} projects": "等待你的回答：{n} 项 · {m} 个项目",
   "No answers needed": "暂无待回答事项",
   "Next →": "下一个 →",

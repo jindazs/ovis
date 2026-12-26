@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { parkingTitle, type DispatcherInfo, type KanbanDashboard, type KanbanDashboardEntry, type KanbanDashboardProject } from "../../shared/kanban.ts";
 import type { ConversationPart, ConversationTurn } from "../../shared/protocol.ts";
-import { assistantRevision, buildHomeRows, chosenDispatcher, clampSplit, homeTranscriptItems, homeLayout, homeMark, HOME_IDLE_FOLD_MS, isHomeIdle, sortHomeRows, startsAtHome } from "./home.ts";
+import { assistantRevision, buildHomeRows, chosenDispatcher, clampSplit, homeTranscriptItems, homeLayout, homeMark, homeFollowupDate, homeFollowupDue, HOME_IDLE_FOLD_MS, isHomeIdle, sortHomeRows, startsAtHome } from "./home.ts";
 const entry = (state: KanbanDashboardEntry["state"], awaiting = false, column: KanbanDashboardEntry["card"]["column"] = "active"): KanbanDashboardEntry => ({ state, updated_at: 0, card: { id: state, title: state, column, awaiting_approval: awaiting } } as KanbanDashboardEntry);
 const turn = (text: string, role: "assistant" | "user" = "assistant"): ConversationTurn => ({ role, ts: null, parts: [{ kind: "text", text }] });
 const project = (name: string, ids: string[]): KanbanDashboardProject => ({ name, key: name, card_ids: ids, request: null, recent_closed: [] } as unknown as KanbanDashboardProject);
@@ -195,5 +195,27 @@ describe("Home transcript items", () => {
     expect(homeTranscriptItems([...turns, assistant(tool)])[0]).toMatchObject({ key: group.key });
     expect(homeTranscriptItems([...turns, turn("ok", "user"), assistant(tool)]).map((item) => item.kind)).toEqual(["activity", "message", "activity"]);
     expect(homeTranscriptItems([])).toEqual([]);
+  });
+});
+
+describe("Home follow-ups and check activity", () => {
+  it("keeps flagged projects out of the idle tier even with no activity", () => {
+    const checked = project("Checked", []);
+    checked.status = { goal: null, report: null, next: null, reported_at: null, asks: [], attention_count: 0, answered_unhandled: false, flags: ["stale_report"] };
+    expect(isHomeIdle(checked, HOME_IDLE_FOLD_MS * 2)).toBe(false);
+    expect(buildHomeRows({ entries: [], projects: [checked], generated_at: HOME_IDLE_FOLD_MS * 2 } as unknown as KanbanDashboard)[0]!.tier).toBe(5);
+    checked.status!.flags = [];
+    expect(isHomeIdle(checked, HOME_IDLE_FOLD_MS * 2)).toBe(true);
+  });
+  it("parses date-only strings locally and compares against generated time at midnight", () => {
+    const date = homeFollowupDate("2026-12-30");
+    expect([date.getFullYear(), date.getMonth(), date.getDate(), date.getHours()]).toEqual([2026, 11, 30, 0]);
+    const item = { state: "open", due_date: "2026-12-30" } as Parameters<typeof homeFollowupDue>[0];
+    expect(homeFollowupDue(item, date.getTime() - 1)).toBe(false);
+    expect(homeFollowupDue(item, date.getTime())).toBe(true);
+    expect(homeFollowupDue(item, date.getTime() + 1)).toBe(true);
+    expect(homeFollowupDue({ ...item, state: "done" }, date.getTime())).toBe(false);
+    expect(homeFollowupDue({ ...item, state: "dropped" }, date.getTime())).toBe(false);
+    expect(homeFollowupDate("0001-01-01").getFullYear()).toBe(1);
   });
 });

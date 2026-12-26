@@ -3,6 +3,17 @@
  * Register and fixed terms follow ../i18n.ko.ts; a key another feature also uses goes there.
  */
 export const KANBAN_KO: Record<string, string> = {
+  "Needs check|home": "확인 필요",
+  "Needs check {n}": "확인 필요 {n}",
+  "No report in 24 hours": "24시간 동안 보고 없음",
+  "Instructions without a next step": "지시 있음 · 다음 단계 없음",
+  "{n} follow-ups due": "기한 도래 {n}건",
+  "Open instructions": "미완료 지시",
+  "Open instructions {n}": "미완료 지시 {n}건",
+  "Follow-ups": "후속 작업",
+  "Due|followup": "기한",
+  "Show fewer follow-ups": "후속 작업 간략히 표시",
+  "{n} more follow-ups": "후속 작업 {n}건 더 보기",
   "Waiting for your answer: {n} · {m} projects": "답변 대기: {n}개 · 프로젝트 {m}개",
   "No answers needed": "답변 대기 없음",
   "Next →": "다음 →",

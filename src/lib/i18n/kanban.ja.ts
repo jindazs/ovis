@@ -3,6 +3,17 @@
  * Register and fixed terms follow ../i18n.ja.ts; a key another feature also uses goes there.
  */
 export const KANBAN_JA: Record<string, string> = {
+  "Needs check|home": "要確認",
+  "Needs check {n}": "要確認 {n}",
+  "No report in 24 hours": "24時間報告なし",
+  "Instructions without a next step": "指示あり・次の一手なし",
+  "{n} follow-ups due": "期限到来 {n}件",
+  "Open instructions": "未完了の指示",
+  "Open instructions {n}": "未完了の指示 {n}件",
+  "Follow-ups": "フォローアップ",
+  "Due|followup": "期限",
+  "Show fewer follow-ups": "フォローアップを少なく表示",
+  "{n} more follow-ups": "ほか {n}件のフォローアップ",
   "Waiting for your answer: {n} · {m} projects": "あなたの回答待ち {n}件・{m} プロジェクト",
   "No answers needed": "回答待ちなし",
   "Next →": "次へ →",

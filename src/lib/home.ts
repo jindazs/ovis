@@ -1,5 +1,5 @@
 /** Pure Home projection and responsive layout, shared by the screen and its tests. */
-import type { DispatcherInfo, KanbanDashboard, KanbanDashboardEntry, KanbanParkedCard, KanbanDashboardProject } from "../../shared/kanban.ts";
+import type { DispatcherInfo, KanbanDashboard, KanbanDashboardEntry, KanbanParkedCard, KanbanDashboardProject, KanbanFollowup } from "../../shared/kanban.ts";
 import { turnText } from "../../shared/home-approval.ts";
 export { turnText, APPROVAL_MARKER, detectApproval, homeApprovalRequest } from "../../shared/home-approval.ts";
 import type { ConversationTurn } from "../../shared/protocol.ts";
@@ -30,8 +30,18 @@ export function sortHomeRows(rows: readonly HomeRow[]): HomeRow[] {
 }
 export const HOME_IDLE_FOLD_MS = 30 * 24 * 60 * 60 * 1000;
 export function isHomeIdle(project: KanbanDashboardProject, now: number): boolean {
-  return project.last_activity_at == null || now - project.last_activity_at >= HOME_IDLE_FOLD_MS;
+  return !(project.status?.flags?.length) && (project.last_activity_at == null || now - project.last_activity_at >= HOME_IDLE_FOLD_MS);
 }
+/** Date-only follow-ups are local calendar dates, never UTC instants. */
+export function homeFollowupDate(value: string): Date {
+  const [year, month, day] = value.split("-").map(Number);
+  const date = new Date(0);
+  date.setFullYear(year!, month! - 1, day!);
+  date.setHours(0, 0, 0, 0);
+  return date;
+}
+export const homeFollowupDue = (followup: KanbanFollowup, now: number): boolean => followup.state === "open" && homeFollowupDate(followup.due_date).getTime() <= now;
+
 export function buildHomeRows(dashboard: KanbanDashboard, now = dashboard.generated_at): HomeRow[] {
   return sortHomeRows(dashboard.projects.map((project) => {
     const ids = new Set(project.card_ids);
