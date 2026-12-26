@@ -182,3 +182,16 @@ Answering in the UI delivers the response to the dispatcher through the same gua
 machinery as card approvals and records `answered` only after acceptance. It does not mean the
 dispatcher has acted: `resolve` records that separate step, while `cancel` withdraws the ask.
 Persisted request IDs make accepted answers replayable without another send, even after restart.
+
+## 2026-12-26: Project todos, dated follow-ups and soft checks
+
+Project status retains todos and dated follow-ups independently of cards, with separate global
+persisted `todo_seq` and `followup_seq` high-water marks. Missing arrays from older records load
+as empty; malformed entries are discarded without recycling their ids. Each project keeps at most
+50 open todos, 30 open follow-ups and the 20 most recently closed records of each kind.
+
+The server computes stale reports, todos without a next step, answered but unhandled asks and
+follow-ups due by today's server-local calendar date. `check` counts projects with these soft
+hygiene signals. It stays separate from `attention`: attention counts only explicit user asks
+and card approvals, things the user must act on. Soft checks never increase attention counts.
+Both dashboard and project-status reads share the same computation and injectable clock.

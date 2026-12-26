@@ -26,8 +26,40 @@
  *  PUT /api/kanban/projects/:project/status { goal?, report?, next? } -> 200 { project, status }
  *    Texts trim to at most 500 characters; goal/next single-line, report allows newlines.
  *    null or blank clears; omitted unchanged. Sets reported_at (epoch ms).
- *  GET /api/kanban/project-status -> 200 { project_status: Record<string, KanbanProjectStatus>, attention }
- *    Full stored records: { goal, report, next, reported_at, asks }; texts/timestamp nullable.
+ *  POST /api/kanban/projects/:project/todos { text, card_id? } -> 201 { todo }
+ *  POST /api/kanban/projects/:project/followups { date, text, card_id? } -> 201 { followup }
+ *    Both create state open. Trimmed text: 1..500 Unicode characters, single line (no CR/LF/
+ *    U+2028/U+2029). card_id: nonblank string, trimmed, or null/omitted; links need not name an
+ *    existing card. Todo card_ids initially [] or [card_id]. Follow-up card_id defaults null;
+ *    date becomes due_date, a real Gregorian YYYY-MM-DD date, years 0001..9999.
+ *    Todo: { id:number, project:string, text:string, card_ids:string[], state, created_at:number,
+ *    done_at:number|null, drop_reason:string|null }; followup has the same fields except card_ids
+ *    is replaced by card_id:string|null and due_date:string. state is open|done|dropped.
+ *    created_at/done_at are epoch ms; done_at is null while open and set on either closure.
+ *    drop_reason is null except optional dropped reason. Independent global persisted counters
+ *    todo_seq/followup_seq never reuse ids, including after trimming/reload; display T#<id>/F#<id>.
+ *  POST /api/kanban/todos/done { id, project?, card_id? } -> 200 { todo }
+ *  POST /api/kanban/followups/done { id, project? } -> 200 { followup }
+ *    open -> done. Already done: idempotent, preserving done_at. Todo card_id optionally appends
+ *    a deduplicated link, including on replay; at most 10 links. Null/omitted adds nothing.
+ *  POST /api/kanban/todos/drop { id, project?, reason? } -> 200 { todo }
+ *  POST /api/kanban/followups/drop { id, project?, reason? } -> 200 { followup }
+ *    open -> dropped; optional reason (null = none) trims to 1..300 single-line Unicode characters, otherwise
+ *    null. Already dropped: idempotent, preserving done_at and reason. Closure does not send.
+ *    All four closure routes require a positive safe integer id; optional project uses the same
+ *    name rules as creation (a literal name in JSON, URL-decoded in the path). A mismatching
+ *    project returns 409 project_mismatch, including on replays. done -> dropped returns 409
+ *    todo_done/followup_done; dropped -> done returns 409 todo_dropped/followup_dropped.
+ *    Validation: 400 invalid_todo/invalid_followup (including invalid dates/links/reasons/ids),
+ *    invalid_project. Missing: 404 todo_not_found/followup_not_found. Limits: 409 too_many_todos
+ *    (50 open per project), too_many_followups (30), too_many_card_links (10 todo links),
+ *    todo_id_exhausted/followup_id_exhausted. Validation runs even on idempotent replays.
+ *    Retain 20 newest done/dropped per project and kind by done_at descending, id descending
+ *    for ties; open records stay. Malformed persisted entries are dropped; old missing arrays
+ *    load as []. Persisted counters also recover from raw ids before validation/retention.
+ *    Common method, JSON/body and authentication errors are the same as the asks routes below.
+ *  GET /api/kanban/project-status -> 200 { project_status: Record<string, KanbanProjectStatus>, attention, check }
+ *    Full records: { goal, report, next, reported_at, asks, todos, followups, flags }; texts/timestamp nullable.
  *    Includes all retained asks, including the 20 most recent closed, unlike the dashboard's 5.
  *  POST /api/kanban/asks/answer { id, revision, request_id, option?, text?, locale?, dispatcher_pane_id? }
  *    id positive integer; revision non-negative integer. request_id: 1..128 [A-Za-z0-9._:-].
@@ -69,12 +101,26 @@
  * { goal, report, next, reported_at, asks, attention_count:number, answered_unhandled:boolean }.
  * asks lists all open+answered in creation order, then at most 5 resolved/cancelled by resolved_at
  * descending (id descending breaks ties). answered_unhandled is true iff any ask is answered.
- * status is present for a stored record or nonzero attention; legacy project fields stay intact.
+ * status is present for a stored record, nonzero attention or project flags; legacy fields stay intact.
  * Top-level attention is { count:number, projects:{ project:string, count:number }[] }; projects
  * contains positive counts only, and count is their sum. This server always emits attention.
  * attention_count counts open asks plus owned awaiting_approval
  * cards without an open approval ask whose card_id matches that card. Answered asks do not count
  * or dedupe a card; agent states do not count. Legacy counts.attention retains its old meaning.
+ * Phase 2 additions are optional for older clients/servers. This server emits status.todos
+ * (open in created_at/id ascending order, then 5 most recent done/dropped), status.followups
+ * (open by due_date/id ascending, then 5 most recent done/dropped), open_todo_count and
+ * due_followup_count. Closed order is done_at descending, id descending for ties. project-status
+ * returns all retained records (20 closed per kind), with per-record flags computed, never stored.
+ * Both GET routes emit check: { count:number, projects:{ project:string,
+ * flags:KanbanProjectFlag[], due_followups:number }[] }; only projects with >=1 flag appear;
+ * count counts projects, not flags. flags order: stale_report, todo_without_next,
+ * answered_unhandled, followup_due. stale_report: an open todo or owned in-progress card
+ * (active, or done and awaiting approval, matching Home marks) exists, and reported_at is null
+ * or strictly older than 24h. todo_without_next: open todos and next null/blank. answered_unhandled: an answered ask exists (same as the existing boolean).
+ * followup_due: an open follow-up has due_date <= today's date in the server's local time zone;
+ * due_followups/due_followup_count count these records. check never changes attention or
+ * attention_count. A working-card-only project may receive status for its flags without storage.
  * Status names match displayed project names before canonical repository keys. Unmatched records
  * still appear: key="status:<name>", repo_root="", missing=true, null metadata, empty arrays and
  * zero legacy counts (request/activity may reflect an existing project request). Both GET routes
@@ -273,16 +319,32 @@ export interface KanbanUserAsk {
   answer: KanbanUserAskAnswer | null; created_at: number; resolved_at: number | null; cancel_reason: string | null;
 }
 
+export interface KanbanTodo {
+  id: number; project: string; text: string; card_ids: string[];
+  state: "open" | "done" | "dropped"; created_at: number; done_at: number | null; drop_reason: string | null;
+}
+export interface KanbanFollowup {
+  id: number; project: string; text: string; due_date: string; card_id: string | null;
+  state: "open" | "done" | "dropped"; created_at: number; done_at: number | null; drop_reason: string | null;
+}
+export type KanbanProjectFlag = "stale_report" | "todo_without_next" | "answered_unhandled" | "followup_due";
+export interface KanbanCheck { count: number; projects: { project: string; flags: KanbanProjectFlag[]; due_followups: number }[] }
+
 /** Stored project report; unknown fields from later versions are ignored when loading. */
 export interface KanbanProjectStatus {
   goal: string | null; report: string | null; next: string | null; reported_at: number | null;
   asks: KanbanUserAsk[];
+  todos: KanbanTodo[]; followups: KanbanFollowup[];
+  /** Computed on GET responses; never persisted. Absent on older servers. */
+  flags?: KanbanProjectFlag[];
 }
 
 /** Open asks plus awaiting-approval cards without an open approval ask for that card. */
 export interface KanbanAttention { count: number; projects: { project: string; count: number }[] }
-export interface KanbanDashboardProjectStatus extends KanbanProjectStatus {
+export interface KanbanDashboardProjectStatus extends Omit<KanbanProjectStatus, "todos" | "followups"> {
+  todos?: KanbanTodo[]; followups?: KanbanFollowup[];
   attention_count: number; answered_unhandled: boolean;
+  open_todo_count?: number; due_followup_count?: number;
 }
 
 export interface DispatcherInfo {
@@ -323,6 +385,7 @@ export interface KanbanDashboardProject {
 
 export interface KanbanDashboard {
   attention?: KanbanAttention;
+  check?: KanbanCheck;
   dispatcher: DispatcherInfo;
   entries: KanbanDashboardEntry[]; generated_at: number; projects: KanbanDashboardProject[];
   client_local: boolean; config_error: string | null;

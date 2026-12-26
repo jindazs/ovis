@@ -16,7 +16,7 @@ export const TAILSCALE_CONTROLS = { serve: "/api/access/tailscale/serve", open: 
 
 // P5: driving the terminal on this PC, not administering its relay or other PCs.
 export const LOCAL_DRIVE_POSTS: readonly string[] = [
-  "kanban/approval", "kanban/asks/answer", "kanban/asks/resolve", "kanban/asks/cancel", "pane/approval", "kanban/cards", "kanban/update", "kanban/image", "kanban/image/delete", "kanban/delete", "kanban/start", "kanban/close",
+  "kanban/todos/done", "kanban/todos/drop", "kanban/followups/done", "kanban/followups/drop", "kanban/approval", "kanban/asks/answer", "kanban/asks/resolve", "kanban/asks/cancel", "pane/approval", "kanban/cards", "kanban/update", "kanban/image", "kanban/image/delete", "kanban/delete", "kanban/start", "kanban/close",
   "pane/send", "pane/pending/action", "pane/input", "pane/keys", "pane/find", "pane/scroll", "pane/rename", "pane/close", "pane/image", "pane/image/delete",
   "pane/split", "pane/zoom", "pane/swap", "pane/move", "pane/resize", "pane/clear", "pane/focus",
   "pane/prompt/answer", "layout/ratio", "workspace/create", "workspace/rename", "workspace/close",
@@ -65,9 +65,10 @@ export const KANBAN_REQUEST_ROUTE = /^\/api\/kanban\/projects\/[^/]+\/request$/;
 
 export const KANBAN_STATUS_ROUTE = /^\/api\/kanban\/projects\/[^/]+\/status$/;
 export const KANBAN_ASKS_ROUTE = /^\/api\/kanban\/projects\/[^/]+\/asks$/;
+export const KANBAN_TASKS_ROUTE = /^\/api\/kanban\/projects\/[^/]+\/(?:todos|followups)$/;
 
 export function dispatchMutationRegistered(method: string, pathname: string): boolean {
-  if (method === "POST" && KANBAN_ASKS_ROUTE.test(pathname)) return true;
+  if (method === "POST" && (KANBAN_ASKS_ROUTE.test(pathname) || KANBAN_TASKS_ROUTE.test(pathname))) return true;
   if (method === "PUT" && (KANBAN_REQUEST_ROUTE.test(pathname) || KANBAN_STATUS_ROUTE.test(pathname))) return true;
   if ((method === "PUT" || method === "POST") && SERVER_BROWSER_DRIVES.test(pathname)) return true;
   const row = pathname.replace(/^\/api\/devices\/[0-9a-f]{16}$/, "/api/devices/:id");

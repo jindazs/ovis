@@ -70,7 +70,7 @@ describe("project asks API with fake dependencies", () => {
     f.store.createAsk("Unknown", { kind: "action", text: "Help" });
     const res = await f.request(readPath, "GET");
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ project_status: f.store.projectStatus(), attention: { count: 3, projects: [{ project: "Project 日本語", count: 2 }, { project: "Unknown", count: 1 }] } });
+    expect(await res.json()).toEqual({ project_status: Object.fromEntries(Object.entries(f.store.projectStatus()).map(([key, status]) => [key, { ...status, flags: [] }])), check: { count: 0, projects: [] }, attention: { count: 3, projects: [{ project: "Project 日本語", count: 2 }, { project: "Unknown", count: 1 }] } });
     f.store.answerAsk(f.ask.id, 0, { text: "", option: "Yes", at: 123, source: "ui", request_id: "record" });
     expect(await (await f.request(readPath, "GET")).json()).toMatchObject({ attention: { count: 2 } });
     expect(f.deps.git).not.toHaveBeenCalled();

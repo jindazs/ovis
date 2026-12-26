@@ -75,7 +75,7 @@ it("unions canonical paths, counts states, selects priority then recency, and sk
   const entries = states.map((status, index): KanbanDashboardEntry => ({ card: { ...store.add(`Task ${index}`, "", null), repo_root: index === 5 ? null : repo, source_workspace_id: "w" }, state: status, lead: null, implementer: null, progress: null, git: null, started_at: 0, elapsed_ms: 0, updated_at: index }));
   const workspaces = [{ workspace_id: "w", label: "Workspace", worktree: { repo_root: repo, repo_name: "repo", is_linked_worktree: false } }, { workspace_id: "skip", worktree: { repo_root: "/skip", is_linked_worktree: true } }, { workspace_id: "no-info" }] as SessionSnapshot["workspaces"];
   const reads: string[] = [];
-  const deps = { git: async (cwd: string) => { reads.push(cwd); return { code: 1, stdout: "", stderr: "" }; } } as unknown as KanbanDeps;
+  const deps = { now: () => 1000, git: async (cwd: string) => { reads.push(cwd); return { code: 1, stdout: "", stderr: "" }; } } as unknown as KanbanDeps;
   const result = await projectDashboard(entries.map(({ card }) => card), entries, workspaces, deps, { stateDir: state, services });
   expect(result.projects).toHaveLength(2);
   const project = result.projects.find((item) => item.name === "Configured")!;
@@ -94,7 +94,7 @@ it("keeps activity from old closed cards, canonical roots, main workspaces and r
   mkdirSync(repo); symlinkSync(repo, alias, "dir");
   const store = new KanbanStore(state), now = 60 * 24 * 60 * 60 * 1000, old = now - 31 * 24 * 60 * 60 * 1000;
   const closed = { ...store.add("Old closed", "", null), repo_root: alias, column: "closed" as const, created_at: old - 3, updated_at: old - 2, started_at: old - 1, closed_at: old };
-  const deps = { git: async () => ({ code: 1, stdout: "", stderr: "" }) } as unknown as KanbanDeps;
+  const deps = { now: () => 1000, git: async () => ({ code: 1, stdout: "", stderr: "" }) } as unknown as KanbanDeps;
   const config = { projects: { App: { path: repo }, Empty: { path: join(state, "empty") }, Requested: { path: join(state, "requested") } }, config_error: null, dispatcher: null, projectsRoot: null };
   const workspaces = [{ workspace_id: "main", worktree: { repo_root: repo, is_linked_worktree: false } }, { workspace_id: "linked", worktree: { repo_root: repo, is_linked_worktree: true } }] as SessionSnapshot["workspaces"];
   const options = { stateDir: state, services, requests: { Requested: { summary: "Current goal", updated_at: now } } };
@@ -120,7 +120,7 @@ it("lists every owned parked card newest first and keeps them out of project act
   const parked = (title: string, at: number, extra = {}) => ({ ...store.add(title, "【パーキングロット: 後日着手】", "main"), created_at: at, updated_at: at, ...extra });
   const cards = [parked("[App][パーキング] Older idea", now - 2), parked("Hand-made idea", now - 1), parked("[Other] Elsewhere", now, { source_workspace_id: "elsewhere" }),
     { ...store.add("Old closed", "", null), repo_root: repo, column: "closed" as const, created_at: old, updated_at: old, started_at: old, closed_at: old }];
-  const deps = { git: async () => ({ code: 1, stdout: "", stderr: "" }) } as unknown as KanbanDeps;
+  const deps = { now: () => 1000, git: async () => ({ code: 1, stdout: "", stderr: "" }) } as unknown as KanbanDeps;
   const config = { projects: { App: { path: repo } }, config_error: null, dispatcher: null, projectsRoot: null };
   const workspaces = [{ workspace_id: "main", worktree: { repo_root: repo, is_linked_worktree: false } }] as SessionSnapshot["workspaces"];
   const result = await projectDashboard(cards, [], workspaces, deps, { stateDir: state, services }, config);
@@ -153,7 +153,7 @@ it("reads main-checkout git state and an upstream ahead count from a real isolat
 it("detects services beneath main and linked checkouts, suppressing declared ports", async () => {
   const root = temp(), state = temp(), linked = temp();
   writeFileSync(join(state, "projects.json"), JSON.stringify({ projects: { App: { path: root, services: [{ name: "Declared", port: 5173 }] } } }));
-  const deps = { git: async (_cwd: string, args: string[]) => ({ code: 0, stdout: args[0] === "worktree" ? `worktree ${root}\n\nworktree ${linked}\n` : "", stderr: "" }) } as unknown as KanbanDeps;
+  const deps = { now: () => 1000, git: async (_cwd: string, args: string[]) => ({ code: 0, stdout: args[0] === "worktree" ? `worktree ${root}\n\nworktree ${linked}\n` : "", stderr: "" }) } as unknown as KanbanDeps;
   const scan = async () => [
     { pid: 1, process: "node", port: 5173, cwd: root },
     { pid: 2, process: "bun", port: 7317, cwd: join(linked, "server") },

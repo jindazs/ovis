@@ -6,6 +6,7 @@ import { parkingTitle, type KanbanCard, type KanbanDashboardEntry, type KanbanPr
 import type { SessionSnapshot } from "../shared/protocol.ts";
 import type { KanbanDeps } from "./kanban.ts";
 import type { DispatcherConfig } from "./dispatcher.ts";
+import { kanbanChecks } from "./kanban-checks.ts";
 import { kanbanAttention, projectStatusKey } from "./kanban-attention.ts";
 import { emptyProjectStatus, isClosedAsk } from "./kanban-asks.ts";
 import { mapCards } from "./kanban-concurrency.ts";
@@ -109,12 +110,16 @@ export async function projectDashboard(cards: KanbanCard[], entries: KanbanDashb
   const { projects, configs } = assignProjects(cards, workspaces, config);
   const projectStatuses = options.project_status ?? {};
   const attention = kanbanAttention(cards, projectStatuses, workspaces, config);
+  const checks = kanbanChecks(cards, projectStatuses, workspaces, config, deps.now());
   const matchedStatuses = new Set<string>();
   const attachStatus = (project: KanbanDashboardProject, key: string | null) => {
     const count = attention.projects.find((item) => item.project === project.name)?.count ?? 0;
-    if (key === null && count === 0) return;
+    const hygiene = (key === null ? checks.byProject.get(project.key) : checks.byStatus.get(key))!;
+    if (key === null && count === 0 && hygiene.flags.length === 0) return;
     const status = key === null ? emptyProjectStatus() : projectStatuses[key]!;
-    project.status = { ...status,
+    project.status = { ...status, ...hygiene,
+      todos: [...status.todos.filter((task) => task.state === "open").sort((a, b) => a.created_at - b.created_at || a.id - b.id), ...status.todos.filter((task) => task.state !== "open").sort((a, b) => b.done_at! - a.done_at! || b.id - a.id).slice(0, 5)],
+      followups: [...status.followups.filter((task) => task.state === "open").sort((a, b) => a.due_date.localeCompare(b.due_date) || a.id - b.id), ...status.followups.filter((task) => task.state !== "open").sort((a, b) => b.done_at! - a.done_at! || b.id - a.id).slice(0, 5)],
       asks: [...status.asks.filter((ask) => !isClosedAsk(ask)).sort((a, b) => a.created_at - b.created_at || a.id - b.id), ...status.asks.filter(isClosedAsk).sort((a, b) => b.resolved_at! - a.resolved_at! || b.id - a.id).slice(0, 5)],
       attention_count: count, answered_unhandled: status.asks.some((ask) => ask.state === "answered"),
     };
@@ -164,7 +169,7 @@ export async function projectDashboard(cards: KanbanCard[], entries: KanbanDashb
     attachStatus(project, name);
     return project;
   });
-  return { projects: [...projects.values(), ...unassigned], attention, client_local: options.local ?? false, config_error: config.config_error };
+  return { projects: [...projects.values(), ...unassigned], attention, check: checks.check, client_local: options.local ?? false, config_error: config.config_error };
 }
 
 function dashboardProject(key: string, name: string, repoRoot: string, missing: boolean, workspace: string | null): KanbanDashboardProject {

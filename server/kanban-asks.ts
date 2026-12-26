@@ -1,4 +1,5 @@
 import { MAX_ASK_OPTION_CHARS, MAX_ASK_OPTIONS, MAX_ASK_TEXT_CHARS, MAX_CLOSED_PROJECT_ASKS, MAX_OPEN_PROJECT_ASKS, MAX_PROJECT_STATUS_CHARS, type KanbanProjectStatus, type KanbanUserAsk, type KanbanUserAskAnswer } from "../shared/kanban.ts";
+import { loadTasks } from "./kanban-tasks.ts";
 import { isJsonObject } from "./http.ts";
 
 export class KanbanAskValidation extends Error {
@@ -79,7 +80,7 @@ export function statusPatch(value: unknown): StatusPatch {
   }
   return patch;
 }
-export const emptyProjectStatus = (): KanbanProjectStatus => ({ goal: null, report: null, next: null, reported_at: null, asks: [] });
+export const emptyProjectStatus = (): KanbanProjectStatus => ({ goal: null, report: null, next: null, reported_at: null, asks: [], todos: [], followups: [] });
 export const isClosedAsk = (ask: KanbanUserAsk): boolean => ask.state === "resolved" || ask.state === "cancelled";
 export function trimAsks(asks: KanbanUserAsk[]): KanbanUserAsk[] {
   const closed = asks.filter(isClosedAsk).sort((a, b) => b.resolved_at! - a.resolved_at! || b.id - a.id).slice(0, MAX_CLOSED_PROJECT_ASKS);
@@ -91,5 +92,5 @@ export function projectStatusOf(value: unknown, project: string): KanbanProjectS
   for (const key of ["goal", "report", "next"] as const) {
     try { texts[key] = statusPatch({ [key]: value[key] })[key] ?? null; } catch { texts[key] = null; }
   }
-  return { ...texts, reported_at: value["reported_at"] as number | null, asks: trimAsks(value["asks"].map((ask) => askOf(ask, project)).filter((ask): ask is KanbanUserAsk => ask !== null)) };
+  return { ...texts, todos: loadTasks(value["todos"], project, "todos") as KanbanProjectStatus["todos"], followups: loadTasks(value["followups"], project, "followups") as KanbanProjectStatus["followups"], reported_at: value["reported_at"] as number | null, asks: trimAsks(value["asks"].map((ask) => askOf(ask, project)).filter((ask): ask is KanbanUserAsk => ask !== null)) };
 }

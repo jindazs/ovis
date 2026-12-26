@@ -104,7 +104,7 @@ describe("dashboard project reports and attention", () => {
     const card = f.store.add("Approve", "", "main");
     f.store.change(card.id, { awaiting_approval: true });
     const dashboard = await f.read();
-    expect(dashboard.projects[0]!.status).toEqual({ goal: null, report: null, next: null, reported_at: null, asks: [], attention_count: 1, answered_unhandled: false });
+    expect(dashboard.projects[0]!.status).toEqual({ goal: null, report: null, next: null, reported_at: null, asks: [], todos: [], followups: [], flags: [], open_todo_count: 0, due_followup_count: 0, attention_count: 1, answered_unhandled: false });
     expect(f.store.projectStatus()).toEqual({});
   });
 
@@ -120,7 +120,7 @@ describe("dashboard project reports and attention", () => {
       workspace_id: null, counts: { working: 0, review: 0, limit: 0, attention: 0 }, representative_card_id: null,
       card_ids: [], git: null, services: [], recent_closed: [], parked: [],
       request: f.store.projectRequests()["Unknown project"]!, last_activity_at: 103,
-      status: { goal: null, report: null, next: null, reported_at: null, asks: [ask], attention_count: 1, answered_unhandled: false },
+      status: { goal: null, report: null, next: null, reported_at: null, asks: [ask], todos: [], followups: [], flags: [], open_todo_count: 0, due_followup_count: 0, attention_count: 1, answered_unhandled: false },
     });
     expect(dashboard.projects[1]).toMatchObject({ last_activity_at: null, request: null, status: { goal: "Goal", asks: [], attention_count: 0 } });
     expect(dashboard.attention).toEqual({ count: 1, projects: [{ project: "Unknown project", count: 1 }] });
@@ -145,7 +145,7 @@ describe("dashboard project reports and attention", () => {
 
   it("matches canonical keys as a fallback and keeps unmatched records when a displayed-name record takes precedence", async () => {
     const f = fixture();
-    const base: KanbanProjectStatus = { goal: null, report: null, next: null, reported_at: null, asks: [] };
+    const base: KanbanProjectStatus = { goal: null, report: null, next: null, reported_at: null, asks: [], todos: [], followups: [] };
     const read = (project_status: Record<string, KanbanProjectStatus>) => projectDashboard([], [], f.snapshot.workspaces, f.deps, { ...f.options, project_status });
     const fallback = await read({ [f.root]: { ...base, goal: "Path report" } });
     expect(fallback.projects).toHaveLength(1);

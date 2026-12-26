@@ -6,6 +6,8 @@
  * that cannot go on safely, and each step is skipped when it is already done, so a close that
  * stopped is retried as it is.
  */
+import { followupDate, KanbanTaskNotFound, taskCard, taskInvalid, taskLimit, taskName, taskProject, taskText, trimTasks, type KanbanTask, type TaskKind } from "./kanban-tasks.ts";
+import { kanbanChecks } from "./kanban-checks.ts";
 import { askAnswer, askInput, askProject, KanbanAskNotFound, askInteger, askText, emptyProjectStatus, isClosedAsk, KanbanAskValidation, projectStatusOf, statusPatch, trimAsks, validAskProject, type CreateAskInput, type StatusPatch } from "./kanban-asks.ts";
 import { kanbanAskAnswer } from "./kanban-ask-answer.ts";
 import { kanbanAttention } from "./kanban-attention.ts";
@@ -15,7 +17,7 @@ import { randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { firstMessageFault } from "../shared/launch-rules.ts";
-import { KANBAN_COLUMNS, MAX_OPEN_PROJECT_ASKS, type KanbanProjectStatus, type KanbanUserAsk, type KanbanUserAskAnswer, MAX_APPROVAL_PROMPT_CHARS, MAX_CARD_IMAGES, MAX_CARD_NOTE_CHARS, MAX_CARD_ORIGIN_CHARS, MAX_CARD_TITLE_CHARS, MAX_PROJECT_REQUESTS, MAX_REQUEST_SUMMARY_CHARS, type KanbanProjectRequest, type KanbanCard, type KanbanColumn, type KanbanContinued, type KanbanImage, type KanbanLimit, type KanbanStarted } from "../shared/kanban.ts";
+import { KANBAN_COLUMNS, MAX_OPEN_PROJECT_ASKS, type KanbanTodo, type KanbanFollowup, type KanbanProjectStatus, type KanbanUserAsk, type KanbanUserAskAnswer, MAX_APPROVAL_PROMPT_CHARS, MAX_CARD_IMAGES, MAX_CARD_NOTE_CHARS, MAX_CARD_ORIGIN_CHARS, MAX_CARD_TITLE_CHARS, MAX_PROJECT_REQUESTS, MAX_REQUEST_SUMMARY_CHARS, type KanbanProjectRequest, type KanbanCard, type KanbanColumn, type KanbanContinued, type KanbanImage, type KanbanLimit, type KanbanStarted } from "../shared/kanban.ts";
 import type { SplitPaneDirection } from "../shared/pane-layout.ts";
 import type { PendingMessage, SessionSnapshot, UsageReport } from "../shared/protocol.ts";
 import { MAX_LABEL_CHARS } from "../shared/labels.ts";
@@ -118,6 +120,7 @@ export class KanbanStore {
   private requests: Record<string, KanbanProjectRequest> = Object.create(null);
   private statuses: Record<string, KanbanProjectStatus> = Object.create(null);
   private askSeq = 0;
+  private taskSeq = { todos: 0, followups: 0 };
   private readonly path: string;
   /** a folder per card under it, holding the card's images */
   private readonly imageRoot: string;
@@ -151,12 +154,22 @@ export class KanbanStore {
     }
     if (read.kind === "json" && isJsonObject(read.value)) {
       if (askInteger(read.value["ask_seq"])) this.askSeq = read.value["ask_seq"];
+      for (const kind of ["todos", "followups"] as const) {
+        const seq = read.value[`${taskName(kind)}_seq`];
+        if (askInteger(seq)) this.taskSeq[kind] = seq;
+      }
       if (isJsonObject(read.value["project_status"])) {
         const seen = new Set<number>();
+        const taskSeen = { todos: new Set<number>(), followups: new Set<number>() };
         for (const [project, value] of Object.entries(read.value["project_status"])) {
           // Recover the high-water mark before validation and trimming, including discarded entries.
           if (isJsonObject(value) && Array.isArray(value["asks"])) for (const ask of value["asks"]) {
             if (isJsonObject(ask) && askInteger(ask["id"])) this.askSeq = Math.max(this.askSeq, ask["id"]);
+          }
+          for (const kind of ["todos", "followups"] as const) {
+            if (isJsonObject(value) && Array.isArray(value[kind])) for (const task of value[kind]) {
+              if (isJsonObject(task) && askInteger(task["id"])) this.taskSeq[kind] = Math.max(this.taskSeq[kind], task["id"]);
+            }
           }
           const status = projectStatusOf(value, project);
           if (!status) continue;
@@ -165,6 +178,8 @@ export class KanbanStore {
             seen.add(ask.id);
             return true;
           });
+          status.todos = status.todos.filter((task) => { if (taskSeen.todos.has(task.id)) return false; taskSeen.todos.add(task.id); return true; });
+          status.followups = status.followups.filter((task) => { if (taskSeen.followups.has(task.id)) return false; taskSeen.followups.add(task.id); return true; });
           this.statuses[project] = status;
         }
       }
@@ -193,6 +208,54 @@ export class KanbanStore {
   }
 
   projectStatus(): Record<string, KanbanProjectStatus> { return structuredClone(this.statuses); }
+
+  createTodo(project: string, input: { text: unknown; card_id?: unknown }): KanbanTodo {
+    return this.createTask(project, "todos", input) as KanbanTodo;
+  }
+  createFollowup(project: string, input: { text: unknown; date: unknown; card_id?: unknown }): KanbanFollowup {
+    return this.createTask(project, "followups", input) as KanbanFollowup;
+  }
+  private createTask(project: string, kind: TaskKind, input: { text: unknown; date?: unknown; card_id?: unknown }): KanbanTask {
+    this.checkAskProject(project);
+    const text = taskText(kind, input.text);
+    const card = taskCard(kind, input.card_id);
+    const due = kind === "followups" ? followupDate(input.date) : null;
+    const status = this.statuses[project] ?? emptyProjectStatus();
+    if (status[kind].filter((task) => task.state === "open").length >= taskLimit(kind)) throw new KanbanConflict(`too_many_${kind}`, `A project may have at most ${taskLimit(kind)} open ${kind}`);
+    if (this.taskSeq[kind] === Number.MAX_SAFE_INTEGER) throw new KanbanConflict(`${taskName(kind)}_id_exhausted`, `No further ${taskName(kind)} ids are available`);
+    const base = { id: ++this.taskSeq[kind], project, text, state: "open" as const, created_at: this.now(), done_at: null, drop_reason: null };
+    const task: KanbanTask = kind === "todos" ? { ...base, card_ids: card ? [card] : [] } : { ...base, due_date: due!, card_id: card };
+    this.statuses[project] = kind === "todos" ? { ...status, todos: [...status.todos, task as KanbanTodo] } : { ...status, followups: [...status.followups, task as KanbanFollowup] };
+    this.save();
+    return structuredClone(task);
+  }
+  finishTask(kind: TaskKind, state: "done" | "dropped", input: { id: unknown; project?: unknown; card_id?: unknown; reason?: unknown }): KanbanTask {
+    if (!askInteger(input.id) || input.id === 0) return taskInvalid(kind, "id must be a positive integer");
+    const project = taskProject(input.project);
+    const card = kind === "todos" && state === "done" ? taskCard(kind, input.card_id) : null;
+    const reason = state === "dropped" && input.reason !== undefined && input.reason !== null ? taskText(kind, input.reason, "reason", 300) : null;
+    const found = Object.values(this.statuses).flatMap<KanbanTask>((status) => status[kind]).find((task) => task.id === input.id);
+    if (!found) throw new KanbanTaskNotFound(kind);
+    if (project !== undefined && project !== found.project) throw new KanbanConflict("project_mismatch", "project does not match the record's project");
+    if (found.state !== "open" && found.state !== state) throw new KanbanConflict(`${taskName(kind)}_${found.state}`, `The ${taskName(kind)} is already ${found.state}`);
+    const task = structuredClone(found);
+    let changed = false;
+    if (kind === "todos" && card) {
+      const todo = task as KanbanTodo;
+      if (!todo.card_ids.includes(card)) {
+        if (todo.card_ids.length >= 10) throw new KanbanConflict("too_many_card_links", "A todo may link at most 10 cards");
+        todo.card_ids.push(card);
+        changed = true;
+      }
+    }
+    if (task.state === "open") { task.state = state; task.done_at = this.now(); task.drop_reason = reason; changed = true; }
+    if (!changed) return task;
+    const status = this.statuses[task.project]!;
+    if (kind === "todos") status.todos = trimTasks(status.todos.map((item) => item.id === task.id ? task as KanbanTodo : item), kind);
+    else status.followups = trimTasks(status.followups.map((item) => item.id === task.id ? task as KanbanFollowup : item), kind);
+    this.save();
+    return structuredClone(task);
+  }
 
   getAsk(id: number): KanbanUserAsk | undefined {
     for (const status of Object.values(this.statuses)) {
@@ -290,7 +353,7 @@ export class KanbanStore {
   }
 
   private save(): void {
-    writeStateDocument(this.path, `${JSON.stringify({ cards: this.cards, requests: this.requests, project_status: this.statuses, ask_seq: this.askSeq }, null, 2)}\n`, this.damaged);
+    writeStateDocument(this.path, `${JSON.stringify({ cards: this.cards, requests: this.requests, project_status: this.statuses, ask_seq: this.askSeq, todo_seq: this.taskSeq.todos, followup_seq: this.taskSeq.followups }, null, 2)}\n`, this.damaged);
     this.damaged = false;
     // an observer's fault never fails a saved change
     for (const listener of this.listeners) try { listener(); } catch (error) { console.error("kanban change listener:", error); }
@@ -717,7 +780,7 @@ const workspaceIdOf = (value: unknown): string | null | Response => {
 /** How the board's errors answer: a refused step is a 409 with its code, herdr's and the rest as every route answers them. */
 const kanbanError = (error: unknown): Response => {
   if (error instanceof KanbanAskValidation) return badRequest(error.code, error.message);
-  if (error instanceof KanbanAskNotFound) return jsonResponse({ error: { code: error.code, message: error.message } }, 404);
+  if (error instanceof KanbanAskNotFound || error instanceof KanbanTaskNotFound) return jsonResponse({ error: { code: error.code, message: error.message } }, 404);
   return error instanceof KanbanConflict ? conflictResponse(error.code, error.message) : errorResponse(error);
 };
 
@@ -734,17 +797,21 @@ export async function handleKanbanRequest(request: Request, pathname: string, st
     try {
       const { snapshot, config } = await dashboardContext(deps, options);
       const statuses = store.projectStatus();
-      return jsonResponse({ project_status: statuses, attention: kanbanAttention(store.list(), statuses, snapshot.workspaces, config) });
+      const checks = kanbanChecks(store.list(), statuses, snapshot.workspaces, config, deps.now());
+      const project_status = Object.fromEntries(Object.entries(statuses).map(([key, status]) => [key, { ...status, flags: checks.byStatus.get(key)?.flags ?? [] }]));
+      return jsonResponse({ project_status, check: checks.check, attention: kanbanAttention(store.list(), statuses, snapshot.workspaces, config) });
     } catch (error) { return kanbanError(error); }
   }
-  const projectRoute = /^\/api\/kanban\/projects\/([^/]+)\/(asks|status)$/.exec(pathname);
+  const projectRoute = /^\/api\/kanban\/projects\/([^/]+)\/(asks|status|todos|followups)$/.exec(pathname);
   if (projectRoute) {
-    const method = projectRoute[2] === "asks" ? "POST" : "PUT";
+    const method = projectRoute[2] === "status" ? "PUT" : "POST";
     if (request.method !== method) return badRequest("method_not_allowed", `use ${method}`);
     try {
       const project = askProject(projectRoute[1]!);
       const payload = await readJsonObject<Record<string, unknown>>(request);
       if (payload instanceof Response) return payload;
+      if (projectRoute[2] === "todos") return jsonResponse({ todo: store.createTodo(project, { text: payload["text"], card_id: payload["card_id"] }) }, 201);
+      if (projectRoute[2] === "followups") return jsonResponse({ followup: store.createFollowup(project, { text: payload["text"], date: payload["date"], card_id: payload["card_id"] }) }, 201);
       if (projectRoute[2] === "asks") return jsonResponse({ ask: store.createAsk(project, askInput(payload)) }, 201);
       return jsonResponse({ project, status: store.setStatus(project, statusPatch(payload)) });
     } catch (error) { return kanbanError(error); }
@@ -801,6 +868,12 @@ export async function handleKanbanRequest(request: Request, pathname: string, st
   const payload = await readJsonObject<Record<string, unknown>>(request);
   if (payload instanceof Response) return payload;
 
+  const taskRoute = /^\/api\/kanban\/(todos|followups)\/(done|drop)$/.exec(pathname);
+  if (taskRoute) {
+    const kind = taskRoute[1] as TaskKind;
+    try { return jsonResponse({ [taskName(kind)]: store.finishTask(kind, taskRoute[2] === "done" ? "done" : "dropped", { id: payload["id"], project: payload["project"], card_id: payload["card_id"], reason: payload["reason"] }) }); }
+    catch (error) { return kanbanError(error); }
+  }
   if (pathname === "/api/kanban/asks/answer") return kanbanAskAnswer(payload, store, deps, options);
   if (pathname === "/api/kanban/asks/resolve" || pathname === "/api/kanban/asks/cancel") {
     try {
