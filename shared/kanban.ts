@@ -9,6 +9,22 @@
  *  POST /api/kanban/cards  { title, note?, source_workspace_id?, origin? }  -> { card }
  *  POST /api/kanban/update { id, title?, note?, source_workspace_id?, column?, awaiting_approval?, approval_prompt? } -> { card }
  *  PUT  /api/kanban/projects/:project/request { summary }                     -> { project, request }
+ *  POST /api/kanban/projects/:project/asks { kind, text, options?, card_id?, blocking? } -> { ask }
+ *  POST /api/kanban/asks/resolve { id, answer_text? } -> { ask }
+ *  POST /api/kanban/asks/cancel { id, reason? } -> { ask }
+ *  PUT  /api/kanban/projects/:project/status { goal?, report?, next? } -> { project, status }
+ *  GET  /api/kanban/project-status -> { project_status: Record<string, KanbanProjectStatus>, attention: KanbanAttention }
+ *  POST /api/kanban/asks/answer { id, revision, request_id, option?, text?, locale?, dispatcher_pane_id? } -> { ask, duplicate?, send?, dispatcher_pane_id? }
+ *    Status fields accept null or "" to clear; omitted fields stay unchanged. Resolve/cancel are
+ *    idempotent for the same final state. Answer requires option or text, and option must match.
+ *    Validation: 400 invalid_project/invalid_ask/invalid_status/invalid_revision/invalid_request_id/
+ *    invalid_locale/invalid_dispatcher_pane_id. Conflicts: 409 ask_not_found, too_many_asks,
+ *    ask_id_exhausted, stale_ask (includes current ask), already_answered, ask_cancelled/ask_resolved,
+ *    ask_in_flight, dispatcher_ambiguous/dispatcher_not_found/dispatcher_mismatch, request_id_conflict.
+ *    Native sends unavailable: 404 not_found. Delivery errors follow approval's send error codes.
+ *    Replay of the same request_id returns duplicate: true and never resends. Sends must succeed
+ *    (sent/queued/held) before recording. Delivery text: [<project>] Q#<id>: <option> — <text> [ask:<id>]
+ *    (omit the option and separator for text only, or the separator and text for option only).
  *  POST /api/kanban/delete { id }                                           -> { ok }
  *  POST /api/kanban/start  { id, source_workspace_id, branch, agent?, first_message?, first_message_connection?, implementer?, fallback?, auto_continue? } -> KanbanStarted
  *  POST /api/kanban/close  { id }                                           -> { card }
@@ -42,6 +58,12 @@ export const MAX_CARD_ORIGIN_CHARS = 64;
 export const MAX_APPROVAL_PROMPT_CHARS = 200;
 export const MAX_REQUEST_SUMMARY_CHARS = 300;
 export const MAX_PROJECT_REQUESTS = 100;
+export const MAX_ASK_TEXT_CHARS = 1000;
+export const MAX_ASK_OPTIONS = 6;
+export const MAX_ASK_OPTION_CHARS = 60;
+export const MAX_OPEN_PROJECT_ASKS = 30;
+export const MAX_CLOSED_PROJECT_ASKS = 20;
+export const MAX_PROJECT_STATUS_CHARS = 500;
 export const MAX_PROGRESS_BYTES = 16 * 1024;
 
 /** One image of a card: its file name in the board's image folder, which is also its id in the routes. */
@@ -196,6 +218,29 @@ export interface KanbanServiceStatus {
 /** The dispatcher’s current request for a project; updated_at is epoch ms. */
 export interface KanbanProjectRequest { summary: string; updated_at: number }
 
+export interface KanbanUserAskAnswer {
+  text: string; option: string | null; at: number; request_id: string | null; source: "ui" | "kd";
+}
+
+export interface KanbanUserAsk {
+  id: number; project: string; revision: number; kind: "question" | "approval" | "action";
+  text: string; options: string[]; card_id: string | null; blocking: boolean;
+  state: "open" | "answered" | "resolved" | "cancelled";
+  answer: KanbanUserAskAnswer | null; created_at: number; resolved_at: number | null; cancel_reason: string | null;
+}
+
+/** Stored project report; unknown fields from later versions are ignored when loading. */
+export interface KanbanProjectStatus {
+  goal: string | null; report: string | null; next: string | null; reported_at: number | null;
+  asks: KanbanUserAsk[];
+}
+
+/** Open asks plus awaiting-approval cards without an open approval ask for that card. */
+export interface KanbanAttention { count: number; projects: { project: string; count: number }[] }
+export interface KanbanDashboardProjectStatus extends KanbanProjectStatus {
+  attention_count: number; answered_unhandled: boolean;
+}
+
 export interface DispatcherInfo {
   state: "configured" | "detected" | "none" | "ambiguous" | "missing";
   pane_id: string | null;
@@ -216,7 +261,9 @@ export function parkingTitle(title: string): string {
   return rest.trim() || title.trim();
 }
 
-export interface KanbanProjectStatus {
+export interface KanbanDashboardProject {
+  /** Open and answered asks, then at most the five most recent closed asks. */
+  status?: KanbanDashboardProjectStatus;
   /** Latest owned card creation, update, start or close, or request update, in epoch ms; null when absent. Parked cards do not count. */
   last_activity_at: number | null;
   request: KanbanProjectRequest | null;
@@ -231,7 +278,8 @@ export interface KanbanProjectStatus {
 }
 
 export interface KanbanDashboard {
+  attention?: KanbanAttention;
   dispatcher: DispatcherInfo;
-  entries: KanbanDashboardEntry[]; generated_at: number; projects: KanbanProjectStatus[];
+  entries: KanbanDashboardEntry[]; generated_at: number; projects: KanbanDashboardProject[];
   client_local: boolean; config_error: string | null;
 }

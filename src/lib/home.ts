@@ -1,5 +1,5 @@
 /** Pure Home projection and responsive layout, shared by the screen and its tests. */
-import type { DispatcherInfo, KanbanDashboard, KanbanDashboardEntry, KanbanParkedCard, KanbanProjectStatus } from "../../shared/kanban.ts";
+import type { DispatcherInfo, KanbanDashboard, KanbanDashboardEntry, KanbanParkedCard, KanbanDashboardProject } from "../../shared/kanban.ts";
 import { turnText } from "../../shared/home-approval.ts";
 export { turnText, APPROVAL_MARKER, detectApproval, homeApprovalRequest } from "../../shared/home-approval.ts";
 import type { ConversationTurn } from "../../shared/protocol.ts";
@@ -11,7 +11,7 @@ export const startsAtHome = (search: string): boolean => !linksSomewhere(search)
 export type HomeMark = "approval" | "stopped" | "review" | "working" | "done";
 export interface HomeCard { entry: KanbanDashboardEntry; mark: HomeMark }
 /** group: 0 open cards, 1 parked cards only, 2 the rest; tier orders marks in group 0, and is 6 only for a folded group-2 row. */
-export interface HomeRow { project: KanbanProjectStatus; cards: HomeCard[]; parked: KanbanParkedCard[]; group: 0 | 1 | 2; tier: number; updated_at: number }
+export interface HomeRow { project: KanbanDashboardProject; cards: HomeCard[]; parked: KanbanParkedCard[]; group: 0 | 1 | 2; tier: number; updated_at: number }
 /** Parked titles shown before "n more"; parked cards never raise a row's tier or count as activity. */
 export const HOME_PARKED_SHOWN = 3;
 const priority: Record<HomeMark, number> = { approval: 0, stopped: 1, review: 2, working: 3, done: 4 };
@@ -29,7 +29,7 @@ export function sortHomeRows(rows: readonly HomeRow[]): HomeRow[] {
   return [...rows].sort((a, b) => a.group - b.group || a.tier - b.tier || sortedAt(b) - sortedAt(a) || a.project.name.localeCompare(b.project.name));
 }
 export const HOME_IDLE_FOLD_MS = 30 * 24 * 60 * 60 * 1000;
-export function isHomeIdle(project: KanbanProjectStatus, now: number): boolean {
+export function isHomeIdle(project: KanbanDashboardProject, now: number): boolean {
   return project.last_activity_at == null || now - project.last_activity_at >= HOME_IDLE_FOLD_MS;
 }
 export function buildHomeRows(dashboard: KanbanDashboard, now = dashboard.generated_at): HomeRow[] {

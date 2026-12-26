@@ -6,12 +6,13 @@
  * that cannot go on safely, and each step is skipped when it is already done, so a close that
  * stopped is retried as it is.
  */
+import { askAnswer, askInput, askInteger, askText, emptyProjectStatus, isClosedAsk, KanbanAskValidation, projectStatusOf, statusPatch, trimAsks, validAskProject, type CreateAskInput, type StatusPatch } from "./kanban-asks.ts";
 import { kanbanApproval, type KanbanApprovalOptions } from "./kanban-approval.ts";
 import { randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { firstMessageFault } from "../shared/launch-rules.ts";
-import { KANBAN_COLUMNS, MAX_APPROVAL_PROMPT_CHARS, MAX_CARD_IMAGES, MAX_CARD_NOTE_CHARS, MAX_CARD_ORIGIN_CHARS, MAX_CARD_TITLE_CHARS, MAX_PROJECT_REQUESTS, MAX_REQUEST_SUMMARY_CHARS, type KanbanProjectRequest, type KanbanCard, type KanbanColumn, type KanbanContinued, type KanbanImage, type KanbanLimit, type KanbanStarted } from "../shared/kanban.ts";
+import { KANBAN_COLUMNS, MAX_OPEN_PROJECT_ASKS, type KanbanProjectStatus, type KanbanUserAsk, type KanbanUserAskAnswer, MAX_APPROVAL_PROMPT_CHARS, MAX_CARD_IMAGES, MAX_CARD_NOTE_CHARS, MAX_CARD_ORIGIN_CHARS, MAX_CARD_TITLE_CHARS, MAX_PROJECT_REQUESTS, MAX_REQUEST_SUMMARY_CHARS, type KanbanProjectRequest, type KanbanCard, type KanbanColumn, type KanbanContinued, type KanbanImage, type KanbanLimit, type KanbanStarted } from "../shared/kanban.ts";
 import type { SplitPaneDirection } from "../shared/pane-layout.ts";
 import type { PendingMessage, SessionSnapshot, UsageReport } from "../shared/protocol.ts";
 import { MAX_LABEL_CHARS } from "../shared/labels.ts";
@@ -112,6 +113,8 @@ function cardOf(value: unknown): KanbanCard | null {
 export class KanbanStore {
   private cards: KanbanCard[] = [];
   private requests: Record<string, KanbanProjectRequest> = Object.create(null);
+  private statuses: Record<string, KanbanProjectStatus> = Object.create(null);
+  private askSeq = 0;
   private readonly path: string;
   /** a folder per card under it, holding the card's images */
   private readonly imageRoot: string;
@@ -143,6 +146,26 @@ export class KanbanStore {
       }
       this.trimRequests();
     }
+    if (read.kind === "json" && isJsonObject(read.value)) {
+      if (askInteger(read.value["ask_seq"])) this.askSeq = read.value["ask_seq"];
+      if (isJsonObject(read.value["project_status"])) {
+        const seen = new Set<number>();
+        for (const [project, value] of Object.entries(read.value["project_status"])) {
+          // Recover the high-water mark before validation and trimming, including discarded entries.
+          if (isJsonObject(value) && Array.isArray(value["asks"])) for (const ask of value["asks"]) {
+            if (isJsonObject(ask) && askInteger(ask["id"])) this.askSeq = Math.max(this.askSeq, ask["id"]);
+          }
+          const status = projectStatusOf(value, project);
+          if (!status) continue;
+          status.asks = status.asks.filter((ask) => {
+            if (seen.has(ask.id)) return false;
+            seen.add(ask.id);
+            return true;
+          });
+          this.statuses[project] = status;
+        }
+      }
+    }
     this.cards = list.map(cardOf).filter((card): card is KanbanCard => card !== null);
   }
 
@@ -166,6 +189,84 @@ export class KanbanStore {
     return request;
   }
 
+  projectStatus(): Record<string, KanbanProjectStatus> { return structuredClone(this.statuses); }
+
+  getAsk(id: number): KanbanUserAsk | undefined {
+    for (const status of Object.values(this.statuses)) {
+      const ask = status.asks.find((ask) => ask.id === id);
+      if (ask) return structuredClone(ask);
+    }
+    return undefined;
+  }
+
+  private checkAskProject(project: string): void {
+    if (!validAskProject(project)) throw new KanbanAskValidation("invalid_project", "project must be a non-empty name without path separators");
+  }
+
+  setStatus(project: string, patch: StatusPatch): KanbanProjectStatus {
+    this.checkAskProject(project);
+    const normalized = statusPatch(patch);
+    const status = { ...(this.statuses[project] ?? emptyProjectStatus()), ...normalized, reported_at: this.now() };
+    this.statuses[project] = status;
+    this.save();
+    return structuredClone(status);
+  }
+
+  createAsk(project: string, input: CreateAskInput): KanbanUserAsk {
+    this.checkAskProject(project);
+    const normalized = askInput(input);
+    const status = this.statuses[project] ?? emptyProjectStatus();
+    if (status.asks.filter((ask) => !isClosedAsk(ask)).length >= MAX_OPEN_PROJECT_ASKS) throw new KanbanConflict("too_many_asks", `A project may have at most ${MAX_OPEN_PROJECT_ASKS} open or answered asks`);
+    if (this.askSeq === Number.MAX_SAFE_INTEGER) throw new KanbanConflict("ask_id_exhausted", "No further ask ids are available");
+    const ask: KanbanUserAsk = { ...normalized, id: ++this.askSeq, project, revision: 0, state: "open", answer: null, created_at: this.now(), resolved_at: null, cancel_reason: null };
+    this.statuses[project] = { ...status, asks: trimAsks([...status.asks, ask]) };
+    this.save();
+    return structuredClone(ask);
+  }
+
+  private requireAsk(id: number): KanbanUserAsk {
+    if (!askInteger(id) || id === 0) throw new KanbanAskValidation("invalid_ask", "id must be a positive integer");
+    const ask = this.getAsk(id);
+    if (!ask) throw new KanbanConflict("ask_not_found", "no ask with that id");
+    return ask;
+  }
+
+  private recordAsk(ask: KanbanUserAsk): KanbanUserAsk {
+    const status = this.statuses[ask.project]!;
+    this.statuses[ask.project] = { ...status, asks: trimAsks(status.asks.map((item) => item.id === ask.id ? ask : item)) };
+    this.save();
+    return structuredClone(ask);
+  }
+
+  resolveAsk(id: number, answerText?: string): KanbanUserAsk {
+    const ask = this.requireAsk(id);
+    const text = answerText === undefined ? undefined : askText(answerText, "answer text");
+    if (ask.state === "resolved") return ask;
+    if (ask.state === "cancelled") throw new KanbanConflict("ask_cancelled", "The ask has been cancelled");
+    const at = this.now();
+    return this.recordAsk({ ...ask, state: "resolved", revision: ask.revision + 1, resolved_at: at,
+      answer: ask.state === "open" && text !== undefined ? { text, option: null, at, request_id: null, source: "kd" } : ask.answer });
+  }
+
+  cancelAsk(id: number, reason?: string): KanbanUserAsk {
+    const ask = this.requireAsk(id);
+    const normalized = reason === undefined ? null : askText(reason, "cancel reason");
+    if (ask.state === "cancelled") return ask;
+    if (ask.state === "resolved") throw new KanbanConflict("ask_resolved", "The ask has been resolved");
+    return this.recordAsk({ ...ask, state: "cancelled", revision: ask.revision + 1, resolved_at: this.now(), cancel_reason: normalized });
+  }
+
+  /** Records only a successful UI delivery; the caller checks send acceptance before calling. */
+  answerAsk(id: number, revision: number, answer: KanbanUserAskAnswer): KanbanUserAsk {
+    const ask = this.requireAsk(id);
+    if (!askInteger(revision)) throw new KanbanAskValidation("invalid_ask", "revision must be a non-negative integer");
+    const normalized = askAnswer(answer, ask.options);
+    if (normalized.source !== "ui") throw new KanbanAskValidation("invalid_ask", "UI answers must have source ui");
+    if (ask.answer?.request_id === normalized.request_id) return ask;
+    if (ask.state !== "open" || ask.revision !== revision) throw new KanbanConflict("stale_ask", "The ask has changed");
+    return this.recordAsk({ ...ask, state: "answered", revision: ask.revision + 1, answer: normalized });
+  }
+
   private queue: Promise<unknown> = Promise.resolve();
 
   /** one start, close or sweep at a time: two of them on the same worktree would race on git and herdr */
@@ -186,7 +287,7 @@ export class KanbanStore {
   }
 
   private save(): void {
-    writeStateDocument(this.path, `${JSON.stringify({ cards: this.cards, requests: this.requests }, null, 2)}\n`, this.damaged);
+    writeStateDocument(this.path, `${JSON.stringify({ cards: this.cards, requests: this.requests, project_status: this.statuses, ask_seq: this.askSeq }, null, 2)}\n`, this.damaged);
     this.damaged = false;
     // an observer's fault never fails a saved change
     for (const listener of this.listeners) try { listener(); } catch (error) { console.error("kanban change listener:", error); }

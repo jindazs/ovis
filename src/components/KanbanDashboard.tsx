@@ -2,7 +2,7 @@ import { ExternalLink } from "../lib/externalLink.ts";
 /** Status sections follow Conductor's grouped workspaces, with Ovis's pane and usage-limit states. */
 import { useId, useState } from "react";
 import { ChevronDown, Circle, CircleAlert, CircleCheck, CircleDot, Eye, Hourglass, OctagonX } from "lucide-react";
-import type { KanbanDashboard as Dashboard, KanbanDashboardState, KanbanDashboardEntry, KanbanProjectStatus, KanbanServiceStatus } from "../../shared/kanban.ts";
+import type { KanbanDashboard as Dashboard, KanbanDashboardState, KanbanDashboardEntry, KanbanDashboardProject, KanbanServiceStatus } from "../../shared/kanban.ts";
 import type { ProviderUsage, SessionSnapshot } from "../../shared/protocol.ts";
 import { useT } from "../lib/i18n.ts";
 import { agentLabel } from "../lib/kanban.ts";
@@ -163,7 +163,7 @@ function DashboardUsageAccount({ usage, label }: { usage: ProviderUsage; label: 
 
 type RowProps = Pick<Props, "projects" | "snapshot" | "onOpenPane">;
 
-function ProjectFacts({ project }: { project: KanbanProjectStatus }) {
+function ProjectFacts({ project }: { project: KanbanDashboardProject }) {
   const t = useT();
   const { running, total } = serviceTally(project.services);
   return <span className="kanban-project-facts">
@@ -219,7 +219,7 @@ function ActiveProjectPanel({ active, snapshot, onOpenPane }: Pick<RowProps, "sn
   </section>;
 }
 
-function IdleProjectRow({ project }: { project: KanbanProjectStatus }) {
+function IdleProjectRow({ project }: { project: KanbanDashboardProject }) {
   const t = useT();
   const summary = projectSummary(project);
   const open = projectOpenLink(project.services);

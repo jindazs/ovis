@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import type { KanbanCard, KanbanDashboardEntry, KanbanProjectStatus, KanbanServiceStatus } from "../../shared/kanban.ts";
+import type { KanbanCard, KanbanDashboardEntry, KanbanDashboardProject, KanbanServiceStatus } from "../../shared/kanban.ts";
 import { ACTIVE_STATES, projectSummary, projectRowTier, isActiveState, isAttentionState, resumeTime, splitProjects, serviceTally, projectOpenLink, DASHBOARD_GROUPS, entryProject, filterByOrigin, formatElapsed, groupEntries, progressSummary, titleWithoutProject } from "./kanbanDashboard.ts";
 
 const now = 20 * 86_400_000;
@@ -54,7 +54,7 @@ describe("dashboard helpers", () => {
 });
 
 
-const project = (name: string, ids: string[] = []): KanbanProjectStatus => ({ key: name, name, summary: null, card_ids: ids } as KanbanProjectStatus);
+const project = (name: string, ids: string[] = []): KanbanDashboardProject => ({ key: name, name, summary: null, card_ids: ids } as KanbanDashboardProject);
 const identified = (id: string, state: KanbanDashboardEntry["state"], updated = 0) => entry(state, { id, title: "[Repo] Task" }, updated);
 const service = (state: KanbanServiceStatus["state"], open: KanbanServiceStatus["open"]): KanbanServiceStatus => ({ state, open } as KanbanServiceStatus);
 
@@ -150,5 +150,5 @@ it("returns trimmed project context or null for missing or blank summaries", () 
   expect(projectSummary({ summary: "  Project context \n" })).toBe("Project context");
   expect(projectSummary({ summary: null })).toBeNull();
   expect(projectSummary({ summary: " \n\t" })).toBeNull();
-  expect(projectSummary({} as KanbanProjectStatus)).toBeNull();
+  expect(projectSummary({} as KanbanDashboardProject)).toBeNull();
 });

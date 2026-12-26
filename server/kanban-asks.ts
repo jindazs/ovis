@@ -1,0 +1,84 @@
+import { MAX_ASK_OPTION_CHARS, MAX_ASK_OPTIONS, MAX_ASK_TEXT_CHARS, MAX_CLOSED_PROJECT_ASKS, MAX_OPEN_PROJECT_ASKS, MAX_PROJECT_STATUS_CHARS, type KanbanProjectStatus, type KanbanUserAsk, type KanbanUserAskAnswer } from "../shared/kanban.ts";
+import { isJsonObject } from "./http.ts";
+
+export class KanbanAskValidation extends Error {
+  constructor(readonly code: string, message: string) { super(message); }
+}
+const invalid = (message: string): never => { throw new KanbanAskValidation("invalid_ask", message); };
+export const validAskProject = (project: unknown): project is string => typeof project === "string" && !!project.trim() && !/[/\\]/.test(project);
+export const askInteger = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
+const timestamp = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
+const singleLine = (value: string): boolean => !/[\r\n\u2028\u2029]/.test(value);
+
+export function askText(value: unknown, label = "text", max = MAX_ASK_TEXT_CHARS, multiline = true): string {
+  if (typeof value !== "string") return invalid(`${label} must be a string`);
+  const text = value.trim();
+  if (!text || Array.from(text).length > max || (!multiline && !singleLine(text))) return invalid(`${label} must contain 1..${max} characters${multiline ? "" : " on one line"}`);
+  return text;
+}
+
+export interface CreateAskInput { kind: KanbanUserAsk["kind"]; text: string; options?: string[]; card_id?: string | null; blocking?: boolean }
+export function askInput(value: unknown): Required<CreateAskInput> {
+  if (!isJsonObject(value) || !["question", "approval", "action"].includes(value["kind"] as string)) return invalid("kind must be question, approval or action");
+  const options = value["options"] === undefined ? [] : value["options"];
+  if (!Array.isArray(options) || options.length > MAX_ASK_OPTIONS) return invalid(`options must contain at most ${MAX_ASK_OPTIONS} entries`);
+  const normalized = options.map((option) => askText(option, "option", MAX_ASK_OPTION_CHARS, false));
+  if (new Set(normalized).size !== normalized.length) return invalid("options must be unique");
+  const card = value["card_id"];
+  if (card !== undefined && card !== null && (typeof card !== "string" || !card.trim())) return invalid("card_id must be a non-empty string or null");
+  if (value["blocking"] !== undefined && typeof value["blocking"] !== "boolean") return invalid("blocking must be a boolean");
+  return { kind: value["kind"] as KanbanUserAsk["kind"], text: askText(value["text"]), options: normalized, card_id: typeof card === "string" ? card.trim() : null, blocking: value["blocking"] === true };
+}
+
+export function askAnswer(value: unknown, options: string[]): KanbanUserAskAnswer {
+  if (!isJsonObject(value) || !timestamp(value["at"]) || !["ui", "kd"].includes(value["source"] as string)) return invalid("invalid answer");
+  const option = value["option"];
+  if (option !== null && (typeof option !== "string" || !options.includes(option))) return invalid("answer option must match an ask option");
+  const text = value["text"] === "" ? "" : askText(value["text"], "answer text");
+  const request = value["request_id"];
+  if (request !== null && (typeof request !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(request))) return invalid("invalid answer request_id");
+  if ((value["source"] === "ui" && (!request || (!option && !text))) || (value["source"] === "kd" && request !== null)) return invalid("invalid answer source or content");
+  return { text, option: option as string | null, at: value["at"], request_id: request as string | null, source: value["source"] as "ui" | "kd" };
+}
+
+export function askOf(value: unknown, project: string): KanbanUserAsk | null {
+  try {
+    if (!isJsonObject(value) || !askInteger(value["id"]) || value["id"] === 0 || !askInteger(value["revision"]) || value["project"] !== project || !timestamp(value["created_at"]) || !["open", "answered", "resolved", "cancelled"].includes(value["state"] as string)) return null;
+    if (!Array.isArray(value["options"]) || typeof value["blocking"] !== "boolean" || !(value["card_id"] === null || typeof value["card_id"] === "string")) return null;
+    const input = askInput(value);
+    const answer = value["answer"] === null ? null : askAnswer(value["answer"], input.options);
+    const state = value["state"] as KanbanUserAsk["state"];
+    const closed = state === "resolved" || state === "cancelled";
+    if (closed ? !timestamp(value["resolved_at"]) : value["resolved_at"] !== null) return null;
+    if ((state === "open" && answer !== null) || (state === "answered" && answer === null)) return null;
+    const reason = value["cancel_reason"] === null ? null : askText(value["cancel_reason"], "cancel reason");
+    if (state !== "cancelled" && reason !== null) return null;
+    return { ...input, id: value["id"], project, revision: value["revision"], state, answer, created_at: value["created_at"], resolved_at: value["resolved_at"] as number | null, cancel_reason: reason };
+  } catch { return null; }
+}
+
+export type StatusPatch = Partial<Pick<KanbanProjectStatus, "goal" | "report" | "next">>;
+export function statusPatch(value: unknown): StatusPatch {
+  if (!isJsonObject(value)) throw new KanbanAskValidation("invalid_status", "status must be an object");
+  const patch: StatusPatch = {};
+  for (const key of ["goal", "report", "next"] as const) {
+    if (value[key] === undefined) continue;
+    if (value[key] === null || (typeof value[key] === "string" && !value[key].trim())) { patch[key] = null; continue; }
+    try { patch[key] = askText(value[key], key, MAX_PROJECT_STATUS_CHARS, key === "report"); }
+    catch (error) { throw new KanbanAskValidation("invalid_status", (error as Error).message); }
+  }
+  return patch;
+}
+export const emptyProjectStatus = (): KanbanProjectStatus => ({ goal: null, report: null, next: null, reported_at: null, asks: [] });
+export const isClosedAsk = (ask: KanbanUserAsk): boolean => ask.state === "resolved" || ask.state === "cancelled";
+export function trimAsks(asks: KanbanUserAsk[]): KanbanUserAsk[] {
+  const closed = asks.filter(isClosedAsk).sort((a, b) => b.resolved_at! - a.resolved_at! || b.id - a.id).slice(0, MAX_CLOSED_PROJECT_ASKS);
+  return [...asks.filter((ask) => !isClosedAsk(ask)).slice(-MAX_OPEN_PROJECT_ASKS), ...closed];
+}
+export function projectStatusOf(value: unknown, project: string): KanbanProjectStatus | null {
+  if (!validAskProject(project) || !isJsonObject(value) || !Array.isArray(value["asks"]) || !(value["reported_at"] === null || timestamp(value["reported_at"]))) return null;
+  try {
+    if (["goal", "report", "next"].some((key) => value[key] === undefined)) return null;
+    return { ...emptyProjectStatus(), ...statusPatch(value), reported_at: value["reported_at"] as number | null, asks: trimAsks(value["asks"].map((ask) => askOf(ask, project)).filter((ask): ask is KanbanUserAsk => ask !== null)) };
+  } catch { return null; }
+}

@@ -2,7 +2,7 @@
 import { existsSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { parkingTitle, type KanbanCard, type KanbanDashboardEntry, type KanbanProjectRequest, type KanbanProjectGit, type KanbanProjectStatus } from "../shared/kanban.ts";
+import { parkingTitle, type KanbanCard, type KanbanDashboardEntry, type KanbanProjectRequest, type KanbanProjectGit, type KanbanDashboardProject } from "../shared/kanban.ts";
 import type { SessionSnapshot } from "../shared/protocol.ts";
 import type { KanbanDeps } from "./kanban.ts";
 import type { DispatcherConfig } from "./dispatcher.ts";
@@ -108,7 +108,7 @@ export async function projectDashboard(cards: KanbanCard[], entries: KanbanDashb
   const services = options.services ?? serviceDeps;
   const [listeners, served] = [...projects.values()].some((project) => !project.missing) ? await Promise.all([services.scan().catch(() => []), services.served().catch(() => [])]) : [[], []];
   const priority: Record<string, number> = { needs_input: 5, stuck: 4, review: 3, limit: 2, working: 1 };
-  const pending: { project: KanbanProjectStatus; service: ServiceConfig; listener?: (typeof listeners)[number] }[] = [];
+  const pending: { project: KanbanDashboardProject; service: ServiceConfig; listener?: (typeof listeners)[number] }[] = [];
   await mapCards([...projects.values()], async (project) => {
     const owns = (card: KanbanCard) => projectOwns(card, project, workspaces);
     const own = entries.filter(({ card }) => owns(card));
@@ -145,7 +145,7 @@ export async function projectDashboard(cards: KanbanCard[], entries: KanbanDashb
 
 /** Pure project assignment plus canonical path checks; no git or service scans. */
 export function assignProjects(cards: KanbanCard[], workspaces: SessionSnapshot["workspaces"], config: ProjectsConfig) {
-  const projects = new Map<string, KanbanProjectStatus>();
+  const projects = new Map<string, KanbanDashboardProject>();
   const add = (path: string, name: string, workspace: string | null = null, override = false) => {
     const key = projectKey(path);
     let project = projects.get(key);
@@ -160,6 +160,6 @@ export function assignProjects(cards: KanbanCard[], workspaces: SessionSnapshot[
   for (const [name, value] of Object.entries(config.projects)) { const project = add(value.path, name, null, true); project.testflight = value.testflight ?? false; project.summary = value.summary ?? null; configs.set(project.key, value); }
   return { projects, configs };
 }
-export function projectOwns(card: KanbanCard, project: KanbanProjectStatus, workspaces: SessionSnapshot["workspaces"]): boolean {
+export function projectOwns(card: KanbanCard, project: KanbanDashboardProject, workspaces: SessionSnapshot["workspaces"]): boolean {
   return Boolean((card.repo_root && projectKey(card.repo_root) === project.key) || workspaces.some((workspace) => workspace.workspace_id === card.source_workspace_id && workspace.worktree && !workspace.worktree.is_linked_worktree && projectKey(workspace.worktree.repo_root) === project.key));
 }

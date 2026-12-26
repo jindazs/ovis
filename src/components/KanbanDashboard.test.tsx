@@ -1,7 +1,7 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { KanbanCard, KanbanDashboardEntry, KanbanProjectStatus } from "../../shared/kanban.ts";
+import type { KanbanCard, KanbanDashboardEntry, KanbanDashboardProject } from "../../shared/kanban.ts";
 import * as usageLib from "../lib/usage.ts";
 import type { ProviderUsage } from "../../shared/protocol.ts";
 import type { SessionSnapshot } from "../../shared/protocol.ts";
@@ -15,7 +15,7 @@ const entry = (patch: Partial<KanbanDashboardEntry> = {}): KanbanDashboardEntry 
   git: { commits: 3, dirty: true, last_commit_subject: "Build dashboard", last_commit_at: 1000 },
   started_at: 0, elapsed_ms: 45 * 60_000, updated_at: 0, ...patch,
 });
-const render = (entries: KanbanDashboardEntry[], snapshot: SessionSnapshot | null = { panes: [{ pane_id: "p" }] } as SessionSnapshot, projects: KanbanProjectStatus[] = [], view: string | null = "work", settings?: Partial<Settings>) => {
+const render = (entries: KanbanDashboardEntry[], snapshot: SessionSnapshot | null = { panes: [{ pane_id: "p" }] } as SessionSnapshot, projects: KanbanDashboardProject[] = [], view: string | null = "work", settings?: Partial<Settings>) => {
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
   Object.defineProperty(globalThis, "window", { configurable: true, value: { localStorage: { getItem: (key: string) => key === "ovis:kanban-dashboard-view" ? view : key === "ovis:settings" && settings ? JSON.stringify(settings) : null } } });
   const saved = Object.getOwnPropertyDescriptor(navigator, "languages");
@@ -63,7 +63,7 @@ describe("KanbanDashboard", () => {
 
 
 it("defaults to active project rows with facts, details and safe Open actions", () => {
-  const project: KanbanProjectStatus = {
+  const project: KanbanDashboardProject = {
     request: null, last_activity_at: null, recent_closed: [], parked: [], key: "/project", name: "Project", summary: "Project context", repo_root: "/project", missing: false, testflight: true, workspace_id: "w",
     counts: { working: 2, review: 1, limit: 3, attention: 1 }, representative_card_id: "c", card_ids: ["c"],
     git: { branch: "main", dirty: true, upstream: "origin/main", ahead: 2, base_branch: "main", last_merge_at: 1000, last_merge_subject: "Merge project work" },
@@ -117,7 +117,7 @@ it("defaults to active project rows with facts, details and safe Open actions", 
 
 
 it("shows open-card badges and panel accents only in Projects, keeping Work unchanged", () => {
-  const project = { key: "P", name: "Project", summary: null, card_ids: ["c"], services: [] } as unknown as KanbanProjectStatus;
+  const project = { key: "P", name: "Project", summary: null, card_ids: ["c"], services: [] } as unknown as KanbanDashboardProject;
   const parking = entry({ state: "parking", progress: null, git: null, card: { ...entry().card, title: "Unstarted task", column: "parking", pane_id: null, origin: "dispatcher" } });
   const parked = render([parking], null, [project], "projects");
   for (const text of ["Not started", "Added 45m ago", "kanban-state is-parking", "kanban-project-panel is-not-started"]) expect(parked).toContain(text);

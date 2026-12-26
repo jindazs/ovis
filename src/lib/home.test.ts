@@ -1,10 +1,10 @@
 import { describe, expect, it } from "bun:test";
-import { parkingTitle, type DispatcherInfo, type KanbanDashboard, type KanbanDashboardEntry, type KanbanProjectStatus } from "../../shared/kanban.ts";
+import { parkingTitle, type DispatcherInfo, type KanbanDashboard, type KanbanDashboardEntry, type KanbanDashboardProject } from "../../shared/kanban.ts";
 import type { ConversationPart, ConversationTurn } from "../../shared/protocol.ts";
 import { assistantRevision, buildHomeRows, chosenDispatcher, clampSplit, homeTranscriptItems, homeLayout, homeMark, HOME_IDLE_FOLD_MS, isHomeIdle, sortHomeRows, startsAtHome } from "./home.ts";
 const entry = (state: KanbanDashboardEntry["state"], awaiting = false, column: KanbanDashboardEntry["card"]["column"] = "active"): KanbanDashboardEntry => ({ state, updated_at: 0, card: { id: state, title: state, column, awaiting_approval: awaiting } } as KanbanDashboardEntry);
 const turn = (text: string, role: "assistant" | "user" = "assistant"): ConversationTurn => ({ role, ts: null, parts: [{ kind: "text", text }] });
-const project = (name: string, ids: string[]): KanbanProjectStatus => ({ name, key: name, card_ids: ids, request: null, recent_closed: [] } as unknown as KanbanProjectStatus);
+const project = (name: string, ids: string[]): KanbanDashboardProject => ({ name, key: name, card_ids: ids, request: null, recent_closed: [] } as unknown as KanbanDashboardProject);
 describe("Home projection", () => {
   it("preserves deep-link entry and switches layout at 900px", () => {
     expect(startsAtHome("")).toBe(true);

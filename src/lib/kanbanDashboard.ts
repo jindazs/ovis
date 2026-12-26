@@ -1,5 +1,5 @@
 /** Group and summarize the work dashboard without tying it to polling or rendering. */
-import type { KanbanCard, KanbanDashboardEntry, KanbanDashboardState, KanbanProjectStatus, KanbanServiceStatus } from "../../shared/kanban.ts";
+import type { KanbanCard, KanbanDashboardEntry, KanbanDashboardState, KanbanDashboardProject, KanbanServiceStatus } from "../../shared/kanban.ts";
 import { cardProject } from "./kanban.ts";
 
 export const DASHBOARD_GROUPS = ["attention", "review", "working", "limit", "recent"] as const;
@@ -59,7 +59,7 @@ export interface ActiveRow {
   summary: string | null;
 }
 export interface ActiveProject {
-  project: KanbanProjectStatus;
+  project: KanbanDashboardProject;
   rows: ActiveRow[];
   attention: number;
   inProgress: number;
@@ -67,9 +67,9 @@ export interface ActiveProject {
   notStarted: number;
 }
 
-export function splitProjects(projects: KanbanProjectStatus[], entries: KanbanDashboardEntry[]): { active: ActiveProject[]; idle: KanbanProjectStatus[] } {
+export function splitProjects(projects: KanbanDashboardProject[], entries: KanbanDashboardEntry[]): { active: ActiveProject[]; idle: KanbanDashboardProject[] } {
   const active: ActiveProject[] = [];
-  const idle: KanbanProjectStatus[] = [];
+  const idle: KanbanDashboardProject[] = [];
   for (const project of projects) {
     const ids = new Set(project.card_ids);
     const rows = entries.filter((entry) => ids.has(entry.card.id) && entry.state !== "closed")
@@ -98,4 +98,4 @@ export function projectOpenLink(services: KanbanServiceStatus[]): { href: string
   return services.some((service) => service.open.href === null && service.open.reason === "this_pc_only") ? { localOnly: true } : null;
 }
 
-export const projectSummary = (project: Pick<KanbanProjectStatus, "summary">): string | null => project.summary?.trim() || null;
+export const projectSummary = (project: Pick<KanbanDashboardProject, "summary">): string | null => project.summary?.trim() || null;
