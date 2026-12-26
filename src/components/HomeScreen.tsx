@@ -44,7 +44,9 @@ function HomeContent({ socket, snapshot, onOpenPane, onBoard }: HomeScreenProps)
   useEffect(() => { if (focus > 0) inputRef.current?.focus(); }, [focus]);
   const resize = (next: number) => { const clamped = clampSplit(next); setRatio(clamped); save(SPLIT_KEY, String(clamped)); };
   return <div ref={host} className={`home-screen ${split ? "is-split" : "is-tabs"}`} style={split ? { gridTemplateColumns: `minmax(0, ${ratio}fr) var(--space-2) minmax(0, ${1 - ratio}fr)` } : undefined}>
-    <div className="home-dashboard-pane" hidden={!split && tab !== "dashboard"}><HomeDashboard dashboard={dashboard} error={error} sending={chat.sending} canSend={chat.ready}
+    <div className="home-dashboard-pane" hidden={!split && tab !== "dashboard"}><HomeDashboard dashboard={dashboard} error={error} sending={chat.sending} canSend={chat.ready} paneId={paneId}
+      onDiscuss={(ask) => { chat.setDraft(`[${ask.project}] Q#${ask.id}: `); setTab("chat"); setFocus((value) => value + 1); }}
+      onChooseDispatcher={() => { setTab("chat"); setFocus((value) => value + 1); }}
       onProject={(name) => { chat.setDraft(`[${name}] `); setTab("chat"); setFocus((value) => value + 1); }}
       onCard={(entry) => entry.card.pane_id ? onOpenPane(entry.card.pane_id) : onBoard()} onParked={(id) => onBoard(id)} onSend={(text, entry, decision) => chat.sendApproval(text, () => approveKanbanCard({ id: entry.card.id, revision: entry.card.approval_revision, decision, request_id: crypto.randomUUID(), ...(paneId ? { dispatcher_pane_id: paneId } : {}), locale: locale.split("-")[0] }), () => void reload())} onReload={() => void reload()} /></div>
     {split && <div className="home-divider" role="separator" aria-label={t("Resize dashboard and chat")} aria-orientation="vertical" aria-valuemin={30} aria-valuemax={70} aria-valuenow={Math.round(ratio * 100)} tabIndex={0}

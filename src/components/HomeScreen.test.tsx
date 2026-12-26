@@ -276,6 +276,22 @@ describe("Home screen", () => {
     await page.render(createElement(SettingsProvider, { children: createElement(HomeScreen, { socket, snapshot: null, onBoard() {}, onOpenPane() {} }) }));
     expect(page.one<HTMLSelectElement>("select").value).toBe("");
   });
+  it("Discuss prefills the project and ask reference, switches tabs and focuses chat", async () => {
+    const data = dashboard();
+    data.projects = [{ key: "P", name: "Project", card_ids: [], request: null, recent_closed: [], parked: [], last_activity_at: 1,
+      status: { goal: null, report: null, next: null, reported_at: null, attention_count: 1, answered_unhandled: false,
+        asks: [{ id: 42, project: "Project", revision: 0, kind: "question", text: "Which approach?", options: [], card_id: null, blocking: true, state: "open", answer: null, created_at: 1, resolved_at: null, cancel_reason: null }] } }] as unknown as KanbanDashboard["projects"];
+    const page = screen(data);
+    Object.defineProperty(page.window, "innerWidth", { configurable: true, value: 390 });
+    const answer = spyOn(api, "answerKanbanAsk");
+    await page.render(createElement(SettingsProvider, { children: createElement(HomeScreen, { socket: fakeSocket(), snapshot: null, onBoard() {}, onOpenPane() {} }) }));
+    await act(async () => { button("Discuss").click(); });
+    const input = page.one<HTMLTextAreaElement>(".home-chat textarea");
+    expect(input.value).toBe("[Project] Q#42: ");
+    expect(page.one(".home-chat-pane").hidden).toBe(false);
+    expect(page.window.document.activeElement).toBe(input as never);
+    expect(answer).not.toHaveBeenCalled();
+  });
   it("prefills chat on a narrow screen, opens cards, and collapses inactive projects", async () => {
     const data = dashboard();
     data.entries = [{ card: { id: "card", title: "Ship Home", column: "active", awaiting_approval: true, approval_revision: 0, approval_decision: null, pane_id: "fake-card:p1" }, state: "review", updated_at: 0 }] as KanbanDashboardEntry[];
@@ -287,11 +303,11 @@ describe("Home screen", () => {
     await page.render(createElement(SettingsProvider, { children: createElement(HomeScreen, { socket, snapshot: null, onBoard: board, onOpenPane: open }) }));
     expect(page.one(".home-dashboard-pane").hidden).toBe(false);
     expect(page.one(".home-idle").hasAttribute("open")).toBe(false);
-    const projectRow = page.one(".home-dashboard > .home-projects tbody tr:first-child");
-    expect(projectRow.querySelector("th")!.textContent).toBe("Project");
-    expect(projectRow.querySelector("td .home-recent")!.textContent).toContain("Recent: Previously shipped ·");
+    const projectRow = page.one(".home-dashboard > .home-project-grid > article:first-child");
+    expect(projectRow.querySelector(".home-project-name")!.textContent).toBe("Project");
+    expect(projectRow.querySelector(".home-recent")!.textContent).toContain("Recent: Previously shipped ·");
     expect(page.one(".home-idle summary").textContent).toBe("No activity for 30+ days (1)");
-    expect(page.one(".home-dashboard > .home-projects .home-mark-done").textContent).toContain("Ready to close");
+    expect(page.one(".home-dashboard > .home-project-grid .home-mark-done").textContent).toContain("Ready to close");
     expect(page.container.textContent).toContain("Previously shipped");
     await act(async () => { button("Project").click(); });
     expect(page.one<HTMLTextAreaElement>("textarea").value).toBe("[Project] ");
@@ -313,8 +329,10 @@ describe("Home screen", () => {
     ] as unknown as KanbanDashboard["projects"];
     const page = screen(data), board = mock((_id?: string) => {});
     await page.render(createElement(SettingsProvider, { children: createElement(HomeScreen, { socket: fakeSocket(), snapshot: null, onBoard: board, onOpenPane() {} }) }));
-    const cell = page.container.querySelector(".home-dashboard > .home-projects tbody tr:not(.home-group) td")!;
-    expect([...cell.children].map((child) => child.className)).toEqual(["home-request", "home-card home-mark-working", "home-parked", "home-recent"]);
+    const cell = page.container.querySelector(".home-dashboard > .home-project-grid > article")!;
+    expect(cell.querySelector("footer .home-mark-working")).not.toBeNull();
+    expect(cell.querySelector(".home-parked")!.tagName).toBe("DETAILS");
+    expect(cell.querySelector(".home-parked")!.hasAttribute("open")).toBe(false);
     expect(cell.querySelector(".home-parked-label")!.textContent).toBe("Parked (5)");
     expect([...cell.querySelectorAll(".home-parked-open")].map((item) => [item.textContent, item.getAttribute("title")])).toEqual([["Idea 5", "[Project][パーキング] Idea 5"], ["Idea 4", "[Project][パーキング] Idea 4"], ["Idea 3", "[Project][パーキング] Idea 3"]]);
     await act(async () => { button("2 more").click(); });
@@ -323,12 +341,12 @@ describe("Home screen", () => {
     await act(async () => { button("Idea 1").click(); });
     expect(board).toHaveBeenCalledWith("idea-1");
     expect(page.container.querySelector(".home-idle")).toBeNull();
-    const quiet = page.one(".home-dashboard > .home-projects tbody tr:last-child");
-    expect(quiet.querySelector("th")!.textContent).toBe("Quiet");
+    const quiet = page.one(".home-dashboard > .home-project-grid > article:last-child");
+    expect(quiet.querySelector(".home-project-name")!.textContent).toBe("Quiet");
     expect(quiet.querySelector(".home-parked-label")!.textContent).toBe("Parked (1)");
     expect(quiet.querySelector(".home-parked-more")).toBeNull();
   });
-  it("groups Home rows as working, parked and other, heading them only when more than one group is shown", async () => {
+  it("orders project cards by existing tiers and keeps idle projects collapsed", async () => {
     const data = dashboard(), day = 86_400_000;
     data.generated_at = 100 * day;
     const idea = (n: number) => ({ id: `idea-${n}`, title: `Idea ${n}`, short_title: `Idea ${n}`, created_at: n, updated_at: n });
@@ -337,22 +355,22 @@ describe("Home screen", () => {
     data.projects = [row("Recent", 99 * day, []), row("Old ideas", null, [idea(1)]), row("Asleep", 0, []), row("Busy", 0, [idea(2)], ["card"]), row("New ideas", 0, [idea(3)])] as unknown as KanbanDashboard["projects"];
     const page = screen(data);
     await page.render(createElement(SettingsProvider, { children: createElement(HomeScreen, { socket: fakeSocket(), snapshot: null, onBoard() {}, onOpenPane() {} }) }));
-    const rows = [...page.container.querySelectorAll(".home-dashboard > .home-projects tbody tr")].map((tr) => tr.classList.contains("home-group") ? `# ${tr.textContent}` : tr.querySelector("th")!.textContent);
-    expect(rows).toEqual(["# Working", "Busy", "# Parked", "New ideas", "Old ideas", "# Other", "Recent"]);
-    expect([...page.container.querySelectorAll(".home-group th")].map((th) => [th.getAttribute("colspan"), th.getAttribute("scope")])).toEqual(Array(3).fill(["2", "colgroup"]));
+    const rows = [...page.container.querySelectorAll(".home-dashboard > .home-project-grid .home-project-name")].map((name) => name.textContent);
+    expect(rows).toEqual(["Busy", "New ideas", "Old ideas", "Recent"]);
+    expect(page.container.querySelector("table.home-projects")).toBeNull();
     const folded = page.one(".home-idle");
-    expect([...folded.querySelectorAll("tbody tr")].map((tr) => tr.textContent)).toEqual(["Asleep"]);
+    expect([...folded.querySelectorAll(".home-project-name")].map((name) => name.textContent)).toEqual(["Asleep"]);
     expect(folded.querySelector(".home-group")).toBeNull();
     data.projects = data.projects.filter((project) => project.name !== "Busy" && project.name.endsWith("ideas"));
     await page.render(null);
     await page.render(createElement(SettingsProvider, { children: createElement(HomeScreen, { socket: fakeSocket(), snapshot: null, onBoard() {}, onOpenPane() {} }) }));
     expect(page.container.querySelector(".home-group")).toBeNull();
-    expect([...page.container.querySelectorAll(".home-dashboard > .home-projects tbody th")].map((th) => th.textContent)).toEqual(["New ideas", "Old ideas"]);
+    expect([...page.container.querySelectorAll(".home-dashboard > .home-project-grid .home-project-name")].map((name) => name.textContent)).toEqual(["New ideas", "Old ideas"]);
   });
-  it("draws group headings small and muted with a hairline above", () => {
+  it("sizes the project grid to its pane and marks waiting projects with a border", () => {
     const css = readFileSync(new URL("./HomeScreen.css", import.meta.url), "utf8");
-    const heading = css.match(/\.home-projects \.home-group th \{([^}]+)\}/)![1]!;
-    for (const rule of ["font-size: var(--fs-xs)", "color: var(--text-dim)", "border-top: var(--hairline) solid var(--border)"]) expect(heading).toContain(rule);
+    expect(css).toContain("minmax(min(100%, 19rem), 1fr)");
+    expect(css).toContain(".home-project-card.has-attention { border-left: var(--space-1) solid var(--accent)");
   });
   it("renders the five Japanese Home state labels with their own context", async () => {
     const data = dashboard();

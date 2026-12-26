@@ -8,7 +8,7 @@ import type { MemoryView } from "../../shared/memory.ts";
 import type { AgentCatalogResponse, AgentTabStarted } from "../../shared/agent-catalog.ts";
 import { AGENT_MODELS_MISSING_CODES, AGENT_MODELS_PATH, type AgentModels, type AgentModelsMissing } from "../../shared/agent-models.ts";
 import type { ConversationSearchResponse } from "../../shared/conversation-search.ts";
-import type { KanbanBoard, KanbanCard, KanbanDashboard } from "../../shared/kanban.ts";
+import type { KanbanBoard, KanbanCard, KanbanDashboard, KanbanUserAsk } from "../../shared/kanban.ts";
 import { resumeConnectionTraces } from "./connectionTrace.ts";
 import type { PullRequestCheckLog, PullRequestMergeRequest, PullRequestView } from "../../shared/pull-request.ts";
 import type { SystemReport } from "../../shared/system.ts";
@@ -1849,6 +1849,27 @@ export async function fetchPanePending(paneId: string, signal?: AbortSignal): Pr
 /** Dedicated approval actions share the native pane delivery lane. */
 export async function approveKanbanCard(body: { id: string; revision: number; decision: "approve" | "hold"; request_id: string; dispatcher_pane_id?: string; locale?: string }): Promise<{ card: KanbanCard; send?: import("../../shared/protocol.ts").PaneSendResponse; duplicate?: true }> {
   return await (await sendJson("/api/kanban/approval", "POST", body)).json();
+}
+export interface KanbanAskAnswerRequest {
+  id: number; revision: number; request_id: string; option?: string; text?: string; dispatcher_pane_id?: string; locale?: string;
+}
+export interface KanbanAskAnswerResult {
+  ask: KanbanUserAsk; send?: import("../../shared/protocol.ts").PaneSendResponse; duplicate?: true; dispatcher_pane_id: string | null;
+}
+export class KanbanAskAnswerError extends ApiError {
+  constructor(status: number, detail: string, code: string | null, readonly ask?: KanbanUserAsk) {
+    super("/api/kanban/asks/answer", status, detail, code);
+  }
+}
+export async function answerKanbanAsk(body: KanbanAskAnswerRequest): Promise<KanbanAskAnswerResult> {
+  const url = "/api/kanban/asks/answer";
+  const response = await apiFetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  if (!response.ok) {
+    const payload = await response.clone().json().catch(() => null) as { ask?: KanbanUserAsk } | null;
+    const error = await errorFrom(url, response);
+    throw new KanbanAskAnswerError(error.status, error.detail, error.code, payload?.ask);
+  }
+  return await response.json() as KanbanAskAnswerResult;
 }
 export async function approvePane(body: { pane_id: string; revision: string; decision: "approve" | "hold"; request_id: string; locale?: string }): Promise<{ send: import("../../shared/protocol.ts").PaneSendResponse; approval_request: { text: string; revision: string } | null; duplicate?: true }> {
   return await (await sendJson("/api/pane/approval", "POST", body)).json();
