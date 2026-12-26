@@ -1,7 +1,7 @@
 import { approvalMessage, type ApprovalDecision, type ApprovalLocale } from "../../shared/approval-messages.ts";
 import { homeApprovalRequest } from "../../shared/home-approval.ts";
 import type { PaneSendResponse } from "../../shared/protocol.ts";
-import type { KanbanCard, KanbanDashboard } from "../../shared/kanban.ts";
+import type { KanbanCard, KanbanDashboard, KanbanDashboardEntry, KanbanDashboardProject, KanbanDashboardProjectStatus, KanbanUserAsk } from "../../shared/kanban.ts";
 import { NO_AGENT_MESSAGE } from "../../shared/submit-outcome.ts";
 import { resolveHerdrKeys } from "../../shared/herdr-keys.ts";
 import type { AgentIntegration, AgentStatus, CommandForm, CommandOutcome, ConversationTurn, DevicePairedEvent, DevicePairedSeenEvent, DevicesRevokedAll, HealthAuth, IntegrationsResponse, Machine, MachineEvent, OmoActivity, OmoTask, PairedDevice, PairingCode, PaneBackgroundAgentDetail, PaneDirection, PaneFindMatch, PaneFindRequest, PaneMoved, PanePlan, PaneResized, PaneSplit, PaneSwapped, PaneZoomed, PendingMessage, PlanStep, PluginActionResult, PluginActions, PluginActionsResponse, PortalStatus, RelayStatus, SecuritySummary, ServerMessage, SessionSnapshot, SideQuestionAnswer, SlashCommand, TabMoved, TabMovedToWorkspace, UsageReport, WorkspaceCreated, WorkspaceInfo, WorktreeEntry, WorktreeInventory, WorktreeListing, WorktreeOpened, WorktreeRemoved } from "../../shared/protocol.ts";
@@ -862,6 +862,23 @@ const AGENT_TRANSCRIPT_SOURCES: Record<string, string> = {
   pi: "pi-transcript", cmd: "cmd-transcript", devin: "devin-transcript", hermes: "hermes-transcript",
 };
 
+const demoProjectStatuses = new Map<string, KanbanDashboardProjectStatus>();
+function demoProjectStatus(project: string, index: number): KanbanDashboardProjectStatus {
+  const existing = demoProjectStatuses.get(project);
+  if (existing) return existing;
+  const at = Date.now() - 10 * 60_000;
+  const kind = (["question", "approval", "action"] as const)[index % 3]!;
+  const ask: KanbanUserAsk = { id: index * 10 + 1, project, revision: 0, kind,
+    text: kind === "question" ? "Which approach should we use for the next milestone?" : kind === "approval" ? "May we ship the reviewed changes?" : "Please check the preview on your phone.",
+    options: kind === "question" ? ["Small steps", "One release"] : [], card_id: null, blocking: index === 0,
+    state: "open", answer: null, created_at: at + index, resolved_at: null, cancel_reason: null };
+  const asks = index === 3 ? [] : [ask];
+  if (index === 0) asks.push({ ...ask, id: index * 10 + 2, kind: "action", text: "Confirm the preview looks right.", blocking: false, options: [], created_at: at + 100 });
+  if (index === 1) asks.push({ ...ask, id: index * 10 + 3, text: "Use the existing design tokens?", state: "answered", answer: { text: "Yes", option: null, at, request_id: "demo-answered", source: "ui" } });
+  const status = { goal: `Deliver the next ${project} milestone`, report: "Implementation is ready for feedback. The focused checks passed and the preview is available.", next: "Apply feedback and finish the review.", reported_at: at, asks, attention_count: asks.filter((ask) => ask.state === "open").length, answered_unhandled: asks.some((ask) => ask.state === "answered") };
+  demoProjectStatuses.set(project, status);
+  return status;
+}
 const approvalReceipts = new Map<string, PaneSendResponse>();
 function demoApprovalInput(body: Record<string, unknown>) {
   if (body["decision"] !== "approve" && body["decision"] !== "hold") return error("invalid_decision", "decision must be approve or hold", 400);
@@ -882,6 +899,34 @@ function demoApprovalSend(paneId: string, requestId: string, text: string): Pane
 }
 
 const demoKanban: Record<string, unknown>[] = [];
+let demoHomeSeeded = false;
+function demoHomeEntries(): KanbanDashboardEntry[] {
+  if (!demoHomeSeeded) {
+    demoHomeSeeded = true;
+    for (const sample of [
+      { id: "demo-home-working", owner: panesFixture.api, pane: panesFixture.web, title: "Add payment replay metrics", approval: false },
+      { id: "demo-home-review", owner: panesFixture.omp, pane: panesFixture.cli, title: "Ship the retry flag", approval: true },
+    ]) {
+      const owner = paneOf(sample.owner), pane = paneOf(sample.pane);
+      if (!owner || !pane) continue;
+      const at = Date.now() - 20 * 60_000;
+      const card: KanbanCard = { id: sample.id, title: sample.title, note: "Demo Home dashboard sample", column: "active", origin: "demo",
+        awaiting_approval: sample.approval, approval_prompt: sample.approval ? "The review passed. Approve shipping the retry flag?" : null,
+        approval_revision: 0, approval_decision: null, started_at: at, created_at: at, updated_at: at,
+        source_workspace_id: owner.workspace_id, repo_root: owner.cwd ?? null, base_branch: "main", branch: "demo/home-preview", worktree_path: pane.cwd ?? null,
+        workspace_id: pane.workspace_id, pane_id: pane.pane_id, agent: pane.agent ?? null, closed_at: null, merge_commit: null, branch_head: null, closed_outside: false,
+        images: [], implementer_agent: null, implementer_pane_id: null, fallback_agent: null, auto_continue: false, launch_args: {}, limit: null, continued: null };
+      demoKanban.push({ ...card });
+    }
+  }
+  return demoKanban.filter((card) => card["id"] === "demo-home-working" || card["id"] === "demo-home-review").map((record): KanbanDashboardEntry => {
+    const card = record as unknown as KanbanCard;
+    const state = card.column === "closed" ? "closed" : card.column === "parking" ? "parking" : card.column === "done" ? "done" : card.awaiting_approval ? "review" : "working";
+    const started = card.started_at ?? card.created_at;
+    return { card, state, lead: card.agent ? { agent: card.agent, pane_id: card.pane_id, status: state === "working" ? "working" : "idle" } : null,
+      implementer: null, progress: null, git: null, started_at: started, elapsed_ms: Date.now() - started, updated_at: card.updated_at };
+  });
+}
 function demoKanbanAction(action: string, body: Record<string, unknown> | undefined): Response {
   const card = demoKanban.find((item) => item["id"] === body?.["id"]);
   if (action === "cards") {
@@ -1379,24 +1424,59 @@ async function route(url: URL, method: string, init: RequestInit | undefined, in
     if (orderControl.holdGets) await new Promise<void>((resolve) => orderControl.gets.push(resolve));
     return json({ machines: roster });
   }
-  // the work board: the demo starts with an empty board and keeps parked ideas in memory; starting
-  // and closing need a real repository and herdr worktrees, which the demo has none of
+  // The dashboard seeds sample work in memory; starting and closing still need a real repository.
   if (path === "/api/kanban/dashboard") {
     if (method !== "GET") return error("method_not_allowed", "use GET", 400);
     const snap = snapshot();
     const dispatcher = snap.panes.find((pane) => pane.pane_id === panesFixture.api);
-    const projects = SPECS.filter((spec) => spec.agent !== null && !spec.worktreeOf && !spec.tabOf).flatMap((spec) => {
+    const entries = demoHomeEntries();
+    const projects: KanbanDashboardProject[] = SPECS.filter((spec) => spec.agent !== null && !spec.worktreeOf && !spec.tabOf).flatMap((spec, index) => {
       const pane = snap.panes.find((candidate) => keyOfPane.get(candidate.pane_id) === spec.key);
       if (!pane) return [];
-      return [{ key: spec.key, name: spec.label, summary: spec.title, repo_root: pane.cwd ?? `/home/demo/${spec.label}`,
+      return [{ status: demoProjectStatus(spec.label, index), key: spec.key, name: spec.label, summary: spec.title, repo_root: pane.cwd ?? `/home/demo/${spec.label}`,
         missing: false, testflight: false, workspace_id: pane.workspace_id, counts: { working: 0, review: 0, limit: 0, attention: 0 },
         representative_card_id: null, card_ids: [], git: null, services: [], parked: [], recent_closed: [],
         last_activity_at: Date.now(), request: { summary: spec.title, updated_at: Date.now() } }];
     });
+    for (const [index, name] of [[2, "preview-kit"], [3, "release-notes"]] as const) {
+      const status = demoProjectStatus(name, index);
+      // A project request supplies activity even without a configured repository, as on the server.
+      projects.push({ key: `status:${name}`, name, summary: null, repo_root: "", missing: true, testflight: false, workspace_id: null,
+        counts: { working: 0, review: 0, limit: 0, attention: 0 }, representative_card_id: null, card_ids: [], git: null, services: [], parked: [], recent_closed: [],
+        last_activity_at: status.reported_at, request: { summary: status.goal!, updated_at: status.reported_at! }, status });
+    }
+    for (const project of projects) {
+      const owned = entries.filter((entry) => project.workspace_id !== null && entry.card.source_workspace_id === project.workspace_id && entry.card.column !== "closed" && entry.card.column !== "parking");
+      project.card_ids = owned.map((entry) => entry.card.id);
+      project.representative_card_id = project.card_ids[0] ?? null;
+      project.counts = { working: owned.filter((entry) => entry.state === "working").length, review: owned.filter((entry) => entry.state === "review").length, limit: 0, attention: owned.filter((entry) => entry.card.awaiting_approval).length };
+      const status = project.status!;
+      status.attention_count = status.asks.filter((ask) => ask.state === "open").length + owned.filter((entry) => entry.card.awaiting_approval && !status.asks.some((ask) => ask.state === "open" && ask.kind === "approval" && ask.card_id === entry.card.id)).length;
+    }
     return noStore({ dispatcher: { state: dispatcher ? "configured" : "missing", pane_id: dispatcher?.pane_id ?? null,
       workspace_id: dispatcher?.workspace_id ?? null, root: dispatcher?.cwd ?? null, source: "config",
       candidates: dispatcher ? [{ pane_id: dispatcher.pane_id, workspace_id: dispatcher.workspace_id, label: "Demo dispatcher", agent_status: dispatcher.agent_status }] : [] },
-      entries: [], projects, generated_at: Date.now(), client_local: true, config_error: null } satisfies KanbanDashboard);
+      entries, projects, attention: { count: projects.reduce((sum, project) => sum + project.status!.attention_count, 0), projects: projects.filter((project) => project.status!.attention_count > 0).map((project) => ({ project: project.name, count: project.status!.attention_count })) }, generated_at: Date.now(), client_local: true, config_error: null } satisfies KanbanDashboard);
+  }
+  if (path === "/api/kanban/asks/answer") {
+    if (method !== "POST") return error("method_not_allowed", "use POST", 400);
+    if (demoAuth.role === "watch") return readOnly();
+    const body = await bodyOf(init, input);
+    const status = [...demoProjectStatuses.values()].find((status) => status.asks.some((ask) => ask.id === body?.["id"]));
+    const ask = status?.asks.find((ask) => ask.id === body?.["id"]);
+    if (!ask || !status) return error("ask_not_found", "Question not found", 404);
+    const dispatcher = snapshot().panes.find((pane) => pane.pane_id === panesFixture.api);
+    if (!dispatcher) return error("dispatcher_not_found", "Choose a dispatcher", 409);
+    if (ask.answer?.request_id === body?.["request_id"]) return noStore({ ask, duplicate: true, dispatcher_pane_id: dispatcher.pane_id });
+    if (ask.revision !== body?.["revision"] || ask.state !== "open") return json({ error: { code: "stale_ask", message: "This question was updated" }, ask }, 409);
+    const option = typeof body?.["option"] === "string" ? body["option"] : null;
+    const text = typeof body?.["text"] === "string" ? body["text"].trim() : "";
+    const requestId = body?.["request_id"];
+    if (typeof requestId !== "string" || !requestId || (!option && !text) || (option && !ask.options.includes(option))) return error("invalid_ask", "Invalid answer", 400);
+    const send = { ...demoApprovalSend(dispatcher.pane_id, `kanban-ask:${requestId}`, `[${ask.project}] Q#${ask.id}: ${[option, text].filter(Boolean).join(" — ")} [ask:${ask.id}]`), state: "queued" as const };
+    ask.state = "answered"; ask.revision++; ask.answer = { text, option, at: Date.now(), request_id: requestId, source: "ui" };
+    status.attention_count = status.asks.filter((ask) => ask.state === "open").length; status.answered_unhandled = true;
+    return noStore({ ask, send, dispatcher_pane_id: dispatcher.pane_id });
   }
   if (path === "/api/kanban") return json({ cards: demoKanban }, 200, { "cache-control": "no-store" });
   if (path === "/api/kanban/approval" && method !== "POST") return error("method_not_allowed", "use POST", 400);
