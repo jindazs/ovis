@@ -92,7 +92,7 @@ export function HomeDashboard({ dashboard, error, sending, canSend, paneId = nul
     return <article className={`home-project-card${project.status?.attention_count ? " has-attention" : flags.length ? " has-check" : ""}`} data-project-key={project.key} key={project.key} tabIndex={-1} onInput={() => interact(project.key)} onKeyDown={() => interact(project.key)} onClick={() => interact(project.key)}>
       <header><button type="button" className="home-project-name" onClick={() => onProject(project.name)}>{project.name}</button>
         {!!project.status?.attention_count && <span className="home-waiting"><OctagonAlert aria-hidden="true" />{t("Waiting {n}|ask", { n: project.status.attention_count })}</span>}
-        {flags.length > 0 && <div className="home-project-check"><span className="home-check-badge"><ClipboardCheck aria-hidden="true" />{t("Needs check|home")}</span><span className="home-check-reasons">{checkReasons.join(" · ")}</span></div>}</header>
+        {flags.length > 0 && <div className="home-project-check"><span className="home-check-badge"><ClipboardCheck aria-hidden="true" />{t("Needs check|home")}</span><span className="home-check-reasons">{checkReasons.map((reason, index) => <span className="home-check-reason" key={flags[index]}>{reason}{index < checkReasons.length - 1 && " · "}</span>)}</span></div>}</header>
       {(project.status?.goal || project.request?.summary) && <p className="home-request">{project.status?.goal || project.request?.summary}</p>}
       <div className="home-project-asks">{[...asks, ...answered, ...updatedClosed].map((ask, index) => {
         const full = ask.state !== "open" || index === 0 || expanded.has(ask.id);

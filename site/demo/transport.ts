@@ -1,7 +1,7 @@
 import { approvalMessage, type ApprovalDecision, type ApprovalLocale } from "../../shared/approval-messages.ts";
 import { homeApprovalRequest } from "../../shared/home-approval.ts";
 import type { PaneSendResponse } from "../../shared/protocol.ts";
-import type { KanbanCard, KanbanDashboard, KanbanDashboardEntry, KanbanDashboardProject, KanbanDashboardProjectStatus, KanbanUserAsk } from "../../shared/kanban.ts";
+import type { KanbanCard, KanbanDashboard, KanbanDashboardEntry, KanbanDashboardProject, KanbanDashboardProjectStatus, KanbanUserAsk, KanbanTodo, KanbanFollowup, KanbanProjectFlag } from "../../shared/kanban.ts";
 import { NO_AGENT_MESSAGE } from "../../shared/submit-outcome.ts";
 import { resolveHerdrKeys } from "../../shared/herdr-keys.ts";
 import type { AgentIntegration, AgentStatus, CommandForm, CommandOutcome, ConversationTurn, DevicePairedEvent, DevicePairedSeenEvent, DevicesRevokedAll, HealthAuth, IntegrationsResponse, Machine, MachineEvent, OmoActivity, OmoTask, PairedDevice, PairingCode, PaneBackgroundAgentDetail, PaneDirection, PaneFindMatch, PaneFindRequest, PaneMoved, PanePlan, PaneResized, PaneSplit, PaneSwapped, PaneZoomed, PendingMessage, PlanStep, PluginActionResult, PluginActions, PluginActionsResponse, PortalStatus, RelayStatus, SecuritySummary, ServerMessage, SessionSnapshot, SideQuestionAnswer, SlashCommand, TabMoved, TabMovedToWorkspace, UsageReport, WorkspaceCreated, WorkspaceInfo, WorktreeEntry, WorktreeInventory, WorktreeListing, WorktreeOpened, WorktreeRemoved } from "../../shared/protocol.ts";
@@ -862,20 +862,52 @@ const AGENT_TRANSCRIPT_SOURCES: Record<string, string> = {
   pi: "pi-transcript", cmd: "cmd-transcript", devin: "devin-transcript", hermes: "hermes-transcript",
 };
 
+// Browser-only mirror of server/kanban-checks.ts; demo-asks.test.ts checks parity against it.
+// Importing the server helper would pull filesystem/project probes into the browser bundle.
+const DEMO_STALE_REPORT_MS = 24 * 60 * 60 * 1000;
+function demoDate(now: number, days = 0): string {
+  const date = new Date(now);
+  date.setDate(date.getDate() + days);
+  return `${String(date.getFullYear()).padStart(4, "0")}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+function demoProjectChecks(status: KanbanDashboardProjectStatus, owned: KanbanDashboardEntry[], now: number) {
+  const open_todo_count = status.todos!.filter((todo) => todo.state === "open").length;
+  const due_followup_count = status.followups!.filter((followup) => followup.state === "open" && followup.due_date <= demoDate(now)).length;
+  const working = owned.some(({ card }) => card.column === "active" || (card.column === "done" && card.awaiting_approval));
+  const flags: KanbanProjectFlag[] = [];
+  if ((open_todo_count > 0 || working) && (status.reported_at === null || status.reported_at < now - DEMO_STALE_REPORT_MS)) flags.push("stale_report");
+  if (open_todo_count > 0 && !status.next?.trim()) flags.push("todo_without_next");
+  if (status.asks.some((ask) => ask.state === "answered")) flags.push("answered_unhandled");
+  if (due_followup_count > 0) flags.push("followup_due");
+  return { flags, open_todo_count, due_followup_count };
+}
 const demoProjectStatuses = new Map<string, KanbanDashboardProjectStatus>();
-function demoProjectStatus(project: string, index: number): KanbanDashboardProjectStatus {
+function demoProjectStatus(project: string, index: number, now: number): KanbanDashboardProjectStatus {
   const existing = demoProjectStatuses.get(project);
   if (existing) return existing;
-  const at = Date.now() - 10 * 60_000;
+  const at = now - 10 * 60_000;
   const kind = (["question", "approval", "action"] as const)[index % 3]!;
   const ask: KanbanUserAsk = { id: index * 10 + 1, project, revision: 0, kind,
     text: kind === "question" ? "Which approach should we use for the next milestone?" : kind === "approval" ? "May we ship the reviewed changes?" : "Please check the preview on your phone.",
     options: kind === "question" ? ["Small steps", "One release"] : [], card_id: null, blocking: index === 0,
     state: "open", answer: null, created_at: at + index, resolved_at: null, cancel_reason: null };
-  const asks = index === 3 ? [] : [ask];
+  const asks = index === 3 || index === 4 ? [] : [ask];
   if (index === 0) asks.push({ ...ask, id: index * 10 + 2, kind: "action", text: "Confirm the preview looks right.", blocking: false, options: [], created_at: at + 100 });
   if (index === 1) asks.push({ ...ask, id: index * 10 + 3, text: "Use the existing design tokens?", state: "answered", answer: { text: "Yes", option: null, at, request_id: "demo-answered", source: "ui" } });
-  const status = { goal: `Deliver the next ${project} milestone`, report: "Implementation is ready for feedback. The focused checks passed and the preview is available.", next: "Apply feedback and finish the review.", reported_at: at, asks, attention_count: asks.filter((ask) => ask.state === "open").length, answered_unhandled: asks.some((ask) => ask.state === "answered") };
+  const todos: KanbanTodo[] = (index === 0 || index === 2 || index === 4 ? (index === 4 ? ["Review the phone layout", "Confirm the release checklist", "Share the preview with the team"] : ["Apply the review feedback"]) : []).map((text, offset) => ({
+    id: index * 10 + offset + 1, project, text, card_ids: index === 4 ? [offset === 1 ? "demo-home-review" : "demo-home-working"] : [], state: "open", created_at: at + offset, done_at: null, drop_reason: null,
+  }));
+  const followups: KanbanFollowup[] = index === 4 ? [
+    { days: 0, text: "Collect the preview feedback" }, { days: 3, text: "Check the phone layout again" },
+    { days: 5, text: "Review release readiness" }, { days: 7, text: "Follow up with the team" }, { days: 10, text: "Check adoption after release" },
+  ].map(({ days, text }, offset) => ({ id: index * 10 + offset + 1, project, text, due_date: demoDate(now, days), card_id: offset === 0 ? "demo-home-working" : null, state: "open", created_at: at + offset, done_at: null, drop_reason: null })) : [];
+  const status: KanbanDashboardProjectStatus = {
+    goal: index === 4 ? "Finish the dashboard review" : `Deliver the next ${project} milestone`,
+    report: index === 4 ? "Review the latest preview, then collect release feedback." : "Implementation is ready for feedback. The focused checks passed and the preview is available.",
+    next: index === 2 || index === 4 ? null : "Apply feedback and finish the review.",
+    reported_at: index === 0 || index === 4 ? now - DEMO_STALE_REPORT_MS - 60_000 : at,
+    asks, todos, followups, attention_count: asks.filter((ask) => ask.state === "open").length, answered_unhandled: asks.some((ask) => ask.state === "answered"),
+  };
   demoProjectStatuses.set(project, status);
   return status;
 }
@@ -1427,19 +1459,20 @@ async function route(url: URL, method: string, init: RequestInit | undefined, in
   // The dashboard seeds sample work in memory; starting and closing still need a real repository.
   if (path === "/api/kanban/dashboard") {
     if (method !== "GET") return error("method_not_allowed", "use GET", 400);
+    const now = Date.now();
     const snap = snapshot();
     const dispatcher = snap.panes.find((pane) => pane.pane_id === panesFixture.api);
     const entries = demoHomeEntries();
     const projects: KanbanDashboardProject[] = SPECS.filter((spec) => spec.agent !== null && !spec.worktreeOf && !spec.tabOf).flatMap((spec, index) => {
       const pane = snap.panes.find((candidate) => keyOfPane.get(candidate.pane_id) === spec.key);
       if (!pane) return [];
-      return [{ status: demoProjectStatus(spec.label, index), key: spec.key, name: spec.label, summary: spec.title, repo_root: pane.cwd ?? `/home/demo/${spec.label}`,
+      return [{ status: demoProjectStatus(spec.label, index, now), key: spec.key, name: spec.label, summary: spec.title, repo_root: pane.cwd ?? `/home/demo/${spec.label}`,
         missing: false, testflight: false, workspace_id: pane.workspace_id, counts: { working: 0, review: 0, limit: 0, attention: 0 },
         representative_card_id: null, card_ids: [], git: null, services: [], parked: [], recent_closed: [],
         last_activity_at: Date.now(), request: { summary: spec.title, updated_at: Date.now() } }];
     });
-    for (const [index, name] of [[2, "preview-kit"], [3, "release-notes"]] as const) {
-      const status = demoProjectStatus(name, index);
+    for (const [index, name] of [[2, "preview-kit"], [3, "release-notes"], [4, "followup-plan"]] as const) {
+      const status = demoProjectStatus(name, index, now);
       // A project request supplies activity even without a configured repository, as on the server.
       projects.push({ key: `status:${name}`, name, summary: null, repo_root: "", missing: true, testflight: false, workspace_id: null,
         counts: { working: 0, review: 0, limit: 0, attention: 0 }, representative_card_id: null, card_ids: [], git: null, services: [], parked: [], recent_closed: [],
@@ -1451,12 +1484,15 @@ async function route(url: URL, method: string, init: RequestInit | undefined, in
       project.representative_card_id = project.card_ids[0] ?? null;
       project.counts = { working: owned.filter((entry) => entry.state === "working").length, review: owned.filter((entry) => entry.state === "review").length, limit: 0, attention: owned.filter((entry) => entry.card.awaiting_approval).length };
       const status = project.status!;
+      Object.assign(status, demoProjectChecks(status, owned, now));
+      status.answered_unhandled = status.asks.some((ask) => ask.state === "answered");
       status.attention_count = status.asks.filter((ask) => ask.state === "open").length + owned.filter((entry) => entry.card.awaiting_approval && !status.asks.some((ask) => ask.state === "open" && ask.kind === "approval" && ask.card_id === entry.card.id)).length;
     }
-    return noStore({ dispatcher: { state: dispatcher ? "configured" : "missing", pane_id: dispatcher?.pane_id ?? null,
+    const checked = projects.filter((project) => project.status!.flags!.length > 0).map((project) => ({ project: project.name, flags: project.status!.flags!, due_followups: project.status!.due_followup_count! }));
+    return noStore({ check: { count: checked.length, projects: checked }, dispatcher: { state: dispatcher ? "configured" : "missing", pane_id: dispatcher?.pane_id ?? null,
       workspace_id: dispatcher?.workspace_id ?? null, root: dispatcher?.cwd ?? null, source: "config",
       candidates: dispatcher ? [{ pane_id: dispatcher.pane_id, workspace_id: dispatcher.workspace_id, label: "Demo dispatcher", agent_status: dispatcher.agent_status }] : [] },
-      entries, projects, attention: { count: projects.reduce((sum, project) => sum + project.status!.attention_count, 0), projects: projects.filter((project) => project.status!.attention_count > 0).map((project) => ({ project: project.name, count: project.status!.attention_count })) }, generated_at: Date.now(), client_local: true, config_error: null } satisfies KanbanDashboard);
+      entries, projects, attention: { count: projects.reduce((sum, project) => sum + project.status!.attention_count, 0), projects: projects.filter((project) => project.status!.attention_count > 0).map((project) => ({ project: project.name, count: project.status!.attention_count })) }, generated_at: now, client_local: true, config_error: null } satisfies KanbanDashboard);
   }
   if (path === "/api/kanban/asks/answer") {
     if (method !== "POST") return error("method_not_allowed", "use POST", 400);

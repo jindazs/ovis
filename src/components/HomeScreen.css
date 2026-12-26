@@ -139,9 +139,10 @@ button.home-ask-heading { cursor: pointer; padding-block: var(--space-1); }
 .home-check-badge { display: inline-flex; align-items: center; gap: var(--space-1); padding: var(--space-1) var(--space-2); margin-right: var(--space-2); border-radius: var(--radius-pill); background: var(--status-working-tint); font-weight: var(--fw-semibold); }
 .home-check-badge svg, .home-task-toggle svg, .home-followups svg { width: 14px; height: 14px; flex-shrink: 0; }
 .home-check-reasons { line-height: var(--lh-base); }
+.home-check-reason { display: inline-block; margin-right: var(--space-1); }
 .home-todos, .home-followups { margin-block: var(--space-2); font-size: var(--fs-sm); }
 .home-todos { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); }
-.home-task-toggle { display: inline-flex; align-items: center; gap: var(--space-1); color: var(--text-dim); background: transparent; border: 0; padding: var(--space-1) 0; font: inherit; text-align: left; cursor: pointer; }
+.home-task-toggle { min-height: var(--space-8); display: inline-flex; align-items: center; gap: var(--space-1); color: var(--text-dim); background: transparent; border: 0; padding: var(--space-1) 0; font: inherit; text-align: left; cursor: pointer; }
 .home-todos ul, .home-followups ul { list-style: none; padding: 0; margin: 0; }
 .home-todos ul { flex-basis: 100%; }
 .home-todos li, .home-followups li { padding-block: var(--space-1); }
