@@ -36,6 +36,10 @@ it("demo dashboard exposes every ask kind and answers with stale/replay/read-onl
     expect(new Set(asks.map((ask) => ask.kind))).toEqual(new Set(["question", "approval", "action"]));
     expect(asks.some((ask) => ask.state === "answered")).toBe(true);
     expect(asks.some((ask) => ask.blocking)).toBe(true);
+    const detailed = asks.find((ask) => ask.detail)!;
+    expect(detailed.option_details).toHaveLength(detailed.options.length);
+    expect(detailed.options).toContain(detailed.recommended!);
+    expect(asks.some((ask) => ask.state === "open" && !ask.detail)).toBe(true);
     expect(data.attention!.count).toBe(data.projects.reduce((sum, project) => sum + project.status!.attention_count, 0));
     // Soft checks must exactly match the server computation, without adding explicit attention.
     const expectedChecks = data.projects.map((project) => {

@@ -123,12 +123,40 @@ button.home-ask-heading { cursor: pointer; padding-block: var(--space-1); }
 .home-ask-submit-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .home-ask-answered { font-size: var(--fs-sm); color: var(--text-dim); }
 .home-ask-answer { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; white-space: pre-wrap; color: var(--text); margin-top: var(--space-1); }
+.home-ask-top { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
+.home-ask-top > .home-ask-heading { flex: 1 1 auto; min-width: 0; }
+.home-ask-details, .home-card-ask { display: inline-flex; flex-shrink: 0; align-items: center; gap: var(--space-1); padding: var(--space-1) var(--space-2); border: var(--hairline) solid var(--border); border-radius: var(--radius-pill); background: transparent; color: var(--text-dim); font: inherit; font-size: var(--fs-xs); cursor: pointer; }
+.home-ask-details.has-detail { color: var(--accent); border-color: currentColor; }
+.home-ask-details:hover, .home-card-ask:hover { color: var(--accent); }
+.home-ask-details svg, .home-card-ask svg, .home-ask-recommended svg { width: 14px; height: 14px; flex-shrink: 0; }
+.home-card-asks { display: flex; flex-wrap: wrap; gap: var(--space-1); margin-top: var(--space-1); }
+.home-ask-option { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); max-width: 100%; }
+.home-ask-recommended { display: inline-flex; align-items: center; gap: var(--space-1); padding: 0 var(--space-2); border-radius: var(--radius-pill); background: var(--accent-tint); color: var(--accent); font-size: var(--fs-xs); font-weight: var(--fw-semibold); }
+/* The ask sheet: a centred card on a wide screen, a bottom sheet on a phone (as .machine-dialog). */
+.home-ask-detail { width: min(640px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); padding: 0; border: var(--hairline) solid var(--border-strong); color: var(--text); }
+.home-ask-detail::backdrop { background: var(--scrim); }
+.home-ask-detail .modal-title { overflow-wrap: anywhere; }
+.home-ask-detail .modal-body { overscroll-behavior: contain; overflow-wrap: anywhere; }
+.home-ask-meta { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-3); margin: 0 0 var(--space-3); font-size: var(--fs-xs); color: var(--text-dim); }
+.home-ask-meta > div { display: flex; gap: var(--space-1); min-width: 0; }
+.home-ask-meta dt::after { content: ":"; }
+.home-ask-meta dd { margin: 0; color: var(--text); }
+.home-ask-markdown { margin-bottom: var(--space-3); padding: var(--space-3); border-radius: var(--radius-sm); background: var(--bg-input); }
+.home-ask-options { display: grid; gap: var(--space-2); }
+.home-ask-options .home-ask-option { display: flex; }
+.home-ask-options .btn { white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
+.home-ask-options p { flex-basis: 100%; margin: 0; font-size: var(--fs-sm); color: var(--text-dim); white-space: pre-wrap; }
+@media (max-width: 640px) {
+  .home-ask-detail { width: 100%; max-width: none; max-height: min(92%, calc(100% - env(safe-area-inset-top, 0px) - var(--space-2))); margin: auto auto 0; border-radius: var(--radius-xl) var(--radius-xl) 0 0; padding-bottom: env(safe-area-inset-bottom, 0px); }
+  .home-ask-detail .modal-header, .home-ask-detail .modal-body { padding-inline: var(--space-4); }
+  [data-keyboard] .home-ask-detail { inset-block-start: 0; inset-block-end: auto; height: var(--app-height, 100%); margin-block: auto 0; padding-bottom: 0; }
+}
 .home-answer-count .home-attention-dot { width: var(--space-2); height: var(--space-2); fill: currentColor; color: var(--accent); }
 .home-dispatcher-hint { display: block; padding: var(--space-2) 0; border: 0; background: transparent; color: var(--accent); font: inherit; cursor: pointer; }
 .home-parked > summary, .home-recent > summary { cursor: pointer; padding-block: var(--space-2); }
 .home-project-card:focus, .home-ask:focus { outline: var(--hairline) solid var(--accent); outline-offset: var(--space-1); }
 @media (pointer: coarse) {
-  .home-dashboard button, .home-dashboard summary, .home-ask-content textarea { min-height: var(--touch-target); }
+  .home-dashboard button, .home-dashboard summary, .home-ask-content textarea, .home-ask-detail button { min-height: var(--touch-target); }
   .home-ask-content textarea { font-size: var(--fs-input); }
 }
 .home-project-counts { font-size: var(--fs-xs); color: var(--text-dim); }
