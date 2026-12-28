@@ -89,6 +89,23 @@ describe("Home chat dictation", () => {
     expect(page.one('.home-composer [role="alert"]').textContent).toBe("The dictation does not fit in the box");
   });
 
+  it("clears the refusal note once the box is typed into or a dictation fits", async () => {
+    const view = await chat("on");
+    const note = () => page.container.querySelector('.home-composer [role="alert"]');
+    await view.say("x".repeat(MAX_COMPOSER_CHARS + 1));
+    expect(note()).not.toBeNull();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(page.window.HTMLTextAreaElement.prototype, "value")?.set?.call(view.box(), "typed");
+      view.box().dispatchEvent(new page.window.Event("input", { bubbles: true }) as unknown as Event);
+    });
+    expect(view.box().value).toBe("typed");
+    expect(note()).toBeNull();
+    await view.say("x".repeat(MAX_COMPOSER_CHARS + 1));
+    expect(note()).not.toBeNull();
+    await view.say("fits");
+    expect(note()).toBeNull();
+  });
+
   it("leaves the voice shortcut to others while the Home chat is hidden", async () => {
     const shown = await chat("on");
     expect(shown.pressShortcut()).toBe(true);

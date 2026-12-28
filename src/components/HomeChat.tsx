@@ -49,6 +49,7 @@ export function HomeChat({ shown, dispatcher, paneId, chat, inputRef, onChoose }
     write: (value, at) => {
       draft.current = value;
       chat.setDraft(value);
+      setVoiceNote(null);
       window.requestAnimationFrame(() => {
         const element = inputRef.current;
         if (element) element.selectionStart = element.selectionEnd = at;
@@ -137,7 +138,7 @@ export function HomeChat({ shown, dispatcher, paneId, chat, inputRef, onChoose }
     {chat.error && <p className="home-chat-notice" role="alert">{chat.error}</p>}
     {chat.sent && <p className="home-chat-notice" role="status">{t("Message queued")}</p>}
     {request && <div className="home-approval-actions"><p className="home-approval-request">{request}</p><button type="button" className="btn" disabled={!chat.ready || chat.sending} onClick={() => void chat.decideApproval("approve")}>{t("Approve")}</button><button type="button" className="btn" disabled={!chat.ready || chat.sending} onClick={() => void chat.decideApproval("hold")}>{t("Hold")}</button></div>}
-    <form className={`home-composer${dragging ? " is-dropping" : ""}`} onDragOver={(event) => { event.preventDefault(); setDragging(true); }} onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false); }} onDrop={(event) => { event.preventDefault(); setDragging(false); chat.addImages(Array.from(event.dataTransfer.files)); }} onSubmit={(event) => { event.preventDefault(); void chat.send().then((sent) => { if (sent) dictation.forget(); }); }}>
+    <form className={`home-composer${dragging ? " is-dropping" : ""}`} onDragOver={(event) => { event.preventDefault(); setDragging(true); }} onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false); }} onDrop={(event) => { event.preventDefault(); setDragging(false); chat.addImages(Array.from(event.dataTransfer.files)); }} onSubmit={(event) => { event.preventDefault(); void chat.send().then((sent) => { if (sent) { dictation.forget(); setVoiceNote(null); } }); }}>
       {dragging && <p className="home-attachment-note" role="status">{t("Drop images here")}</p>}
       {chat.attachmentNote && <p className="home-attachment-note" role="status">{chat.attachmentNote}</p>}
       {voiceNote && <p className="home-attachment-note" role="alert">{voiceNote}</p>}
@@ -148,7 +149,7 @@ export function HomeChat({ shown, dispatcher, paneId, chat, inputRef, onChoose }
       </div>)}</div>}
       <div className="home-composer-input">
         <label className="visually-hidden" htmlFor="home-message">{t("Message dispatcher")}</label>
-        <textarea onPaste={(event) => { const incoming = Array.from(event.clipboardData.files); if (incoming.some(isHomeImage)) event.preventDefault(); if (incoming.length) chat.addImages(incoming); }} className="composer-text" id="home-message" ref={inputRef} value={chat.draft} maxLength={MAX_COMPOSER_CHARS} disabled={!paneId || chat.sending} onChange={(event) => chat.setDraft(event.target.value)} placeholder={t("Message dispatcher")} rows={3} />
+        <textarea onPaste={(event) => { const incoming = Array.from(event.clipboardData.files); if (incoming.some(isHomeImage)) event.preventDefault(); if (incoming.length) chat.addImages(incoming); }} className="composer-text" id="home-message" ref={inputRef} value={chat.draft} maxLength={MAX_COMPOSER_CHARS} disabled={!paneId || chat.sending} onChange={(event) => { chat.setDraft(event.target.value); setVoiceNote(null); }} placeholder={t("Message dispatcher")} rows={3} />
         <input ref={files} type="file" accept="image/*" multiple hidden onChange={(event) => { chat.addImages(Array.from(event.currentTarget.files ?? [])); event.currentTarget.value = ""; }} />
         <button type="button" className="btn" aria-label={t("Attach images")} disabled={!paneId || chat.sending} onClick={() => files.current?.click()}><Paperclip aria-hidden="true" /></button>
         {dictation.shown && <MicButton dictation={dictation} disabled={!paneId} />}
