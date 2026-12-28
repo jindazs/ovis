@@ -148,6 +148,8 @@ export const MAX_CARD_ORIGIN_CHARS = 64;
 export const MAX_APPROVAL_PROMPT_CHARS = 200;
 export const MAX_REQUEST_SUMMARY_CHARS = 300;
 export const MAX_PROJECT_REQUESTS = 100;
+export const MAX_ASK_DETAIL_CHARS = 20000;
+export const MAX_ASK_OPTION_DETAIL_CHARS = 1000;
 export const MAX_ASK_TEXT_CHARS = 1000;
 export const MAX_ASK_OPTIONS = 6;
 export const MAX_ASK_OPTION_CHARS = 60;
@@ -315,6 +317,9 @@ export interface KanbanUserAskAnswer {
 export interface KanbanUserAsk {
   id: number; project: string; revision: number; kind: "question" | "approval" | "action";
   text: string; options: string[]; card_id: string | null; blocking: boolean;
+  detail?: string;
+  option_details?: (string | null)[];
+  recommended?: string;
   state: "open" | "answered" | "resolved" | "cancelled";
   answer: KanbanUserAskAnswer | null; created_at: number; resolved_at: number | null; cancel_reason: string | null;
 }
