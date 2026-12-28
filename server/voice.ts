@@ -88,6 +88,7 @@ function baseUrlOf(value: string): string {
   let url: URL;
   try { url = new URL(value.trim()); } catch { throw invalid("base_url must be an http(s) URL"); }
   if (url.protocol !== "http:" && url.protocol !== "https:") throw invalid("base_url must be an http(s) URL");
+  if (url.username || url.password || url.search || url.hash) throw invalid("base_url must be an API root without credentials, query or fragment");
   return url.href.replace(/\/+$/, "");
 }
 
@@ -129,12 +130,23 @@ function record(value: unknown): Record<string, unknown> {
 }
 
 /** A line may be split across chunks. The `done` event's text wins over the joined pieces. */
-async function readTranscript(body: ReadableStream<Uint8Array> | null, onDelta: (delta: string) => void): Promise<string> {
+async function readTranscript(body: ReadableStream<Uint8Array> | null, key: string, onDelta: (delta: string) => void): Promise<string> {
   if (!body) return "";
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
   let joined = "";
+  let pending = "";
+  const append = (delta: string) => {
+    joined += delta;
+    const safe = (pending + delta).replaceAll(key, "***");
+    // Hold back a possible key prefix until the next event resolves it.
+    let length = Math.min(safe.length, key.length - 1);
+    while (length && !safe.endsWith(key.slice(0, length))) length--;
+    pending = safe.slice(safe.length - length);
+    const ready = safe.slice(0, safe.length - length);
+    if (ready) onDelta(ready);
+  };
   let final: string | null = null;
   const handle = (raw: string) => {
     const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
@@ -144,8 +156,13 @@ async function readTranscript(body: ReadableStream<Uint8Array> | null, onDelta: 
     let event: Record<string, unknown>;
     try { event = record(JSON.parse(data)); } catch { throw new Error("The provider sent an unreadable event"); }
     if (event["type"] === "transcript.text.delta" && typeof event["delta"] === "string") {
-      joined += event["delta"];
-      onDelta(event["delta"]);
+      append(event["delta"]);
+    } else if (event["object"] === "transcription.chunk" && Array.isArray(event["choices"])) {
+      for (const choice of event["choices"]) {
+        const content = record(record(choice)["delta"])["content"];
+        if (typeof content !== "string" || !content) continue;
+        append(content);
+      }
     } else if (event["type"] === "transcript.text.done" && typeof event["text"] === "string") {
       final = event["text"];
     } else if (event["type"] === "error") {
@@ -162,6 +179,7 @@ async function readTranscript(body: ReadableStream<Uint8Array> | null, onDelta: 
   }
   buffer += decoder.decode();
   if (buffer) handle(buffer);
+  if (pending) onDelta(pending);
   return final ?? joined;
 }
 
@@ -260,13 +278,16 @@ export class VoiceService {
   update(change: unknown): VoiceStatus {
     if (!isJsonObject(change)) throw invalid("Send a JSON object");
     const extra = Object.keys(change).find((field) => !(FIELDS as readonly string[]).includes(field));
-    if (extra !== undefined) throw invalid(`Unknown field ${extra}`);
+    if (extra !== undefined) throw invalid("Unknown voice configuration field");
     const next = this.read();
     // A saved key is only ever sent where it was saved for: moving it to another server takes the
     // key again, so a client that can write settings cannot send someone's key elsewhere.
     if (change["base_url"] !== undefined) {
       if (text(this.env[ENV_KEY])) throw new VoiceError("key_from_env", 409, `${ENV_KEY} sets the key; its server is set by ${ENV_BASE_URL}`);
       if (next.api_key && typeof change["api_key"] !== "string") throw invalid("Send api_key with base_url: a saved key is not sent to another server");
+      if (text(this.env[ENV_BASE_URL]) && change["base_url"] !== this.settings(next).base) {
+        throw invalid(`The server URL is set by ${ENV_BASE_URL}`);
+      }
     }
     for (const field of FIELDS) {
       const value = change[field];
@@ -290,6 +311,7 @@ export class VoiceService {
     form.append("file", new File([clip.audio], clip.filename, { type: clip.audio.type }));
     form.append("model", transcribeModel);
     form.append("stream", "true");
+    form.append("language", clip.languages[0] ?? DEFAULT_LANGUAGE);
     for (const language of clip.languages) form.append("languages[]", language);
     // hints only fill the room the required fields leave, first ones first: a pane with many
     // slash commands would otherwise make the provider refuse the whole recording
@@ -314,9 +336,11 @@ export class VoiceService {
         let transcript: string;
         try {
           // a compatible server may ignore stream=true and answer the whole transcript at once
-          transcript = (response.headers.get("content-type") ?? "").includes("application/json")
-            ? text(record(await response.json())["text"]) ?? ""
-            : await readTranscript(response.body, (delta) => send({ type: "delta", text: delta }));
+          const streaming = response.headers.get("content-type")?.toLowerCase().includes("text/event-stream");
+          transcript = streaming
+            ? await readTranscript(response.body, key, (delta) => send({ type: "delta", text: delta }))
+            : text(record(await response.json())["text"]) ?? "";
+          transcript = transcript.replaceAll(key, "***");
         } catch (error) {
           if (!upstream.aborted) send({ type: "error", code: "provider_error", message: scrub(error instanceof Error ? error.message : String(error), key) });
           close();
@@ -350,8 +374,9 @@ export class VoiceService {
     if (!response.ok) throw await providerFailure(response, key);
     const choices = record(await response.json())["choices"];
     const content = text(record(record(Array.isArray(choices) ? choices[0] : null)["message"])["content"]);
-    if (!content) throw new Error("The provider answered no text");
-    return content;
+    const cleaned = content?.replace(/<think>[\s\S]*?<\/think>/gi, "").trim().replace(/^<think>[\s\S]*$/i, "");
+    if (!cleaned) throw new Error("The provider answered no text");
+    return cleaned.replaceAll(key, "***");
   }
 }
 

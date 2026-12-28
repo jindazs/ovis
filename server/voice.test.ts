@@ -148,6 +148,45 @@ describe("voice config", () => {
 });
 
 describe("voice transcribe", () => {
+  it("streams vLLM chunks and ignores a final empty choice", async () => {
+    handler = () => sse([
+      { object: "transcription.chunk", choices: [{ delta: { content: "こんにちは" } }] },
+      { object: "transcription.chunk", choices: [{ delta: { content: "世界" } }, { delta: {} }] },
+    ], [5, 80]);
+    expect(await events(await transcribe(service({ OVIS_OPENAI_API_KEY: KEY }), clipForm()))).toEqual([
+      { type: "delta", text: "こんにちは" },
+      { type: "delta", text: "世界" },
+      { type: "done", text: "こんにちは世界" },
+    ]);
+  });
+
+  it("redacts a key split across transcript events", async () => {
+    handler = () => sse([KEY.slice(0, 5), KEY.slice(5)].map((delta) => ({ type: "transcript.text.delta", delta })), []);
+    expect(await events(await transcribe(service({ OVIS_OPENAI_API_KEY: KEY }), clipForm()))).toEqual([
+      { type: "delta", text: "***" },
+      { type: "done", text: "***" },
+    ]);
+  });
+
+  it.each(["application/json", "text/plain"])("accepts a whole transcript as %s and redacts the key", async (type) => {
+    handler = () => new Response(JSON.stringify({ text: `hello ${KEY}` }), { headers: { "content-type": type } });
+    expect(await events(await transcribe(service({ OVIS_OPENAI_API_KEY: KEY }), clipForm()))).toEqual([{ type: "done", text: "hello ***" }]);
+  });
+
+  it("strips reasoning and skips an unfinished reasoning block", async () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const voice = service({ OVIS_OPENAI_API_KEY: KEY });
+      for (const content of ["<think>one\ntwo</think> tidy", "<think>unfinished"]) {
+        handler = (url) => url.endsWith("/audio/transcriptions") ? transcriptAnswer() : Response.json({ choices: [{ message: { content } }] });
+        const lines = await events(await transcribe(voice, clipForm({ polish: "1" })));
+        expect(lines.at(-1)).toEqual(content.endsWith("tidy") ? { type: "polished", text: "tidy" } : { type: "done", text: DELTAS.join("") });
+      }
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it("refuses without a key", async () => {
     const response = await transcribe(service(), clipForm());
     expect(response.status).toBe(409);
@@ -223,6 +262,7 @@ describe("voice transcribe", () => {
     expect(form.get("model")).toBe("gpt-transcribe");
     expect(form.get("stream")).toBe("true");
     expect(form.getAll("languages[]")).toEqual(["ko", "en"]);
+    expect(form.getAll("language")).toEqual(["ko"]);
     expect(form.getAll("keywords[]")).toEqual(["git", "server/voice.ts"]);
     expect(form.get("prompt")).toBe("Dictation of a shell command line typed into a terminal");
     expect((form.get("file") as File).name).toBe("audio.webm");
@@ -238,7 +278,7 @@ describe("voice transcribe", () => {
     expect([...form.keys()]).toHaveLength(32);
     expect(form.getAll("languages[]")).toEqual(["vi", "en"]);
     expect(form.get("prompt")).toMatch(/\S/);
-    expect(form.getAll("keywords[]")).toEqual(hints.slice(0, 26));
+    expect(form.getAll("keywords[]")).toEqual(hints.slice(0, 25));
   });
 
   it("adds the polished text when asked", async () => {

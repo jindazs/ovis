@@ -429,6 +429,17 @@
   color: var(--danger-text);
 }
 
+.voice-settings,
+.voice-settings label {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.voice-settings input {
+  min-width: 0;
+}
+
 .voice-key {
   display: flex;
   flex-wrap: wrap;

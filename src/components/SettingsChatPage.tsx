@@ -174,12 +174,22 @@ function VoiceMain() {
   );
 }
 
-function VoiceMore() {
+/** The server's host, or the typed text while it is not a URL (an older WebView has no URL.parse). */
+function destinationHost(base_url: string): string {
+  try {
+    return new URL(base_url).host || base_url;
+  } catch {
+    return base_url;
+  }
+}
+
+export function VoiceMore() {
   const { settings, update } = useSettings();
   const t = useT();
   // the server only says whether it holds a key; the key typed here lives in its field alone, read at
   // Save and cleared once saved, never in state (src/AGENTS.md, G-108).
   const [voice, setVoice] = useState<VoiceStatus | null>(null);
+  const [draft, setDraft] = useState<VoiceStatus | null>(null);
   const voiceKeyRef = useRef<HTMLInputElement>(null);
   const [voiceKeyTyped, setVoiceKeyTyped] = useState(false);
   const voiceKeyField = useCallback((field: HTMLInputElement | null) => {
@@ -188,11 +198,30 @@ function VoiceMore() {
   }, []);
   const [voiceBusy, setVoiceBusy] = useState(false);
   const [voiceError, setVoiceError] = useState<string | null>(null);
-  useEffect(() => { fetchVoiceStatus().then(setVoice, () => setVoice(null)); }, []);
-  const changeVoiceKey = async (api_key: string | null) => {
+  useEffect(() => {
+    fetchVoiceStatus().then((status) => {
+      setVoice(status);
+      setDraft(status);
+    }, () => setVoice(null));
+  }, []);
+  const base_url = draft?.base_url.trim() ?? "";
+  const needsKey = base_url !== voice?.base_url;
+  const host = destinationHost(base_url);
+  const valid = base_url && draft?.transcribe_model.trim() && draft.polish_model.trim();
+  const changed = needsKey || draft?.transcribe_model !== voice?.transcribe_model || draft?.polish_model !== voice?.polish_model;
+  const readOnly = voice?.source === "env";
+  const save = async (api_key: string | null | undefined) => {
+    if (!draft || readOnly || voiceBusy) return;
+    if (api_key !== null && (!valid || (needsKey && !api_key))) return;
     setVoiceBusy(true);
     try {
-      const saved = await saveVoiceConfig({ api_key });
+      const saved = await saveVoiceConfig(api_key === null ? { api_key } : {
+        api_key,
+        base_url: api_key ? base_url : undefined,
+        transcribe_model: draft.transcribe_model.trim(),
+        polish_model: draft.polish_model.trim(),
+      });
+      setDraft(saved);
       if (voiceKeyRef.current) voiceKeyRef.current.value = "";
       setVoiceKeyTyped(false);
       setVoiceError(null);
@@ -227,8 +256,28 @@ function VoiceMore() {
               {voice.configured ? t(voice.source === "env" ? "OpenAI key set by OVIS_OPENAI_API_KEY" : "OpenAI key saved on this PC") : t(settings.voiceEngine === "server" ? "No OpenAI key saved" : "No OpenAI key: the browser's speech recognition is used")}
             </p>
           )}
-          {voice && voice.source !== "env" && (
-            <form className="voice-key" onSubmit={(event) => { event.preventDefault(); const typed = voiceKeyRef.current?.value.trim() ?? ""; if (typed) void changeVoiceKey(typed); }}>
+          {draft && <>
+            <div className="voice-settings">
+              {([
+                ["base_url", t("Server URL")],
+                ["transcribe_model", t("Transcription model")],
+                ["polish_model", t("Polish model")],
+              ] as const).map(([field, label]) => (
+                <label key={field} className="settings-label">
+                  {label}
+                  <input className="input" value={draft[field]} readOnly={readOnly} disabled={voiceBusy}
+                    autoComplete="off" spellCheck={false} autoCapitalize="off" required
+                    onChange={(event) => setDraft({ ...draft, [field]: event.target.value })} />
+                </label>
+              ))}
+            </div>
+            <p className="settings-hint">
+              {readOnly ? t("The server and models are read-only while OVIS_OPENAI_API_KEY is set.") : t("Enter the API key again to change the server URL.")}
+            </p>
+            <p className="settings-hint voice-destination">{t("Audio and your API key are sent to {host}.", { host })}</p>
+          </>}
+          {voice && !readOnly && (
+            <form className="voice-key" onSubmit={(event) => { event.preventDefault(); const typed = voiceKeyRef.current?.value.trim() ?? ""; if (typed) void save(typed); }}>
               <input
                 ref={voiceKeyField}
                 className="input voice-key-input"
@@ -241,15 +290,16 @@ function VoiceMore() {
                 autoCorrect="off"
                 onChange={(event) => setVoiceKeyTyped(event.target.value.trim() !== "")}
               />
-              <button type="submit" className="btn voice-key-save" disabled={voiceBusy || !voiceKeyTyped}>{t("Save key")}</button>
-              <button type="button" className="btn btn-ghost voice-key-remove" disabled={voiceBusy || !voice.configured} onClick={() => void changeVoiceKey(null)}>{t("Remove key")}</button>
+              <button type="submit" className="btn voice-key-save" disabled={voiceBusy || !voiceKeyTyped || !valid}>{t("Save key")}</button>
+              <button type="button" className="btn" disabled={voiceBusy || !valid || !changed || needsKey || voiceKeyTyped} onClick={() => void save(undefined)}>{t("Save models")}</button>
+              <button type="button" className="btn btn-ghost voice-key-remove" disabled={voiceBusy || !voice.configured} onClick={() => void save(null)}>{t("Remove key")}</button>
             </form>
           )}
           {voiceError && <p className="settings-hint voice-error" role="alert">{voiceError}</p>}
           <p className="settings-hint voice-privacy">
             {settings.voiceEngine === "browser" || (voice && !voice.configured && settings.voiceEngine === "auto")
               ? t("Without a key the browser recognizes the speech: Chrome and Edge send the audio to Google or Microsoft. Nothing is recorded until you press the mic.")
-              : t("Audio is sent to OpenAI with your key. Nothing is recorded until you press the mic.")}
+              : t("Nothing is recorded until you press the mic.")}
           </p>
         </div>
       </SettingsGroup>
