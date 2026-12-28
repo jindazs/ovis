@@ -1,4 +1,4 @@
-import { MAX_ASK_OPTION_CHARS, MAX_ASK_OPTIONS, MAX_ASK_TEXT_CHARS, MAX_CLOSED_PROJECT_ASKS, MAX_OPEN_PROJECT_ASKS, MAX_PROJECT_STATUS_CHARS, type KanbanProjectStatus, type KanbanUserAsk, type KanbanUserAskAnswer } from "../shared/kanban.ts";
+import { MAX_ASK_DETAIL_CHARS, MAX_ASK_OPTION_DETAIL_CHARS, MAX_ASK_OPTION_CHARS, MAX_ASK_OPTIONS, MAX_ASK_TEXT_CHARS, MAX_CLOSED_PROJECT_ASKS, MAX_OPEN_PROJECT_ASKS, MAX_PROJECT_STATUS_CHARS, type KanbanProjectStatus, type KanbanUserAsk, type KanbanUserAskAnswer } from "../shared/kanban.ts";
 import { loadTasks } from "./kanban-tasks.ts";
 import { isJsonObject } from "./http.ts";
 
@@ -28,8 +28,36 @@ export function askText(value: unknown, label = "text", max = MAX_ASK_TEXT_CHARS
   return text;
 }
 
-export interface CreateAskInput { kind: KanbanUserAsk["kind"]; text: string; options?: string[]; card_id?: string | null; blocking?: boolean }
-export function askInput(value: unknown): Required<CreateAskInput> {
+type AskDetails = Pick<KanbanUserAsk, "detail" | "option_details" | "recommended">;
+export interface CreateAskInput extends AskDetails {
+  kind: KanbanUserAsk["kind"]; text: string; options?: string[]; card_id?: string | null; blocking?: boolean;
+}
+
+function askDetails(value: Record<string, unknown>, options: string[]): AskDetails {
+  const result: AskDetails = {};
+  const detail = value["detail"];
+  if (detail !== undefined) {
+    if (typeof detail !== "string" || Array.from(detail).length > MAX_ASK_DETAIL_CHARS) return invalid("invalid detail");
+    if (detail.trim()) result.detail = detail;
+  }
+  const descriptions = value["option_details"];
+  if (descriptions !== undefined) {
+    if (!Array.isArray(descriptions) || descriptions.length !== options.length) return invalid("option_details must match options in length");
+    result.option_details = descriptions.map((description) => {
+      if (description === null) return null;
+      if (typeof description !== "string" || Array.from(description).length > MAX_ASK_OPTION_DETAIL_CHARS) return invalid("invalid option detail");
+      return description.trim() || null;
+    });
+  }
+  const recommended = value["recommended"];
+  if (recommended !== undefined) {
+    if (typeof recommended !== "string" || !options.includes(recommended)) return invalid("recommended must match an option");
+    result.recommended = recommended;
+  }
+  return result;
+}
+
+export function askInput(value: unknown): Required<Omit<CreateAskInput, keyof AskDetails>> & AskDetails {
   if (!isJsonObject(value) || !["question", "approval", "action"].includes(value["kind"] as string)) return invalid("kind must be question, approval or action");
   const options = value["options"] === undefined ? [] : value["options"];
   if (!Array.isArray(options) || options.length > MAX_ASK_OPTIONS) return invalid(`options must contain at most ${MAX_ASK_OPTIONS} entries`);
@@ -38,7 +66,7 @@ export function askInput(value: unknown): Required<CreateAskInput> {
   const card = value["card_id"];
   if (card !== undefined && card !== null && (typeof card !== "string" || !card.trim())) return invalid("card_id must be a non-empty string or null");
   if (value["blocking"] !== undefined && typeof value["blocking"] !== "boolean") return invalid("blocking must be a boolean");
-  return { kind: value["kind"] as KanbanUserAsk["kind"], text: askText(value["text"]), options: normalized, card_id: typeof card === "string" ? card.trim() : null, blocking: value["blocking"] === true };
+  return { kind: value["kind"] as KanbanUserAsk["kind"], text: askText(value["text"]), options: normalized, ...askDetails(value, normalized), card_id: typeof card === "string" ? card.trim() : null, blocking: value["blocking"] === true };
 }
 
 export function askAnswer(value: unknown, options: string[]): KanbanUserAskAnswer {

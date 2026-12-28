@@ -212,6 +212,14 @@ describe("project asks API with fake dependencies", () => {
 
   it("validates create, resolve, cancel and status payloads, limits, methods and JSON", async () => {
     const f = fixture();
+    for (const extra of [
+      { detail: "x".repeat(20001) }, { option_details: ["x".repeat(1001)] },
+      { option_details: [] }, { recommended: "B" }, { detail: null }, { option_details: [42] },
+    ]) {
+      const response = await f.post({ kind: "question", text: "Choose", options: ["A"], ...extra }, createPath);
+      expect(response.status).toBe(400);
+      expect(await code(response)).toBe("invalid_ask");
+    }
     for (const body of [{}, { kind: "bad", text: "x" }, { kind: "question", text: "" }, { kind: "action", text: "x", options: ["A", " A "] }, { kind: "question", text: "x", blocking: "yes" }]) {
       expect(await code(await f.post(body, createPath))).toBe("invalid_ask");
     }

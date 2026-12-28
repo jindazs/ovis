@@ -1,4 +1,4 @@
-import { Check, ChevronDown, ChevronRight, Circle, CircleCheck, CirclePause, ClipboardCheck, OctagonAlert, RefreshCw, ShieldCheck } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Circle, CircleCheck, CirclePause, ClipboardCheck, FileText, Maximize2, MessageCircleQuestion, OctagonAlert, RefreshCw, ShieldCheck } from "lucide-react";
 import type { KanbanDashboard, KanbanDashboardEntry, KanbanUserAsk } from "../../shared/kanban.ts";
 import { useEffect, useRef, useState } from "react";
 import { buildHomeRows, HOME_PARKED_SHOWN, type HomeMark, type HomeRow } from "../lib/home.ts";
@@ -17,6 +17,7 @@ export interface HomeDashboardProps {
 const ORDER_RELEASE_MS = 5000;
 export function HomeDashboard({ dashboard, error, sending, canSend, paneId = null, onProject, onCard, onParked, onSend, onReload, onDiscuss, onChooseDispatcher }: HomeDashboardProps) {
   const t = useT(), locale = useLocale();
+  const [detailId, setDetailId] = useState<number | null>(null);
   const [unfolded, setUnfolded] = useState<ReadonlySet<string>>(new Set());
   const [expanded, setExpanded] = useState<ReadonlySet<number>>(new Set());
   const [filter, setFilter] = useState<HomeFilter>("all");
@@ -60,6 +61,8 @@ export function HomeDashboard({ dashboard, error, sending, canSend, paneId = nul
   const filtered = filterHomeRows(rows, selectedFilter);
   const active = filtered.filter((row) => !idleKey(row)), idle = filtered.filter(idleKey);
   useEffect(() => { order.current = rows.map((row) => row.project.key); if (!frozen) previousIdle.current = new Set(rows.filter(idleKey).map((row) => row.project.key)); });
+  const detailsButton = (ask: KanbanUserAsk) => <button type="button" className={`home-ask-details${ask.detail ? " has-detail" : ""}`} aria-label={t("Open details of Q#{id}", { id: ask.id })} onClick={() => setDetailId(ask.id)}>
+    {ask.detail ? <FileText aria-hidden="true" /> : <Maximize2 aria-hidden="true" />}{t("Details|ask")}</button>;
   const label = (mark: HomeMark) => mark === "approval" ? t("Awaiting approval|home") : mark === "stopped" ? t("Stopped|home") : mark === "review" ? t("Ready for review|home") : mark === "working" ? t("Working|home") : t("Waiting to close|home");
   const icons = { approval: ShieldCheck, stopped: OctagonAlert, review: CircleCheck, working: Circle, done: CirclePause };
   const scroll = (element: HTMLElement | null) => {
@@ -100,8 +103,9 @@ export function HomeDashboard({ dashboard, error, sending, canSend, paneId = nul
         const heading = ask.state === "open" && index > 0 ? <button className={`home-ask-heading${full ? "" : " is-collapsed"}`} type="button" aria-expanded={full} onClick={() => setExpanded((previous) => { const next = new Set(previous); if (next.has(ask.id)) next.delete(ask.id); else next.add(ask.id); return next; })}>
           {full ? <ChevronDown aria-hidden="true" /> : <ChevronRight aria-hidden="true" />}{label}{!full && <span className="home-ask-preview">{ask.text}</span>}
         </button> : <h3 className="home-ask-heading">{label}</h3>;
+        const top = <div className="home-ask-top">{heading}{detailsButton(ask)}</div>;
         return <section className="home-ask" key={ask.id} data-ask-id={ask.id} tabIndex={-1}>
-          <HomeAsk expanded={full} heading={heading} ask={ask} paneId={paneId} onUpdate={(current) => setLocalAsks((previous) => new Map(previous).set(current.id, current))} onReload={onReload} onDiscuss={(current) => onDiscuss?.(current)} onChooseDispatcher={() => onChooseDispatcher?.()} onInteraction={() => interact(project.key)} />
+          <HomeAsk detail={detailId === ask.id ? { cardTitle: dashboard?.entries.find((entry) => entry.card.id === ask.card_id)?.card.title, onClose: () => setDetailId(null) } : undefined} expanded={full} heading={top} ask={ask} paneId={paneId} onUpdate={(current) => setLocalAsks((previous) => new Map(previous).set(current.id, current))} onReload={onReload} onDiscuss={(current) => onDiscuss?.(current)} onChooseDispatcher={() => onChooseDispatcher?.()} onInteraction={() => interact(project.key)} />
         </section>;
 
       })}</div>
@@ -110,8 +114,10 @@ export function HomeDashboard({ dashboard, error, sending, canSend, paneId = nul
       {project.status && <HomeProjectTasks status={project.status} now={dashboard!.generated_at} />}
       <footer>
       <p className="home-project-counts">{t("Working|home")}: {project.counts?.working ?? 0} · {t("Ready for review|home")}: {project.counts?.review ?? 0} · {t("Usage limit")}: {project.counts?.limit ?? 0}</p>
-      {cards.map(({ entry, mark }) => { const Icon = icons[mark]; const decided = entry.card.approval_decision && entry.card.approval_decision.revision === entry.card.approval_revision ? entry.card.approval_decision.decision : null; return <div key={entry.card.id} className={`home-card home-mark-${mark}`}>
+      {cards.map(({ entry, mark }) => { const Icon = icons[mark]; const cardAsks = [...asks, ...answered].filter((ask) => ask.card_id === entry.card.id); const decided = entry.card.approval_decision && entry.card.approval_decision.revision === entry.card.approval_revision ? entry.card.approval_decision.decision : null; return <div key={entry.card.id} className={`home-card home-mark-${mark}`}>
         <button type="button" className="home-card-open" onClick={() => onCard(entry)}><span>{entry.card.title}</span><span className="home-state" title={entry.card.approval_prompt ?? label(mark)}><Icon aria-hidden="true" />{label(mark)}</span></button>
+        {cardAsks.length > 0 && <div className="home-card-asks">{cardAsks.map((ask) =>
+          <button type="button" key={ask.id} className="home-card-ask" aria-label={t("Open details of Q#{id}", { id: ask.id })} onClick={() => setDetailId(ask.id)}><MessageCircleQuestion aria-hidden="true" />Q#{ask.id}{ask.detail && <FileText aria-hidden="true" />}</button>)}</div>}
         {entry.state === "needs_input" && <small>{t("Needs input")}</small>}{entry.state === "limit" && <small>{t("Usage limit")}</small>}
         {entry.card.awaiting_approval && <div className="home-approval-actions">
           {decided && <p role="status">{decided === "approve" ? t("Approval sent") : t("Hold sent")}</p>}

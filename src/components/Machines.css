@@ -288,7 +288,7 @@ button.machine-title:focus-visible { outline-offset: calc(var(--ring-offset) * -
   color: var(--text);
 }
 
-/* The only native <dialog> in the app, so it has no .modal-scrim ancestor and the phone
+/* A native <dialog> (as the Home ask sheet in HomeScreen.css), so it has no .modal-scrim ancestor and the phone
    bottom-sheet rules in styles.css never reach it: it stays a centred card on a phone. A dialog
    opened with showModal() lives in the top layer and is centred by the UA's `margin: auto`,
    clamped by its `max-width`/`max-height` and stretched by `inset: 0`, so the sheet form needs

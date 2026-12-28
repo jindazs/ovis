@@ -21,6 +21,16 @@ function errorCode(run: () => unknown, code: string) {
 }
 
 describe("project status and asks store", () => {
+  it("roundtrips optional details at the Unicode limits alongside legacy asks", () => {
+    const { store, reload } = fixture();
+    const legacy = create(store);
+    const details = { detail: "🌱".repeat(20000), option_details: [null, "🌱".repeat(1000)], recommended: "No" };
+    const made = store.createAsk("App", { ...question, options: [...question.options], ...details });
+    expect(made).toMatchObject(details);
+    expect(reload().projectStatus().App!.asks).toEqual([legacy, made]);
+    expect(reload().getAsk(legacy.id)).not.toHaveProperty("detail");
+  });
+
   it("roundtrips reports and every ask state alongside existing cards and requests", () => {
     const { state, path, store, reload } = fixture();
     const card = store.add("Existing card", "", null);

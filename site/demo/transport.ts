@@ -893,6 +893,11 @@ function demoProjectStatus(project: string, index: number, now: number): KanbanD
     state: "open", answer: null, created_at: at + index, resolved_at: null, cancel_reason: null };
   const asks = index === 3 || index === 4 ? [] : [ask];
   if (index === 0) asks.push({ ...ask, id: index * 10 + 2, kind: "action", text: "Confirm the preview looks right.", blocking: false, options: [], created_at: at + 100 });
+  if (index === 0) {
+    ask.detail = "## Rollout plan\n\nThe preview is ready. **Check the mobile layout** before shipping.\n\n- Review the preview\n- Track feedback";
+    ask.option_details = ["Release the preview first and adjust after feedback.", "Ship all changes together after review."];
+    ask.recommended = "Small steps";
+  }
   if (index === 1) asks.push({ ...ask, id: index * 10 + 3, text: "Use the existing design tokens?", state: "answered", answer: { text: "Yes", option: null, at, request_id: "demo-answered", source: "ui" } });
   const todos: KanbanTodo[] = (index === 0 || index === 2 || index === 4 ? (index === 4 ? ["Review the phone layout", "Confirm the release checklist", "Share the preview with the team"] : ["Apply the review feedback"]) : []).map((text, offset) => ({
     id: index * 10 + offset + 1, project, text, card_ids: index === 4 ? [offset === 1 ? "demo-home-review" : "demo-home-working"] : [], state: "open", created_at: at + offset, done_at: null, drop_reason: null,

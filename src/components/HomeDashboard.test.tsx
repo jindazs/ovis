@@ -43,13 +43,14 @@ describe("Home project cards and answers", () => {
   });
   it("keeps compact ask labels, blocking indicators and expandable chevrons together", async () => {
     const { page } = await mount(dashboard([project("Alpha", [ask(1, "question", { blocking: true }), ask(2)])]));
-    const label = page.one('[data-ask-id="1"] .home-ask-content > .home-ask-heading');
+    const label = page.one('[data-ask-id="1"] .home-ask-content > .home-ask-top > .home-ask-heading');
     expect(label.textContent).toBe("Q#1Blocking");
     expect(label.querySelector(".home-ask-blocking svg")).not.toBeNull();
-    expect(label.nextElementSibling!.className).toBe("home-ask-question");
+    expect(label.nextElementSibling!.className).toBe("home-ask-details");
+    expect(label.parentElement!.nextElementSibling!.className).toBe("home-ask-question");
     expect(page.one("textarea").getAttribute("rows")).toBe("2");
     expect([...page.one(".home-ask-submit-actions").querySelectorAll("button")].map((item) => item.textContent)).toEqual(["Send", "Discuss"]);
-    const toggle = page.one<HTMLButtonElement>('[data-ask-id="2"] button');
+    const toggle = page.one<HTMLButtonElement>('[data-ask-id="2"] button.home-ask-heading');
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
     expect(toggle.querySelector("svg.lucide-chevron-right")).not.toBeNull();
     expect(toggle.querySelector(".home-ask-preview")!.textContent).toBe("Question 2");
@@ -67,7 +68,7 @@ describe("Home project cards and answers", () => {
     const { page } = await mount(dashboard([project("Alpha", [item])]));
     expect(page.one(".home-ask-answered").textContent).toBe("Answered · waiting for actionSmall steps — Start with the preview");
     expect(page.one(".home-ask-answer").getAttribute("title")).toBe("Small steps — Start with the preview");
-    expect(page.container.querySelector(".home-ask button")).toBeNull();
+    expect(page.container.querySelector(".home-ask button:not(.home-ask-details)")).toBeNull();
   });
   it("filters by server waiting counts and existing in-progress marks", async () => {
     const data = dashboard([project("Alpha", [ask(1)]), project("Beta"), project("Other")]);
@@ -205,6 +206,55 @@ describe("Home project cards and answers", () => {
     expect(page.one("article").textContent).toContain("Legacy approval");
     expect([...page.one(".home-project-filters").querySelectorAll("button")].map((item) => item.textContent)).toEqual(["All 1", "Waiting for answer 0", "In progress 1"]);
     expect(page.container.querySelector(".home-project-check, .home-todos, .home-followups")).toBeNull();
+  });
+  it("opens an ask's Markdown detail, option descriptions and recommendation from the ask and its card, and answers there", async () => {
+    const item = ask(1, "question", { card_id: "card-1", options: ["Small steps", "All at once"], option_details: ["Ship the preview first.", null], recommended: "Small steps",
+      detail: "## Plan\n\n**Check** it.\n\n<script>window.ran = true</script>\n\n<img src=x onerror=\"window.ran = true\">\n\n[bad](javascript:alert(1)) [worse](javascript:void0) [good](https://example.com)" });
+    const data = dashboard([project("Alpha", [item, ask(2)])]);
+    data.entries = [{ card: { id: "card-1", column: "active", title: "Rollout card", awaiting_approval: false }, state: "working", updated_at: 1 }] as never;
+    data.projects[0]!.card_ids = ["card-1"];
+    const send = spyOn(api, "answerKanbanAsk").mockResolvedValue(delivered(item));
+    const { page } = await mount(data);
+    expect(page.one('[data-ask-id="1"] .home-ask-details').classList.contains("has-detail")).toBe(true);
+    expect(page.one('[data-ask-id="2"] .home-ask-details').classList.contains("has-detail")).toBe(false);
+    // the inline ask keeps its compact form: the recommendation, but no description or Markdown
+    expect(page.one('[data-ask-id="1"] .home-ask-recommended').textContent).toBe("Recommended");
+    expect(page.container.querySelector(".home-ask-markdown")).toBeNull();
+    expect(page.container.textContent).not.toContain("Ship the preview first.");
+
+    await act(async () => { page.one<HTMLButtonElement>(".home-card-ask").click(); });
+    const sheet = document.querySelector<HTMLDialogElement>("dialog.home-ask-detail")!;
+    expect(sheet.querySelector(".modal-title")!.textContent).toBe("Q#1 · Question");
+    expect(sheet.querySelector(".home-ask-meta")!.textContent).toContain("Rollout card");
+    expect(sheet.querySelector(".home-ask-markdown .markdown-h2")!.textContent).toBe("Plan");
+    expect(sheet.querySelector(".home-ask-markdown strong")!.textContent).toBe("Check");
+    expect(sheet.querySelector("script, img[onerror], [onerror]")).toBeNull();
+    expect((page.window as unknown as { ran?: boolean }).ran).toBeUndefined();
+    const links = [...sheet.querySelectorAll<HTMLAnchorElement>(".home-ask-markdown a")];
+    expect(links.some((link) => (link.getAttribute("href") ?? "").startsWith("javascript"))).toBe(false);
+    expect(links.map((link) => link.textContent)).not.toContain("bad");
+    const good = links.find((link) => link.textContent === "good")!;
+    expect(good.getAttribute("target")).toBe("_blank");
+    expect(good.getAttribute("rel")).toContain("noopener");
+    const options = [...sheet.querySelectorAll(".home-ask-options .home-ask-option")];
+    expect(options.map((option) => option.textContent)).toEqual(["Small stepsRecommendedShip the preview first.", "All at once"]);
+    // the inline ask hands its controls to the sheet while it is open, so there is one draft
+    expect(page.container.querySelector('[data-ask-id="1"] textarea')).toBeNull();
+    await page.type(sheet.querySelector("textarea")!, "from the sheet");
+    await act(async () => { button("Small steps", sheet).click(); });
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ id: 1, option: "Small steps", text: "from the sheet" }));
+    expect(sheet.textContent).toContain("Answered · waiting for action");
+    await act(async () => { sheet.querySelector<HTMLButtonElement>(".modal-header .icon-button")!.click(); });
+    expect(document.querySelector("dialog.home-ask-detail")).toBeNull();
+  });
+  it("opens an ask without detail in the same sheet", async () => {
+    const { page } = await mount(dashboard([project("Alpha", [ask(1, "approval")])]));
+    await act(async () => { page.one<HTMLButtonElement>(".home-ask-details").click(); });
+    const sheet = document.querySelector<HTMLDialogElement>("dialog.home-ask-detail")!;
+    expect(sheet.querySelector(".modal-title")!.textContent).toBe("Q#1 · Approval");
+    expect(sheet.querySelector(".home-ask-markdown, .home-ask-recommended")).toBeNull();
+    expect([...sheet.querySelectorAll(".home-ask-options button")].map((item) => item.textContent)).toEqual(["Approve", "Hold"]);
+    expect(page.container.querySelector(".home-card-ask")).toBeNull();
   });
   it("shows a calm empty attention state", async () => {
     await mount({ ...dashboard([project("Alpha")]), attention: { count: 0, projects: [] } });
