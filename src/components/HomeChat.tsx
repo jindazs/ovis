@@ -10,8 +10,11 @@ import { userMessageImages } from "../lib/chatImages.ts";
 import { useMachineId } from "../lib/machineContext.tsx";
 import { knownStatus, STATUS_WORD } from "../lib/status.ts";
 import { useT } from "../lib/i18n.ts";
+import { useSettings } from "../lib/settings.ts";
+import { useMediaQuery } from "../lib/useMediaQuery.ts";
 import { PendingMessages } from "./PendingMessages.tsx";
 import { Markdown } from "./Markdown.tsx";
+import { MicButton, VoiceRecordingPill, useDictation } from "./VoiceInput.tsx";
 
 export interface HomeChatProps {
   shown: boolean; dispatcher: DispatcherInfo | null; paneId: string | null; chat: ReturnType<typeof useHomeChat>;
@@ -27,6 +30,32 @@ export function HomeChat({ shown, dispatcher, paneId, chat, inputRef, onChoose }
   const content = useRef<HTMLDivElement>(null);
   const [away, setAway] = useState(false);
   const programmatic = useRef<number | null>(null);
+  const { settings } = useSettings();
+  const mobile = useMediaQuery("(max-width: 640px), (pointer: coarse)");
+  const [voiceNote, setVoiceNote] = useState<string | null>(null);
+  const draft = useRef(chat.draft);
+  draft.current = chat.draft;
+  const dictation = useDictation({
+    mode: "chat",
+    // a hidden Home tab or a box that cannot take text must not own the shortcut
+    active: shown && paneId !== null && !chat.sending,
+    connected: chat.connected,
+    phone: mobile,
+    polish: settings.voicePolishChat,
+    box: inputRef,
+    read: () => draft.current,
+    // a dictation that does not fit is refused whole: cutting would drop the draft after the caret
+    maxLength: MAX_COMPOSER_CHARS,
+    write: (value, at) => {
+      draft.current = value;
+      chat.setDraft(value);
+      window.requestAnimationFrame(() => {
+        const element = inputRef.current;
+        if (element) element.selectionStart = element.selectionEnd = at;
+      });
+    },
+    onNote: setVoiceNote,
+  });
   const toBottom = useCallback(() => {
     const element = transcript.current;
     if (!shown || !element || element.clientHeight === 0) return;
@@ -108,9 +137,10 @@ export function HomeChat({ shown, dispatcher, paneId, chat, inputRef, onChoose }
     {chat.error && <p className="home-chat-notice" role="alert">{chat.error}</p>}
     {chat.sent && <p className="home-chat-notice" role="status">{t("Message queued")}</p>}
     {request && <div className="home-approval-actions"><p className="home-approval-request">{request}</p><button type="button" className="btn" disabled={!chat.ready || chat.sending} onClick={() => void chat.decideApproval("approve")}>{t("Approve")}</button><button type="button" className="btn" disabled={!chat.ready || chat.sending} onClick={() => void chat.decideApproval("hold")}>{t("Hold")}</button></div>}
-    <form className={`home-composer${dragging ? " is-dropping" : ""}`} onDragOver={(event) => { event.preventDefault(); setDragging(true); }} onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false); }} onDrop={(event) => { event.preventDefault(); setDragging(false); chat.addImages(Array.from(event.dataTransfer.files)); }} onSubmit={(event) => { event.preventDefault(); void chat.send(); }}>
+    <form className={`home-composer${dragging ? " is-dropping" : ""}`} onDragOver={(event) => { event.preventDefault(); setDragging(true); }} onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false); }} onDrop={(event) => { event.preventDefault(); setDragging(false); chat.addImages(Array.from(event.dataTransfer.files)); }} onSubmit={(event) => { event.preventDefault(); void chat.send().then((sent) => { if (sent) dictation.forget(); }); }}>
       {dragging && <p className="home-attachment-note" role="status">{t("Drop images here")}</p>}
       {chat.attachmentNote && <p className="home-attachment-note" role="status">{chat.attachmentNote}</p>}
+      {voiceNote && <p className="home-attachment-note" role="alert">{voiceNote}</p>}
       {chat.attachments.length > 0 && <div className="home-attachments">{chat.attachments.map((item) => <div key={item.id} className={`home-attachment is-${item.state}`}>
         <img src={item.url} alt={item.file.name} />
         <span role="status">{item.state === "uploading" ? t("Uploading") : item.state === "ready" ? t("Ready") : item.error ?? t("Image upload failed")}</span>
@@ -121,8 +151,10 @@ export function HomeChat({ shown, dispatcher, paneId, chat, inputRef, onChoose }
         <textarea onPaste={(event) => { const incoming = Array.from(event.clipboardData.files); if (incoming.some(isHomeImage)) event.preventDefault(); if (incoming.length) chat.addImages(incoming); }} className="composer-text" id="home-message" ref={inputRef} value={chat.draft} maxLength={MAX_COMPOSER_CHARS} disabled={!paneId || chat.sending} onChange={(event) => chat.setDraft(event.target.value)} placeholder={t("Message dispatcher")} rows={3} />
         <input ref={files} type="file" accept="image/*" multiple hidden onChange={(event) => { chat.addImages(Array.from(event.currentTarget.files ?? [])); event.currentTarget.value = ""; }} />
         <button type="button" className="btn" aria-label={t("Attach images")} disabled={!paneId || chat.sending} onClick={() => files.current?.click()}><Paperclip aria-hidden="true" /></button>
+        {dictation.shown && <MicButton dictation={dictation} disabled={!paneId} />}
         <button type="submit" className="btn primary" disabled={!chat.ready || chat.sending || chat.attachments.some((item) => item.state !== "ready") || (!chat.draft.trim() && !chat.attachments.some((item) => item.state === "ready"))}><Send aria-hidden="true" />{t("Send")}</button>
       </div>
+      {dictation.shown && <VoiceRecordingPill dictation={dictation} align="start" />}
     </form>
   </section>;
 }
