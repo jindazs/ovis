@@ -6,6 +6,7 @@ import type { KanbanUserAsk } from "../shared/kanban.ts";
 import type { PaneSendRequest, PaneSendResponse, SessionSnapshot } from "../shared/protocol.ts";
 import { accountRouteAction, accountReadAllowed } from "./account/account-row-rights.ts";
 import { DISPATCH_READS, dispatchMutationRegistered } from "./dispatch-routes.ts";
+import { fallbackCardAnswers } from "./kanban-card-answers.ts";
 import { handleKanbanRequest, KanbanStore, type KanbanDeps } from "./kanban.ts";
 import { PendingInputError } from "./pending-input.ts";
 
@@ -19,6 +20,7 @@ const answerPath = `${base}/asks/answer`;
 const resolvePath = `${base}/asks/resolve`;
 const cancelPath = `${base}/asks/cancel`;
 const readPath = `${base}/project-status`;
+const routingPath = (action: string) => `${base}/asks/${action}`;
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "ovis-ask-contract-")); roots.push(root);
   const store = new KanbanStore(root, () => 100);
@@ -29,11 +31,12 @@ function fixture() {
   config({ dispatcher: { pane_id: panes[0]!.pane_id }, projects: { "Project 日本語": { path: root } } });
   const deps = { sessionSnapshot: async () => snapshot, now: () => 123, git: mock(() => { throw new Error("asks must not read git"); }) } as unknown as KanbanDeps;
   const send = mock<(request: PaneSendRequest) => Promise<PaneSendResponse>>(async (request) => ({ ok: true, request_id: request.request_id, pane_id: request.pane_id, state: "queued", duplicate: false }));
-  const options = { stateDir: root, sendPane: send };
+  const peek = mock<(paneId: string, requestId: string) => Promise<PaneSendResponse> | undefined>(() => undefined);
+  const options = { stateDir: root, sendPane: send, peekPaneSend: peek };
   const request = async (path: string, method: string, body?: unknown, selected = store) => (await handleKanbanRequest(new Request(`http://localhost${path}`, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }), path, selected, deps, { timeout() {} }, options))!;
   const post = (body: Record<string, unknown>, path = answerPath, selected = store) => request(path, "POST", body, selected);
   const body = { id: ask.id, revision: 0, request_id: "one", option: "Yes", text: " Comment " };
-  return { root, store, ask, panes, deps, send, options, request, post, body, config };
+  return { root, store, ask, panes, deps, send, peek, options, request, post, body, config };
 }
 const code = async (response: Response) => (await response.json() as { error: { code: string } }).error.code;
 
@@ -82,7 +85,7 @@ describe("project asks API with fake dependencies", () => {
     expect(result.status).toBe(200);
     const first = await result.json() as { send: PaneSendResponse };
     expect(first).toMatchObject({ ask: { state: "answered", revision: 1, answer: { text: "Comment", option: "Yes", at: 123, source: "ui", request_id: "one" } } });
-    expect(f.send).toHaveBeenCalledWith({ pane_id: "fake:dispatcher", request_id: `kanban-ask:${f.ask.id}:one`, delivery: "queue", agent_only: true, text: `[Project 日本語] Q#${f.ask.id}: Yes — Comment [ask:${f.ask.id}]` });
+    expect(f.send).toHaveBeenCalledWith({ pane_id: "fake:dispatcher", request_id: `kanban-ask:${f.ask.id}:one`, delivery: "queue", agent_only: true, ask_answer: true, text: `[Project 日本語] Q#${f.ask.id}: Yes — Comment [ask:${f.ask.id}]` });
     Object.assign(f.options, { peekPaneSend: async (paneId: string, requestId: string) => {
       expect(paneId).toBe("fake:dispatcher"); expect(requestId).toBe(`kanban-ask:${f.ask.id}:one`);
       return { ...first.send, duplicate: true };
@@ -192,13 +195,16 @@ describe("project asks API with fake dependencies", () => {
   });
 
   it("registers the new endpoints with the same account drive/read policy", () => {
-    for (const [path, method] of [[createPath, "POST"], [statusPath, "PUT"], [answerPath, "POST"], [resolvePath, "POST"], [cancelPath, "POST"]]) {
+    const routingPosts = ["claim", "start", "release", "no-lead", "delivered", "fallback-retry"].map((action) => [routingPath(action), "POST"]);
+    for (const [path, method] of [[createPath, "POST"], [statusPath, "PUT"], [answerPath, "POST"], [resolvePath, "POST"], [cancelPath, "POST"], ...routingPosts]) {
       expect(dispatchMutationRegistered(method!, path!)).toBe(true);
       expect(accountRouteAction(method!, path!)).toEqual({ action: "drive" });
       expect(dispatchMutationRegistered("DELETE", path!)).toBe(false);
     }
     expect(DISPATCH_READS.has(readPath)).toBe(true);
     expect(accountReadAllowed("GET", readPath)).toBe(true);
+    expect(DISPATCH_READS.has(routingPath("pending"))).toBe(true);
+    expect(accountReadAllowed("GET", routingPath("pending"))).toBe(true);
   });
 
   it("validates project names consistently across request, asks and status routes", async () => {
@@ -254,5 +260,206 @@ describe("project asks API with fake dependencies", () => {
     expect((await f.post({ ...f.body, ...patch })).status).toBe(400);
     expect(f.store.getAsk(f.ask.id)).toEqual(f.ask);
     expect(f.send).not.toHaveBeenCalled();
+  });
+});
+
+async function routedAnswer(f: ReturnType<typeof fixture>, fallback_ms?: number) {
+  const created = await f.post({ kind: "question", text: "Which?", route: "card", card_id: "T54", fallback_ms }, createPath);
+  expect(created.status).toBe(201);
+  const { ask: { id } } = await created.json();
+  const body = { id, revision: 0, request_id: "route-answer", text: "Proceed" };
+  const answered = await f.post(body);
+  expect(answered.status).toBe(200);
+  expect(await answered.json()).toMatchObject({ ask: { id, state: "answered", routing: { phase: "pending" } }, dispatcher_pane_id: null });
+  return { id: id as number, body };
+}
+
+describe("card answer routing", () => {
+  it("holds, claims exactly once, fences delivery, then records completion across restart", async () => {
+    const f = fixture();
+    const snapshot = await f.deps.sessionSnapshot();
+    f.deps.sessionSnapshot = async () => { throw new Error("routing must not discover the dispatcher"); };
+    const { id, body } = await routedAnswer(f);
+    expect(await (await f.post(body)).json()).toMatchObject({ duplicate: true, dispatcher_pane_id: null });
+    f.deps.sessionSnapshot = async () => snapshot;
+    expect(await (await f.request(routingPath("pending"), "GET")).json()).toMatchObject({ asks: [{ id, card_id: "T54", routing: { fallback_at: 120_123 } }] });
+    const results = await Promise.all([f.post({ id }, routingPath("claim")), f.post({ id }, routingPath("claim"))]);
+    expect(results.map((result) => result.status).sort()).toEqual([200, 409]);
+    const claimed = await results.find((result) => result.ok)!.json();
+    const { token, expires_at } = claimed;
+    expect(expires_at).toBe(30_123);
+    expect(claimed.ask.routing).toEqual({ phase: "claimed", expires_at, fallback_at: 120_123 });
+    expect(f.store.getStoredAsk(id)?.routing).toHaveProperty("lease_hash");
+    const publicReads = [
+      await f.request(readPath, "GET"),
+      await f.request(statusPath, "PUT", { next: "Verify" }),
+      await f.post(body),
+      await f.post({ ...body, request_id: "stale" }),
+    ];
+    for (const response of publicReads) {
+      const json = await response.text();
+      expect(json).not.toContain("lease_hash");
+      expect(json).not.toContain(token);
+      expect(json).toContain('"phase":"claimed"');
+    }
+    const delivery = { id, token, pane_id: "lead:p1" };
+    expect(await code(await f.post(delivery, routingPath("delivered")))).toBe("stale_lease");
+    expect(await (await f.request(routingPath("pending"), "GET")).json()).toEqual({ asks: [] });
+    expect(await (await f.post(delivery, routingPath("start"))).json()).toMatchObject({ ask: { routing: { phase: "started", pane_id: "lead:p1" } } });
+    const startReplay = await (await f.post(delivery, routingPath("start"))).json();
+    expect(startReplay).toMatchObject({ duplicate: true });
+    expect(startReplay.ask.routing).toEqual({ phase: "started", fallback_at: 120_123, pane_id: "lead:p1" });
+    expect(await code(await f.post({ ...delivery, pane_id: "lead:p2" }, routingPath("start")))).toBe("routing_conflict");
+
+    f.deps.now = () => 150_000;
+    const restarted = new KanbanStore(f.root);
+    await fallbackCardAnswers(restarted, f.deps, f.options);
+    expect(f.send).not.toHaveBeenCalled();
+    expect(await (await f.post(delivery, routingPath("start"), restarted)).json()).toMatchObject({ duplicate: true });
+    expect((await f.post({ ...delivery, pane_id: "lead:p2" }, routingPath("delivered"), restarted)).status).toBe(409);
+    expect(await (await f.post(delivery, routingPath("delivered"), restarted)).json()).toMatchObject({ ask: { state: "resolved", routing: { phase: "delivered", pane_id: "lead:p1" } } });
+    const replay = await (await f.post(delivery, routingPath("delivered"), restarted)).json();
+    expect(replay).toMatchObject({ duplicate: true });
+    expect(replay.ask.routing).toEqual({ phase: "delivered", fallback_at: 120_123, pane_id: "lead:p1" });
+    expect(await code(await f.post({ ...delivery, token: "wrong" }, routingPath("delivered"), restarted))).toBe("stale_lease");
+    expect(new KanbanStore(f.root).getAsk(id)).toMatchObject({ state: "resolved" });
+  });
+
+  it("reclaims expired leases and rejects operations using the old token", async () => {
+    const f = fixture();
+    const { id } = await routedAnswer(f);
+    const first = await (await f.post({ id }, routingPath("claim"))).json();
+    f.deps.now = () => first.expires_at;
+    const listed = await (await f.request(routingPath("pending"), "GET")).json();
+    expect(listed.asks[0].id).toBe(id);
+    expect(listed.asks[0].routing).toEqual({ phase: "claimed", fallback_at: 120_123, expires_at: first.expires_at });
+    const second = await (await f.post({ id }, routingPath("claim"))).json();
+    expect(second.token).not.toBe(first.token);
+    expect(await code(await f.post({ id, token: first.token, pane_id: "lead:p1" }, routingPath("start")))).toBe("stale_lease");
+    expect(await (await f.post({ id, token: second.token }, routingPath("release"))).json()).toMatchObject({ ask: { routing: { phase: "pending" } } });
+    expect((await f.post({ id }, routingPath("claim"))).status).toBe(200);
+    expect(f.send).not.toHaveBeenCalled();
+  });
+
+  it("uses the dispatcher once after the deadline and waits out an active claim", async () => {
+    const f = fixture();
+    const { id } = await routedAnswer(f, 500);
+    const { expires_at } = await (await f.post({ id }, routingPath("claim"))).json();
+    f.deps.now = () => 623;
+    await fallbackCardAnswers(f.store, f.deps, f.options);
+    expect(f.send).not.toHaveBeenCalled();
+    f.deps.now = () => expires_at;
+    await Promise.all([fallbackCardAnswers(f.store, f.deps, f.options), fallbackCardAnswers(f.store, f.deps, f.options)]);
+    expect(f.send).toHaveBeenCalledTimes(1);
+    expect(f.send.mock.calls[0]![0]).toMatchObject({ pane_id: "fake:dispatcher", delivery: "queue", agent_only: true, ask_answer: true, text: `[Project 日本語] Q#${id}: Proceed [ask:${id}]` });
+    const restarted = new KanbanStore(f.root);
+    await fallbackCardAnswers(restarted, f.deps, f.options);
+    expect(f.send).toHaveBeenCalledTimes(1);
+    expect(restarted.getAsk(id)).toMatchObject({ state: "answered", routing: { phase: "fallback_accepted" } });
+    expect((await f.post({ id }, resolvePath, restarted)).status).toBe(200);
+  });
+
+  it("falls back on no-lead and retries only a definite refusal", async () => {
+    const f = fixture();
+    const { id } = await routedAnswer(f);
+    const { token } = await (await f.post({ id }, routingPath("claim"))).json();
+    expect((await f.post({ id }, routingPath("no-lead"))).status).toBe(409);
+    expect((await f.post({ id, token }, routingPath("no-lead"))).status).toBe(200);
+    expect((await f.post({ id }, routingPath("claim"))).status).toBe(409);
+    f.send.mockImplementationOnce(async ({ request_id, pane_id }) => ({ ok: false, state: "refused", request_id, pane_id, duplicate: false }));
+    f.send.mockImplementationOnce(async ({ request_id, pane_id }) => ({ ok: false, state: "uncertain", request_id, pane_id, duplicate: false }));
+    await fallbackCardAnswers(f.store, f.deps, f.options);
+    expect(f.store.getAsk(id)).toMatchObject({ routing: { phase: "pending" } });
+    await fallbackCardAnswers(f.store, f.deps, f.options);
+    const restarted = new KanbanStore(f.root);
+    await fallbackCardAnswers(restarted, f.deps, f.options);
+    expect(f.send).toHaveBeenCalledTimes(2);
+    const route = restarted.getAsk(id)!.routing;
+    if (route?.phase !== "fallback_started") throw new Error("Missing fallback start");
+    const retry = { id, attempt_id: route.attempt_id };
+    expect(await code(await f.post(retry, routingPath("fallback-retry"), restarted))).toBe("fallback_unconfirmed");
+    expect(restarted.getAsk(id)).toMatchObject({ routing: { phase: "fallback_started" } });
+  });
+
+  it("keeps a fallback fenced during send and across restart until receipt or external evidence allows recovery", async () => {
+    const f = fixture();
+    const { id } = await routedAnswer(f, 0);
+    let begin!: (request: PaneSendRequest) => void, finish!: (send: PaneSendResponse) => void;
+    const sending = new Promise<PaneSendRequest>((resolve) => { begin = resolve; });
+    f.send.mockImplementationOnce((request) => new Promise<PaneSendResponse>((resolve) => {
+      finish = resolve;
+      begin(request);
+    }));
+    const sweep = fallbackCardAnswers(f.store, f.deps, f.options);
+    const request = await sending;
+    const route = f.store.getAsk(id)!.routing;
+    if (route?.phase !== "fallback_started") throw new Error("Missing fallback start");
+    const retry = { id, attempt_id: route.attempt_id };
+    const path = routingPath("fallback-retry");
+    expect(await code(await f.post({ ...retry, not_sent: true }, path))).toBe("fallback_busy");
+    expect(f.peek).not.toHaveBeenCalled();
+    finish({ ok: true, state: "queued", request_id: request.request_id, pane_id: request.pane_id, duplicate: false });
+    await sweep;
+
+    const restarted = new KanbanStore(f.root);
+    expect(restarted.getAsk(id)?.routing).toMatchObject({ phase: "fallback_accepted", attempt_id: route.attempt_id });
+    await fallbackCardAnswers(restarted, f.deps, f.options);
+    expect(f.send).toHaveBeenCalledTimes(1);
+    expect(await code(await f.post(retry, path, restarted))).toBe("fallback_unconfirmed");
+    expect(await code(await f.post({ id }, routingPath("claim"), restarted))).toBe("routing_conflict");
+    f.peek.mockImplementationOnce(async () => ({ ok: true, state: "queued", request_id: request.request_id, pane_id: request.pane_id, duplicate: false }));
+    expect(await code(await f.post({ ...retry, not_sent: true }, path, restarted))).toBe("fallback_busy");
+    expect(f.peek).toHaveBeenLastCalledWith(request.pane_id, request.request_id);
+    expect((await f.post({ ...retry, not_sent: true }, path, restarted)).status).toBe(200);
+    await fallbackCardAnswers(restarted, f.deps, f.options);
+    expect(f.send).toHaveBeenCalledTimes(2);
+    const next = f.send.mock.calls[1]![0];
+    expect(next.request_id).not.toBe(request.request_id);
+    expect(next.text).toBe(request.text);
+    expect(await code(await f.post({ ...retry, not_sent: true }, path, restarted))).toBe("routing_conflict");
+  });
+
+  it("retries a withdrawn attempt from its receipt once and resolves the next attempt on delivery evidence", async () => {
+    const f = fixture();
+    const { id } = await routedAnswer(f, 0);
+    await fallbackCardAnswers(f.store, f.deps, f.options);
+    const path = routingPath("fallback-retry");
+    const attempt = () => {
+      const route = f.store.getAsk(id)!.routing;
+      if (route?.phase !== "fallback_accepted") throw new Error("Missing fallback acceptance");
+      return { id, attempt_id: route.attempt_id };
+    };
+    const receipt = (state: PaneSendResponse["state"]): PaneSendResponse => {
+      const { pane_id, request_id } = f.send.mock.calls.at(-1)![0];
+      return { ok: state === "sent", state, pane_id, request_id, duplicate: true };
+    };
+    f.peek.mockImplementation(async () => receipt("refused"));
+    const payload = attempt();
+    expect((await Promise.all([f.post(payload, path), f.post(payload, path)])).map((response) => response.status).sort()).toEqual([200, 409]);
+    await fallbackCardAnswers(f.store, f.deps, f.options);
+    f.peek.mockImplementation(async () => receipt("sent"));
+    expect(await code(await f.post({ ...attempt(), not_sent: true }, path))).toBe("fallback_sent");
+    let startLookup!: () => void, finishLookup!: (send: PaneSendResponse) => void;
+    const lookupStarted = new Promise<void>((resolve) => { startLookup = resolve; });
+    f.peek.mockImplementationOnce(() => new Promise<PaneSendResponse>((resolve) => {
+      finishLookup = resolve;
+      startLookup();
+    }));
+    const retry = f.post(attempt(), path);
+    await lookupStarted;
+    expect(await (await f.post({ id }, resolvePath)).json()).toMatchObject({ ask: { state: "resolved" } });
+    finishLookup(receipt("refused"));
+    expect(await code(await retry)).toBe("routing_conflict");
+    await fallbackCardAnswers(f.store, f.deps, f.options);
+    expect(f.send).toHaveBeenCalledTimes(2);
+  });
+
+  it("routes legacy card-linked asks to the dispatcher and rejects route card without a card id", async () => {
+    const f = fixture();
+    expect((await f.post({ kind: "question", text: "Which?", route: "card" }, createPath)).status).toBe(400);
+    const ask = f.store.createAsk("Project 日本語", { kind: "question", text: "Which?", card_id: "T54" });
+    expect((await f.post({ id: ask.id, revision: 0, request_id: "legacy", text: "Proceed" })).status).toBe(200);
+    expect(f.send).toHaveBeenCalledTimes(1);
+    expect(await (await f.request(routingPath("pending"), "GET")).json()).toEqual({ asks: [] });
   });
 });

@@ -219,7 +219,22 @@ export class PendingInputs<Owner, Lease> {
   /** `held`: the message waits for an explicit send; `next` never offers it to automatic delivery. */
   /** `agentOnly`: for an agent alone (shared/protocol.ts submit `agent_only`); the caller has seen an agent in `identity` */
   /** `fault`: held from the start for this reason, told with the message's first listing */
-  enqueue(owner: Owner, paneId: string, requestId: number, text: string, lease: Lease, identity: PendingIdentity, held = false, agentOnly = false, fault?: Fault, clientRequestId?: string): PendingRecord<Owner, Lease> {
+  private readonly started = new WeakSet<PendingRecord<Owner, Lease>>();
+
+  /** Only the last row for this pane can grow. A retry after claim keeps its original payload. */
+  appendAnswer(owner: Owner, paneId: string, text: string, identity: PendingIdentity): PendingRecord<Owner, Lease> | undefined {
+    const item = [...this.records.values()].reverse().find((row) => row.paneId === paneId);
+    if (!item || item.owner !== owner || item.message.state !== "queued" || item.inFlight || this.started.has(item)
+      || !item.message.answer_count || !samePendingIdentity(item.identity, identity)
+      || item.identity.piSession?.path !== identity.piSession?.path || item.identity.piSession?.fileIdentity !== identity.piSession?.fileIdentity
+      || item.message.text.length + 1 + text.length > MAX_PENDING_CHARS) return undefined;
+    item.message.text += "\n" + text;
+    item.message.answer_count++;
+    this.publish(owner, paneId);
+    return item;
+  }
+
+  enqueue(owner: Owner, paneId: string, requestId: number, text: string, lease: Lease, identity: PendingIdentity, held = false, agentOnly = false, fault?: Fault, clientRequestId?: string, answer = false): PendingRecord<Owner, Lease> {
     const previous = [...this.records.values()].find((item) => item.owner === owner && item.message.request_id === requestId);
     if (previous) {
       if (previous.paneId !== paneId || previous.message.text !== text) throw new PendingInputError("invalid_submit_id", "This submit id already belongs to another message");
@@ -245,7 +260,7 @@ export class PendingInputs<Owner, Lease> {
     if (this.closed.has(owner)) fault ??= { code: "input_not_ready", message: "The sending connection closed; review the saved message before sending it" };
     const item: PendingRecord<Owner, Lease> = {
       owner, paneId, lease, identity, inFlight: false,
-      message: { id: this.newId(), request_id: requestId, ...(clientRequestId ? { client_request_id: clientRequestId } : {}), text, state: held || fault ? "held" : "queued", created_at: new Date(this.now()).toISOString(), ...(agentOnly ? { agent_only: true as const } : {}),
+      message: { id: this.newId(), request_id: requestId, ...(answer ? { answer_count: 1 } : {}), ...(clientRequestId ? { client_request_id: clientRequestId } : {}), text, state: held || fault ? "held" : "queued", created_at: new Date(this.now()).toISOString(), ...(agentOnly ? { agent_only: true as const } : {}),
         ...(fault ? { error: fault } : {}) },
     };
     this.records.set(item.message.id, item);
@@ -279,6 +294,7 @@ export class PendingInputs<Owner, Lease> {
     if (this.records.get(item.message.id) !== item || item.inFlight || item.message.state === "uncertain"
       || [...this.records.values()].some((other) => other.paneId === item.paneId && other.inFlight)
       || (automatic ? this.next(item.paneId) !== item : !["queued", "held"].includes(item.message.state))) return false;
+    this.started.add(item);
     item.message.state = "sending"; delete item.message.error; item.inFlight = true;
     // before anything is typed: the row's turn is written after this on this PC's clock (src/lib/sentWaiting.ts)
     item.message.sending_at = new Date(this.now()).toISOString();

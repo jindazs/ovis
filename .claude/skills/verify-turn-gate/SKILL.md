@@ -325,3 +325,8 @@ against it. A squash merge keeps blob ids, so the record stays right on `main`.
 | `the start timeout passes`, `the 100 ms timer runs expire()` | `server/core/server-core.ts` `start`: `pending.expire()` every 100 ms, and `drainPending` for each pane it returns; `PENDING_START_TIMEOUT_MS`. A wait the class ends then, for a deadline it had when the timeout passed, ends the rule's record's wait too where nothing is left queued (`expiredGate`) |
 | one task per pane | `server/core/input.ts` `serialize` |
 | `herdr reads the agent …`, a snapshot ahead of events | `server/collector.ts`: the status subscription, and `REPLAY_SETTLE_MS` on a snapshot overtaking events |
+
+The model's messages represent queue rows. `sendPane` may append an ask reply to an adjacent
+native answer row before claim. Appending changes only that row's text and answer count. It does
+not observe status, take a claim, move the row, or write a paste or Enter. A claimed row retains its
+payload through the model's retry path.

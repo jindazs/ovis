@@ -16,7 +16,7 @@ export const TAILSCALE_CONTROLS = { serve: "/api/access/tailscale/serve", open: 
 
 // P5: driving the terminal on this PC, not administering its relay or other PCs.
 export const LOCAL_DRIVE_POSTS: readonly string[] = [
-  "kanban/todos/done", "kanban/todos/drop", "kanban/followups/done", "kanban/followups/drop", "kanban/approval", "kanban/asks/answer", "kanban/asks/resolve", "kanban/asks/cancel", "pane/approval", "kanban/cards", "kanban/update", "kanban/image", "kanban/image/delete", "kanban/delete", "kanban/start", "kanban/close",
+  "kanban/todos/done", "kanban/todos/drop", "kanban/followups/done", "kanban/followups/drop", "kanban/approval", "kanban/asks/claim", "kanban/asks/release", "kanban/asks/start", "kanban/asks/delivered", "kanban/asks/no-lead", "kanban/asks/fallback-retry", "kanban/asks/answer", "kanban/asks/resolve", "kanban/asks/cancel", "pane/approval", "kanban/cards", "kanban/update", "kanban/image", "kanban/image/delete", "kanban/delete", "kanban/start", "kanban/close",
   "pane/send", "pane/pending/action", "pane/input", "pane/keys", "pane/find", "pane/scroll", "pane/rename", "pane/close", "pane/image", "pane/image/delete",
   "pane/split", "pane/zoom", "pane/swap", "pane/move", "pane/resize", "pane/clear", "pane/focus",
   "pane/prompt/answer", "layout/ratio", "workspace/create", "workspace/rename", "workspace/close",
@@ -76,7 +76,7 @@ export function dispatchMutationRegistered(method: string, pathname: string): bo
 }
 
 export const DISPATCH_READS: ReadonlySet<string> = new Set([
-  "apns/status", "apns/settings", "events", "kanban", "kanban/dashboard", "kanban/project-status", "kanban/image",
+  "apns/status", "apns/settings", "events", "kanban", "kanban/dashboard", "kanban/project-status", "kanban/asks/pending", "kanban/image",
   "machines", "preferences", "seen", "session", "sessions/history", "health", "agent-tools/always", "system", "herdr-ui", "devices", "access",
   "account/introduction", "account/status", "push", "relay", "updates", "updates/notes", "updates/installed", "runtime/move",
   "usage", "usage/statusline", "usage/login", "usage/login/prompt", "voice", "fonts", "cliproxy", "cliproxy/login", "telemetry",

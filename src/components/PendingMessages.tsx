@@ -69,6 +69,7 @@ export function PendingMessages({ messages, readOnlyIds, focusRoot = ".terminal-
       return <li key={message.id} className="pending-message" data-state={message.state}>
         <div className="pending-message-bubble" aria-busy={busy || undefined}>{message.text}</div>
         <div className="pending-message-meta">
+          {(message.answer_count ?? 0) > 1 && <span className="pending-message-note">{t("Answers ×{count}", { count: message.answer_count! })}</span>}
           <span className="pending-message-note" role="status">{status}</span>
           {!readOnly && !uncertain && !sent && <button type="button" className="icon-button pending-message-action pending-message-send"
             aria-label={`${t("Send now")}: ${message.text}`} aria-busy={busy || undefined} title={t("Send now")}

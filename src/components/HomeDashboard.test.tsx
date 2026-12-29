@@ -188,6 +188,20 @@ describe("Home project cards and answers", () => {
     await click("Choose a dispatcher"); expect(choose).toHaveBeenCalled();
     props.paneId = null; await page.render(view()); expect(page.one<HTMLFieldSetElement>("fieldset").disabled).toBe(true);
   });
+  it("answers a card-routed ask without a dispatcher or native send receipt", async () => {
+    const item = ask(1, "question", { route: "card", card_id: "T54" });
+    const answer = { text: "Proceed", option: null, request_id: "fixture", at: 123, source: "ui" as const };
+    const send = spyOn(api, "answerKanbanAsk").mockResolvedValue({
+      ask: { ...item, revision: 1, state: "answered", answer, routing: { phase: "pending", fallback_at: 120_123 } },
+      dispatcher_pane_id: null,
+    });
+    const { page } = await mount(dashboard([project("Alpha", [item])]), { paneId: null });
+    expect(page.one<HTMLFieldSetElement>("fieldset").disabled).toBe(false);
+    await page.type(page.one("textarea"), "Proceed"); await click("Send");
+    expect(send.mock.calls[0]![0]).toMatchObject({ id: 1, revision: 0, text: "Proceed" });
+    expect(send.mock.calls[0]![0]).not.toHaveProperty("dispatcher_pane_id");
+    expect(page.one(".home-ask-answered").textContent).toContain("Proceed");
+  });
   it("keeps approval callbacks, Discuss, collapsed parked/recent sections and old-server fallback", async () => {
     const data = dashboard();
     data.projects[0]!.parked = [{ id: "parked", title: "Idea", short_title: "Idea", created_at: 1, updated_at: 1 }];

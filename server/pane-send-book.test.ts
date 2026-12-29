@@ -56,3 +56,26 @@ it("looks up approval receipts without booking or refreshing their lifetime", as
   now = 9; expect(await book.peek("p", "id")).toBe(7);
   now = 10; expect(book.peek("p", "id")).toBeUndefined();
 });
+
+it("keeps every receipt for a shared row until the row leaves the queue", async () => {
+  let now = 0;
+  const book = new PaneSendBook<number>(() => now, 10, 2);
+  for (const id of ["a", "b"]) {
+    await book.run("pane", id, "hash", async () => {
+      book.track("pane", id, "shared-row");
+      return 1;
+    }).reply;
+  }
+  now = 100;
+  for (const id of ["a", "b"]) {
+    expect(await book.peek("pane", id)).toBe(1);
+    expect(book.run("pane", id, "hash", async () => 2).duplicate).toBe(true);
+  }
+  expect(() => book.run("pane", "c", "hash", async () => 3)).toThrow("in flight");
+  book.finish("shared-row");
+  expect(await book.peek("pane", "a")).toBe(1);
+  expect(await book.peek("pane", "b")).toBe(1);
+  now = 110;
+  expect(book.peek("pane", "a")).toBeUndefined();
+  expect(book.peek("pane", "b")).toBeUndefined();
+});

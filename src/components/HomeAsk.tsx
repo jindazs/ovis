@@ -52,16 +52,17 @@ export interface HomeAskProps {
 export function HomeAsk({ detail, heading, expanded, ask, paneId, onUpdate, onReload, onDiscuss, onChooseDispatcher, onInteraction }: HomeAskProps) {
   const t = useT(), locale = useLocale();
   const [comment, setComment] = useState("");
+  const canAnswer = ask.route === "card" || !!paneId;
   const [sending, setSending] = useState(false);
   const busy = useRef(false);
   const [error, setError] = useState<"failed" | "stale" | "dispatcher" | null>(null);
   const [retry, setRetry] = useState<KanbanAskAnswerRequest | null>(null);
   const submit = async (body: KanbanAskAnswerRequest) => {
-    if (!paneId || busy.current || ask.state !== "open") return;
+    if (!canAnswer || busy.current || ask.state !== "open") return;
     busy.current = true; setSending(true); setError(null); onInteraction();
     try {
-      const result = await answerKanbanAsk({ ...body, dispatcher_pane_id: paneId });
-      if (!result.duplicate && !(result.send?.ok && ["sent", "queued", "held"].includes(result.send.state ?? ""))) throw new Error("delivery failed");
+      const result = await answerKanbanAsk({ ...body, ...(ask.route === "card" ? {} : { dispatcher_pane_id: paneId! }) });
+      if (!result.duplicate && !(result.ask.route === "card" && result.ask.state === "answered") && !(result.send?.ok && ["sent", "queued", "held"].includes(result.send.state ?? ""))) throw new Error("delivery failed");
       onUpdate(result.ask); setRetry(null); setComment(""); onReload();
     } catch (failure) {
       if (failure instanceof KanbanAskAnswerError && failure.code === "stale_ask" && failure.ask) {
@@ -85,7 +86,7 @@ export function HomeAsk({ detail, heading, expanded, ask, paneId, onUpdate, onRe
     <p className="home-ask-question">{ask.text}</p>
     {detail && ask.detail && <Markdown className="home-ask-markdown">{ask.detail}</Markdown>}
     {ask.state === "answered" ? <div className="home-ask-answered" role="status"><span>{t("Answered · waiting for action")}</span>{givenAnswer && <span className="home-ask-answer" title={givenAnswer}>{givenAnswer}</span>}</div> : ask.state === "open" ? <>
-      <fieldset disabled={sending || !paneId}>
+      <fieldset disabled={sending || !canAnswer}>
         <div className={detail ? "home-ask-options" : "home-ask-actions"}>{[...new Set([...fixed, ...ask.options])].map((option) => {
           const description = detail ? ask.option_details?.[ask.options.indexOf(option)] : null;
           const button = <button type="button" className="btn" key={option} onClick={() => answer(option)}>{option}</button>;
@@ -96,11 +97,11 @@ export function HomeAsk({ detail, heading, expanded, ask, paneId, onUpdate, onRe
         <label>{t("Comment|ask")}<textarea rows={2} value={comment} maxLength={1000} onChange={(event) => { setComment(event.target.value); setRetry(null); }} /></label>
       </fieldset>
       <div className="home-ask-submit-actions">
-        <button type="button" className="btn" disabled={sending || !paneId || !comment.trim()} onClick={() => answer()}>{sending ? t("Sending…") : t("Send")}</button>
+        <button type="button" className="btn" disabled={sending || !canAnswer || !comment.trim()} onClick={() => answer()}>{sending ? t("Sending…") : t("Send")}</button>
         <button type="button" className="btn" disabled={sending} onClick={() => { detail?.onClose(); onDiscuss(ask); }}>{t("Discuss")}</button>
-        {retry && <button type="button" className="btn" disabled={sending || !paneId} onClick={() => void submit(retry)}>{t("Retry")}</button>}
+        {retry && <button type="button" className="btn" disabled={sending || !canAnswer} onClick={() => void submit(retry)}>{t("Retry")}</button>}
       </div>
-      {(!paneId || error === "dispatcher") && <button type="button" className="home-dispatcher-hint" onClick={() => { detail?.onClose(); onChooseDispatcher(); }}>{t("Choose a dispatcher")}</button>}
+      {(!canAnswer || error === "dispatcher") && <button type="button" className="home-dispatcher-hint" onClick={() => { detail?.onClose(); onChooseDispatcher(); }}>{t("Choose a dispatcher")}</button>}
     </> : <p role="status">{ask.state === "cancelled" ? t("Cancelled") : t("Resolved|ask")}</p>}
     {error && <p role="alert">{error === "stale" ? t("This question was updated") : error === "dispatcher" ? t("Choose a dispatcher") : t("Not sent. Your draft is kept.")}</p>}
   </div>;

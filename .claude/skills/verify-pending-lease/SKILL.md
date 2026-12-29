@@ -235,3 +235,8 @@ against it. A squash merge keeps blob ids, so the record stays right on `main`.
 | `Settle`, `Unattended`, `LeaseFailRetries`, `Sent`, `SentUnconfirmed` | `pending.ts` `dispatchPending`, `FIRST_MESSAGE_RETRY_CODES`, `keepTurnGate` (a Codex Send now on the terminal that `interruptCodexSteering` calls `"unconfirmed"`); `pending-input.ts` `settle` (with `"preserve-turn"`: the state `review`, `reviewOnly`, which `blocksQueue` lets the queue pass) |
 | the lane (`lane`, `req`) | `server/core/input.ts` `serialize` |
 | who calls what | `server/core/server-core.ts`, where `createTerminalRegistry`, `createPendingDelivery` and `createConnections` are given each other's functions |
+
+The model's native message is a queue row. `sendPane` can append an ask reply after its normal
+authorization and context checks when the same native pane and agent still own the untouched
+queued row. This is a text update with no new lease, write, or queue position. `claim` seals that
+payload for every later attempt, including a retry after a refused write.

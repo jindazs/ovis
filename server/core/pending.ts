@@ -190,6 +190,7 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
       return;
     }
     if (removed && owner === REST_OWNER) for (const row of removed) {
+      restBook.finish(row.id);
       restPanes.delete(row.id);
       if (restReceipts.size >= PI_RESUME_LIMIT) restReceipts.delete(restReceipts.keys().next().value!);
       restReceipts.set(row.id, { paneId, removal: row });
@@ -787,10 +788,11 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
     void reconcileCodexDeliveries(item.paneId);
     return reply;
   }
-  async function sendPane(request: PaneSendRequest): Promise<PaneSendResponse> {
+  async function sendPane(request: PaneSendRequest & { ask_answer?: true }): Promise<PaneSendResponse> {
     const delivery = request.delivery ?? "immediate";
     const framed = chatSubmit(request.text, delivery);
-    const hash = new Bun.CryptoHasher("sha256").update(JSON.stringify([framed.text, delivery, true])).digest("hex");
+    const answer = request.ask_answer === true && delivery === "queue";
+    const hash = new Bun.CryptoHasher("sha256").update(JSON.stringify([framed.text, delivery, true, answer])).digest("hex");
     const arrivedAt = Date.now();
     const { reply, duplicate } = restBook.run(request.pane_id, request.request_id, hash, () => inSubmitLane(serialize, request.pane_id, async () => {
       const paneId = request.pane_id;
@@ -833,9 +835,13 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
         }
         pending.observe(paneId, queueHeld(paneId, false) && !context.working ? "working" : context.pane.agent_status, mark);
         const id = nextRestRequestId; nextRestRequestId -= 2;
-        const item = pending.enqueue(REST_OWNER, paneId, id, framed.text, null, identity, delivery === "hold", true, noPiSession, request.request_id);
-        restPanes.set(item.message.id, paneId);
-        restQueuedAt.set(item, restElapsed());
+        const merged = answer && !noPiSession && guard.current() && pending.appendAnswer(REST_OWNER, paneId, framed.text, identity);
+        const item = merged || pending.enqueue(REST_OWNER, paneId, id, framed.text, null, identity, delivery === "hold", true, noPiSession, request.request_id, answer);
+        if (!merged) {
+          restPanes.set(item.message.id, paneId);
+          restQueuedAt.set(item, restElapsed());
+        }
+        if (answer) restBook.track(paneId, request.request_id, item.message.id);
         // a typed-now send put off by an await (Codex's server says a turn runs) may come back after a pane-wide hold
         if (!guard.current()) pending.holdItem(item, TARGET_CHANGED);
         if (typedWhileOmpStarted(paneId)) pending.holdQueued(paneId, TYPED_WHILE_WAITING);
@@ -847,9 +853,28 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
         return { ...base, ok: false, state: notTyped ? "refused" as const : "uncertain" as const, ...fault };
       } finally { guard.close(); }
     }));
-    const answer = await reply;
+    const receipt = await reply;
     drainPending(request.pane_id);
-    return { ...structuredClone(answer), duplicate };
+    return { ...paneReceipt(receipt), duplicate };
+  }
+
+  function paneReceipt(receipt: Omit<PaneSendResponse, "duplicate">, observing = false): Omit<PaneSendResponse, "duplicate"> {
+    const copy = structuredClone(receipt);
+    if (!copy.pending?.answer_count) return copy;
+    const id = copy.pending.id;
+    const pane = restPanes.get(id);
+    const item = pane && pending.get(REST_OWNER, pane, id);
+    if (item) return { ...copy, pending: { ...item.message } };
+    const removal = restReceipts.get(id)?.removal;
+    const identity = { request_id: copy.request_id, pane_id: copy.pane_id, pending_id: id };
+    if (removal?.outcome === "sent" || removal?.outcome === "consumed") return { ...identity, ok: true, state: "sent",
+      ...(removal.turn_id ? { turn_id: removal.turn_id, receipt: removal.receipt } : {}) };
+    // Keep an original send's acceptance separate from a later receipt lookup.
+    if (observing) {
+      if (removal?.outcome === "discarded") return { ...identity, ok: false, state: "refused", code: "pending_discarded" };
+      return { ...identity, ok: false, state: "uncertain" };
+    }
+    return copy;
   }
   async function pendingAction(request: PanePendingActionRequest): Promise<PanePendingActionResponse> {
     const paneId = request.pane_id, arrivedAt = Date.now();
@@ -2155,5 +2180,5 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
     },
   };
 
-  return { peekPaneSend: (paneId: string, requestId: string) => restBook.peek(paneId, requestId)?.then((answer) => ({ ...answer, duplicate: true })), sendPane, pendingAction, expireRest, listPending: (paneId: string): PendingMessage[] => { expireRest(paneId); return pending.listPane(paneId); }, onPendingChange: (listener: (paneId: string) => void): () => void => { pendingListeners.add(listener); return () => { pendingListeners.delete(listener); }; }, pending, holdPending, holdPendingPane, movePendingPane, drainPending, pendingFrames, queueFirstMessage, askFirstMessage, attached, closeConnection, reconcilePiDeliveries, reconcileCodexDeliveries };
+  return { peekPaneSend: (paneId: string, requestId: string) => restBook.peek(paneId, requestId)?.then((answer) => ({ ...paneReceipt(answer, true), duplicate: true })), sendPane, pendingAction, expireRest, listPending: (paneId: string): PendingMessage[] => { expireRest(paneId); return pending.listPane(paneId); }, onPendingChange: (listener: (paneId: string) => void): () => void => { pendingListeners.add(listener); return () => { pendingListeners.delete(listener); }; }, pending, holdPending, holdPendingPane, movePendingPane, drainPending, pendingFrames, queueFirstMessage, askFirstMessage, attached, closeConnection, reconcilePiDeliveries, reconcileCodexDeliveries };
 }

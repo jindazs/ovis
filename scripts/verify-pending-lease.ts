@@ -14,7 +14,7 @@ import { repo } from "./source-scan.ts";
 export const PENDING_LEASE_PINS_PATH = ".claude/skills/verify-pending-lease/pins.json";
 
 const PENDING_INPUT_LEASE_MEMBERS = new Set([
-  "finish", "enqueue", "next", "claim", "settle", "discard", "hold", "holdItem", "rehold", "holdPane", "move", "close",
+  "finish", "enqueue", "appendAnswer", "next", "claim", "settle", "discard", "hold", "holdItem", "rehold", "holdPane", "move", "close",
   // the wait for a turn's end the agent itself tells (the model's turnWait), and what a queue request asks before it is typed at once
   "awaitTurn", "turnOver", "waiting",
 ]);
@@ -50,7 +50,7 @@ export const CALLER_PATTERNS: ReadonlyArray<{ file: string; pattern: RegExp; who
       // a native message's server authority and its automatic send (RestAuthorized, DrainClaim, RestSubmit, NativeSteer)
       "serverAuthority", "clientAuthority", "dispatchRestItem",
     ]),
-    pattern: /\b(?:pendingAuthorities|pendingLease|authorizePending|authority\.(?:authorize|beforeWrite)|restEpochs|guard\.current|authorizeSocket|holdPending|holdPendingPane|holdRequested|closeConnection|askFirstMessage|queueFirstMessage|typists|paneSendText|paneSendKeys|typeWithSkills|freeClaudeBox|refusedFirstWrite|behindCodexTurn|child\.client\.submit|target\.send|pending\.(?:enqueue|next|claim|settle|discard|hold|holdItem|rehold|holdPane|move|close|awaitTurn|turnOver|waiting)|item\.lease|way\.(?:at|left)|arrived)\b/,
+    pattern: /\b(?:pendingAuthorities|pendingLease|authorizePending|authority\.(?:authorize|beforeWrite)|restEpochs|guard\.current|authorizeSocket|holdPending|holdPendingPane|holdRequested|closeConnection|askFirstMessage|queueFirstMessage|typists|paneSendText|paneSendKeys|typeWithSkills|freeClaudeBox|refusedFirstWrite|behindCodexTurn|child\.client\.submit|target\.send|pending\.(?:enqueue|appendAnswer|next|claim|settle|discard|hold|holdItem|rehold|holdPane|move|close|awaitTurn|turnOver|waiting)|item\.lease|way\.(?:at|left)|arrived)\b/,
   },
   {
     file: "server/core/terminals.ts",

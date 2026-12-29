@@ -8,6 +8,7 @@
  */
 export const COMPOSER_JA: Record<string, string> = {
   "Queued on another connection": "別の接続でキュー待ち",
+  "Answers ×{count}": "回答 ×{count}",
   "Next question": "次の質問",
   "Edit queued message": "キュー内のメッセージを編集",
   "Sent to Pi · waiting for transcript": "Pi に送信済み · 会話への記録を待っています",

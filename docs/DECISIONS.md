@@ -209,3 +209,17 @@ text respects `chat_preview`, and titles and generic bodies follow the device's 
 language choice. No iOS change is needed: ovis-ios `NotificationDestination` maps any notification
 with route `dashboard` to the dashboard regardless of kind. Web push is skipped because
 `server/push.ts` alerts are pane-scoped (`pane_id`/`tag`) with no small hook for project alerts.
+
+## 2026-12-29: Card answers reserve a delivery path before sending
+
+Card routing is opt-in per ask. A claim expires while the watcher looks up a lead, but a separate
+durable start binds the answer to a pane before the watcher can send. Expiring a started claim would
+allow the dispatcher to receive an answer the lead already received if the watcher lost its receipt.
+The fallback records its own attempt before using the existing native queue for the same reason.
+Fallback recovery reuses the native receipt to distinguish withdrawal from dismissal. After
+receipt loss, retry requires affirmative evidence that the earlier attempt could no longer send
+and wrote no text. The [watcher protocol](card-answer-routing.md) spells out reconciliation.
+
+Consecutive native ask replies on the same pane share a queue row until its first claim. Each
+request keeps a receipt for that row. This preserves the order of ordinary queue messages and leaves
+typing authority, turn detection and release of the native queue with the existing pending delivery.

@@ -1,4 +1,4 @@
-import { MAX_ASK_DETAIL_CHARS, MAX_ASK_OPTION_DETAIL_CHARS, MAX_ASK_OPTION_CHARS, MAX_ASK_OPTIONS, MAX_ASK_TEXT_CHARS, MAX_CLOSED_PROJECT_ASKS, MAX_OPEN_PROJECT_ASKS, MAX_PROJECT_STATUS_CHARS, type KanbanProjectStatus, type KanbanUserAsk, type KanbanUserAskAnswer } from "../shared/kanban.ts";
+import { MAX_ASK_DETAIL_CHARS, MAX_ASK_OPTION_DETAIL_CHARS, MAX_ASK_OPTION_CHARS, MAX_ASK_OPTIONS, MAX_ASK_TEXT_CHARS, MAX_CLOSED_PROJECT_ASKS, MAX_OPEN_PROJECT_ASKS, MAX_PROJECT_STATUS_CHARS, type AskRouting, type KanbanProjectStatus, type KanbanUserAsk, type KanbanUserAskAnswer } from "../shared/kanban.ts";
 import { loadTasks } from "./kanban-tasks.ts";
 import { isJsonObject } from "./http.ts";
 
@@ -30,6 +30,7 @@ export function askText(value: unknown, label = "text", max = MAX_ASK_TEXT_CHARS
 
 type AskDetails = Pick<KanbanUserAsk, "detail" | "option_details" | "recommended">;
 export interface CreateAskInput extends AskDetails {
+  route?: "card"; fallback_ms?: number;
   kind: KanbanUserAsk["kind"]; text: string; options?: string[]; card_id?: string | null; blocking?: boolean;
 }
 
@@ -57,7 +58,7 @@ function askDetails(value: Record<string, unknown>, options: string[]): AskDetai
   return result;
 }
 
-export function askInput(value: unknown): Required<Omit<CreateAskInput, keyof AskDetails>> & AskDetails {
+export function askInput(value: unknown): Required<Omit<CreateAskInput, keyof AskDetails | "route" | "fallback_ms">> & AskDetails & Pick<CreateAskInput, "route" | "fallback_ms"> {
   if (!isJsonObject(value) || !["question", "approval", "action"].includes(value["kind"] as string)) return invalid("kind must be question, approval or action");
   const options = value["options"] === undefined ? [] : value["options"];
   if (!Array.isArray(options) || options.length > MAX_ASK_OPTIONS) return invalid(`options must contain at most ${MAX_ASK_OPTIONS} entries`);
@@ -66,7 +67,11 @@ export function askInput(value: unknown): Required<Omit<CreateAskInput, keyof As
   const card = value["card_id"];
   if (card !== undefined && card !== null && (typeof card !== "string" || !card.trim())) return invalid("card_id must be a non-empty string or null");
   if (value["blocking"] !== undefined && typeof value["blocking"] !== "boolean") return invalid("blocking must be a boolean");
-  return { kind: value["kind"] as KanbanUserAsk["kind"], text: askText(value["text"]), options: normalized, ...askDetails(value, normalized), card_id: typeof card === "string" ? card.trim() : null, blocking: value["blocking"] === true };
+  const route = value["route"];
+  const fallback = value["fallback_ms"];
+  if (route !== undefined && (route !== "card" || !card)) return invalid("route must be card with a card_id");
+  if (fallback !== undefined && (route !== "card" || !askInteger(fallback) || fallback > 86_400_000)) return invalid("fallback_ms must be 0 to 86400000 for a card route");
+  return { ...(route === "card" ? { route, fallback_ms: typeof fallback === "number" ? fallback : 120_000 } : {}), kind: value["kind"] as KanbanUserAsk["kind"], text: askText(value["text"]), options: normalized, ...askDetails(value, normalized), card_id: typeof card === "string" ? card.trim() : null, blocking: value["blocking"] === true };
 }
 
 export function askAnswer(value: unknown, options: string[]): KanbanUserAskAnswer {
@@ -80,7 +85,40 @@ export function askAnswer(value: unknown, options: string[]): KanbanUserAskAnswe
   return { text, option: option as string | null, at: value["at"], request_id: request as string | null, source: value["source"] as "ui" | "kd" };
 }
 
-export function askOf(value: unknown, project: string): KanbanUserAsk | null {
+type LeasedRouting = Extract<AskRouting, { phase: "claimed" | "started" | "delivered" }>;
+type StoredAskRouting = Exclude<AskRouting, LeasedRouting> | (LeasedRouting & { lease_hash: string });
+export type StoredAsk = Omit<KanbanUserAsk, "routing"> & { routing?: StoredAskRouting };
+export type StoredProjectStatus = Omit<KanbanProjectStatus, "asks"> & { asks: StoredAsk[] };
+
+export function publicAsk(ask: StoredAsk): KanbanUserAsk {
+  const route = ask.routing;
+  if (route?.phase === "claimed") {
+    return { ...ask, routing: { phase: route.phase, fallback_at: route.fallback_at, expires_at: route.expires_at } };
+  }
+  if (route?.phase === "started" || route?.phase === "delivered") {
+    return { ...ask, routing: { phase: route.phase, fallback_at: route.fallback_at, pane_id: route.pane_id } };
+  }
+  return ask;
+}
+
+function routingOf(value: unknown): StoredAskRouting {
+  if (!isJsonObject(value) || !timestamp(value["fallback_at"])) return invalid("invalid routing");
+  const fallback_at = value["fallback_at"];
+  const phase = value["phase"];
+  if (phase === "pending") return { phase, fallback_at };
+  const lease_hash = value["lease_hash"];
+  const pane_id = value["pane_id"];
+  if (typeof lease_hash === "string" && /^[a-f0-9]{64}$/.test(lease_hash)) {
+    if (phase === "claimed" && timestamp(value["expires_at"])) return { phase, fallback_at, lease_hash, expires_at: value["expires_at"] };
+    if ((phase === "started" || phase === "delivered") && typeof pane_id === "string" && pane_id.trim()) return { phase, fallback_at, lease_hash, pane_id };
+  }
+  if ((phase === "fallback_started" || phase === "fallback_accepted") && typeof pane_id === "string" && pane_id.trim() && typeof value["attempt_id"] === "string") {
+    return { phase, fallback_at, pane_id, attempt_id: value["attempt_id"] };
+  }
+  return invalid("invalid routing");
+}
+
+export function askOf(value: unknown, project: string): StoredAsk | null {
   try {
     if (!isJsonObject(value) || !askInteger(value["id"]) || value["id"] === 0 || !askInteger(value["revision"]) || value["project"] !== project || !timestamp(value["created_at"]) || !["open", "answered", "resolved", "cancelled"].includes(value["state"] as string)) return null;
     if (!Array.isArray(value["options"]) || typeof value["blocking"] !== "boolean" || !(value["card_id"] === null || typeof value["card_id"] === "string")) return null;
@@ -92,7 +130,10 @@ export function askOf(value: unknown, project: string): KanbanUserAsk | null {
     if ((state === "open" && answer !== null) || (state === "answered" && answer === null)) return null;
     const reason = value["cancel_reason"] === null ? null : askText(value["cancel_reason"], "cancel reason");
     if (state !== "cancelled" && reason !== null) return null;
-    return { ...input, id: value["id"], project, revision: value["revision"], state, answer, created_at: value["created_at"], resolved_at: value["resolved_at"] as number | null, cancel_reason: reason };
+    const routing = value["routing"] === undefined ? undefined : routingOf(value["routing"]);
+    if (routing && (input.route !== "card" || answer?.source !== "ui")) return null;
+    if (input.route === "card" && answer?.source === "ui" && !routing) return null;
+    return { ...input, ...(routing ? { routing } : {}), id: value["id"], project, revision: value["revision"], state, answer, created_at: value["created_at"], resolved_at: value["resolved_at"] as number | null, cancel_reason: reason };
   } catch { return null; }
 }
 
@@ -110,15 +151,15 @@ export function statusPatch(value: unknown): StatusPatch {
 }
 export const emptyProjectStatus = (): KanbanProjectStatus => ({ goal: null, report: null, next: null, reported_at: null, asks: [], todos: [], followups: [] });
 export const isClosedAsk = (ask: KanbanUserAsk): boolean => ask.state === "resolved" || ask.state === "cancelled";
-export function trimAsks(asks: KanbanUserAsk[]): KanbanUserAsk[] {
+export function trimAsks<T extends KanbanUserAsk>(asks: T[]): T[] {
   const closed = asks.filter(isClosedAsk).sort((a, b) => b.resolved_at! - a.resolved_at! || b.id - a.id).slice(0, MAX_CLOSED_PROJECT_ASKS);
   return [...asks.filter((ask) => !isClosedAsk(ask)).slice(-MAX_OPEN_PROJECT_ASKS), ...closed];
 }
-export function projectStatusOf(value: unknown, project: string): KanbanProjectStatus | null {
+export function projectStatusOf(value: unknown, project: string): StoredProjectStatus | null {
   if (!validAskProject(project) || !isJsonObject(value) || !Array.isArray(value["asks"]) || !(value["reported_at"] === null || timestamp(value["reported_at"]))) return null;
   const texts = emptyProjectStatus();
   for (const key of ["goal", "report", "next"] as const) {
     try { texts[key] = statusPatch({ [key]: value[key] })[key] ?? null; } catch { texts[key] = null; }
   }
-  return { ...texts, todos: loadTasks(value["todos"], project, "todos") as KanbanProjectStatus["todos"], followups: loadTasks(value["followups"], project, "followups") as KanbanProjectStatus["followups"], reported_at: value["reported_at"] as number | null, asks: trimAsks(value["asks"].map((ask) => askOf(ask, project)).filter((ask): ask is KanbanUserAsk => ask !== null)) };
+  return { ...texts, todos: loadTasks(value["todos"], project, "todos") as KanbanProjectStatus["todos"], followups: loadTasks(value["followups"], project, "followups") as KanbanProjectStatus["followups"], reported_at: value["reported_at"] as number | null, asks: trimAsks(value["asks"].map((ask) => askOf(ask, project)).filter((ask): ask is StoredAsk => ask !== null)) };
 }

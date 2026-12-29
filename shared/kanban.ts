@@ -314,7 +314,17 @@ export interface KanbanUserAskAnswer {
   text: string; option: string | null; at: number; request_id: string | null; source: "ui" | "kd";
 }
 
+export type AskRouting = { fallback_at: number } & (
+  | { phase: "pending" }
+  | { phase: "claimed"; expires_at: number }
+  | { phase: "started" | "delivered"; pane_id: string }
+  | { phase: "fallback_started" | "fallback_accepted"; pane_id: string; attempt_id: string }
+);
+
 export interface KanbanUserAsk {
+  route?: "card";
+  fallback_ms?: number;
+  routing?: AskRouting;
   id: number; project: string; revision: number; kind: "question" | "approval" | "action";
   text: string; options: string[]; card_id: string | null; blocking: boolean;
   detail?: string;

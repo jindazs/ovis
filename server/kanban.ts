@@ -8,7 +8,8 @@
  */
 import { followupDate, KanbanTaskNotFound, taskCard, taskInvalid, taskLimit, taskName, taskProject, taskText, trimTasks, type KanbanTask, type TaskKind } from "./kanban-tasks.ts";
 import { kanbanChecks } from "./kanban-checks.ts";
-import { askAnswer, askInput, askProject, KanbanAskNotFound, askInteger, askText, emptyProjectStatus, isClosedAsk, KanbanAskValidation, projectStatusOf, statusPatch, trimAsks, validAskProject, type CreateAskInput, type StatusPatch } from "./kanban-asks.ts";
+import { askAnswer, askInput, askProject, KanbanAskNotFound, askInteger, askText, emptyProjectStatus, isClosedAsk, KanbanAskValidation, projectStatusOf, publicAsk, statusPatch, trimAsks, validAskProject, type CreateAskInput, type StatusPatch, type StoredAsk, type StoredProjectStatus } from "./kanban-asks.ts";
+import { cardAnswerAction, pendingCardAnswers } from "./kanban-card-answers.ts";
 import { kanbanAskAnswer } from "./kanban-ask-answer.ts";
 import { kanbanAttention } from "./kanban-attention.ts";
 import { dashboardContext } from "./kanban-dashboard.ts";
@@ -118,7 +119,7 @@ function cardOf(value: unknown): KanbanCard | null {
 export class KanbanStore {
   private cards: KanbanCard[] = [];
   private requests: Record<string, KanbanProjectRequest> = Object.create(null);
-  private statuses: Record<string, KanbanProjectStatus> = Object.create(null);
+  private statuses: Record<string, StoredProjectStatus> = Object.create(null);
   private askSeq = 0;
   private taskSeq = { todos: 0, followups: 0 };
   private readonly path: string;
@@ -207,7 +208,10 @@ export class KanbanStore {
     return request;
   }
 
-  projectStatus(): Record<string, KanbanProjectStatus> { return structuredClone(this.statuses); }
+  projectStatus(): Record<string, KanbanProjectStatus> {
+    return structuredClone(Object.fromEntries(Object.entries(this.statuses).map(([project, status]) =>
+      [project, { ...status, asks: status.asks.map(publicAsk) }])));
+  }
 
   createTodo(project: string, input: { text: unknown; card_id?: unknown }): KanbanTodo {
     return this.createTask(project, "todos", input) as KanbanTodo;
@@ -220,7 +224,7 @@ export class KanbanStore {
     const text = taskText(kind, input.text);
     const card = taskCard(kind, input.card_id);
     const due = kind === "followups" ? followupDate(input.date) : null;
-    const status = this.statuses[project] ?? emptyProjectStatus();
+    const status = this.statuses[project] ?? { ...emptyProjectStatus(), asks: [] };
     if (status[kind].filter((task) => task.state === "open").length >= taskLimit(kind)) throw new KanbanConflict(`too_many_${kind}`, `A project may have at most ${taskLimit(kind)} open ${kind}`);
     if (this.taskSeq[kind] === Number.MAX_SAFE_INTEGER) throw new KanbanConflict(`${taskName(kind)}_id_exhausted`, `No further ${taskName(kind)} ids are available`);
     const base = { id: ++this.taskSeq[kind], project, text, state: "open" as const, created_at: this.now(), done_at: null, drop_reason: null };
@@ -258,11 +262,21 @@ export class KanbanStore {
   }
 
   getAsk(id: number): KanbanUserAsk | undefined {
+    const ask = this.getStoredAsk(id);
+    return ask && publicAsk(ask);
+  }
+
+  getStoredAsk(id: number): StoredAsk | undefined {
     for (const status of Object.values(this.statuses)) {
       const ask = status.asks.find((ask) => ask.id === id);
       if (ask) return structuredClone(ask);
     }
     return undefined;
+  }
+
+  projectAnswers(): KanbanUserAsk[] {
+    return structuredClone(Object.values(this.statuses).flatMap(({ asks }) => asks.filter(({ state, routing }) =>
+      state === "answered" && (routing?.phase === "pending" || routing?.phase === "claimed")).map(publicAsk)));
   }
 
   private checkAskProject(project: string): void {
@@ -272,43 +286,55 @@ export class KanbanStore {
   setStatus(project: string, patch: StatusPatch): KanbanProjectStatus {
     this.checkAskProject(project);
     const normalized = statusPatch(patch);
-    const status = { ...(this.statuses[project] ?? emptyProjectStatus()), ...normalized, reported_at: this.now() };
+    const status: StoredProjectStatus = { ...(this.statuses[project] ?? { ...emptyProjectStatus(), asks: [] }), ...normalized, reported_at: this.now() };
     this.statuses[project] = status;
     this.save();
-    return structuredClone(status);
+    return structuredClone({ ...status, asks: status.asks.map(publicAsk) });
   }
 
   createAsk(project: string, input: CreateAskInput): KanbanUserAsk {
     this.checkAskProject(project);
     const normalized = askInput(input);
-    const status = this.statuses[project] ?? emptyProjectStatus();
+    const status = this.statuses[project] ?? { ...emptyProjectStatus(), asks: [] };
     if (status.asks.filter((ask) => !isClosedAsk(ask)).length >= MAX_OPEN_PROJECT_ASKS) throw new KanbanConflict("too_many_asks", `A project may have at most ${MAX_OPEN_PROJECT_ASKS} open or answered asks`);
     if (this.askSeq === Number.MAX_SAFE_INTEGER) throw new KanbanConflict("ask_id_exhausted", "No further ask ids are available");
-    const ask: KanbanUserAsk = { ...normalized, id: ++this.askSeq, project, revision: 0, state: "open", answer: null, created_at: this.now(), resolved_at: null, cancel_reason: null };
+    const ask: StoredAsk = { ...normalized, id: ++this.askSeq, project, revision: 0, state: "open", answer: null, created_at: this.now(), resolved_at: null, cancel_reason: null };
     this.statuses[project] = { ...status, asks: trimAsks([...status.asks, ask]) };
     this.save();
     return structuredClone(ask);
   }
 
-  private requireAsk(id: number): KanbanUserAsk {
+  private requireAsk(id: number): StoredAsk {
     if (!askInteger(id) || id === 0) throw new KanbanAskValidation("invalid_ask", "id must be a positive integer");
-    const ask = this.getAsk(id);
+    const ask = this.getStoredAsk(id);
     if (!ask) throw new KanbanAskNotFound();
     return ask;
   }
 
-  private recordAsk(ask: KanbanUserAsk): KanbanUserAsk {
+  private recordAsk(ask: StoredAsk): KanbanUserAsk {
     const status = this.statuses[ask.project]!;
     this.statuses[ask.project] = { ...status, asks: trimAsks(status.asks.map((item) => item.id === ask.id ? ask : item)) };
-    this.save();
-    return structuredClone(ask);
+    try { this.save(); } catch (error) {
+      this.statuses[ask.project] = status;
+      throw error;
+    }
+    return structuredClone(publicAsk(ask));
+  }
+
+  /** No await between the revision check and the durable transition. */
+  changeRouting(current: KanbanUserAsk, routing: NonNullable<StoredAsk["routing"]>): KanbanUserAsk {
+    const ask = this.requireAsk(current.id);
+    if (ask.state !== "answered" || ask.revision !== current.revision || !ask.routing) throw new KanbanConflict("stale_ask", "The ask has changed");
+    const resolved = routing.phase === "delivered";
+    return this.recordAsk({ ...ask, routing, revision: ask.revision + 1, ...(resolved ? { state: "resolved", resolved_at: this.now() } : {}) });
   }
 
   resolveAsk(id: number, answerText?: string): KanbanUserAsk {
     const ask = this.requireAsk(id);
     const text = answerText === undefined ? undefined : askText(answerText, "answer text");
-    if (ask.state === "resolved") return ask;
+    if (ask.state === "resolved") return publicAsk(ask);
     if (ask.state === "cancelled") throw new KanbanConflict("ask_cancelled", "The ask has been cancelled");
+    if (ask.routing && ask.routing.phase !== "fallback_accepted" && ask.routing.phase !== "fallback_started") throw new KanbanConflict("routing_active", "Use the card delivery route");
     const at = this.now();
     return this.recordAsk({ ...ask, state: "resolved", revision: ask.revision + 1, resolved_at: at,
       answer: ask.state === "open" && text !== undefined ? { text, option: null, at, request_id: null, source: "kd" } : ask.answer });
@@ -317,7 +343,8 @@ export class KanbanStore {
   cancelAsk(id: number, reason?: string): KanbanUserAsk {
     const ask = this.requireAsk(id);
     const normalized = reason === undefined ? null : askText(reason, "cancel reason");
-    if (ask.state === "cancelled") return ask;
+    if (ask.state === "cancelled") return publicAsk(ask);
+    if (ask.routing && ask.routing.phase !== "pending") throw new KanbanConflict("routing_active", "The answer is already being routed");
     if (ask.state === "resolved") throw new KanbanConflict("ask_resolved", "The ask has been resolved");
     return this.recordAsk({ ...ask, state: "cancelled", revision: ask.revision + 1, resolved_at: this.now(), cancel_reason: normalized });
   }
@@ -328,9 +355,10 @@ export class KanbanStore {
     if (!askInteger(revision)) throw new KanbanAskValidation("invalid_ask", "revision must be a non-negative integer");
     const normalized = askAnswer(answer, ask.options);
     if (normalized.source !== "ui") throw new KanbanAskValidation("invalid_ask", "UI answers must have source ui");
-    if (ask.answer?.request_id === normalized.request_id) return ask;
+    if (ask.answer?.request_id === normalized.request_id) return publicAsk(ask);
     if (ask.state !== "open" || ask.revision !== revision) throw new KanbanConflict("stale_ask", "The ask has changed");
-    return this.recordAsk({ ...ask, state: "answered", revision: ask.revision + 1, answer: normalized });
+    return this.recordAsk({ ...ask, state: "answered", revision: ask.revision + 1, answer: normalized,
+      ...(ask.route === "card" ? { routing: { phase: "pending", fallback_at: normalized.at + ask.fallback_ms! } } : {}) });
   }
 
   private queue: Promise<unknown> = Promise.resolve();
@@ -788,6 +816,10 @@ const kanbanError = (error: unknown): Response => {
 export async function handleKanbanRequest(request: Request, pathname: string, store: KanbanStore, deps: KanbanDeps, bunServer: { timeout: (request: Request, seconds: number) => void }, options: KanbanApprovalOptions = {}): Promise<Response | null> {
   if (pathname !== "/api/kanban" && !pathname.startsWith("/api/kanban/")) return null;
   setRequestRoute(pathname);
+  if (pathname === "/api/kanban/asks/pending") {
+    if (request.method !== "GET") return badRequest("method_not_allowed", "use GET");
+    return jsonResponse({ asks: pendingCardAnswers(store, deps.now()) }, 200, { "cache-control": "no-store" });
+  }
   if (pathname === "/api/kanban/dashboard") {
     if (request.method !== "GET") return badRequest("method_not_allowed", "use GET");
     try { return jsonResponse(await kanbanDashboard(store.list(), deps, { ...options, requests: store.projectRequests(), project_status: store.projectStatus() })); } catch (error) { return errorResponse(error); }
@@ -873,6 +905,10 @@ export async function handleKanbanRequest(request: Request, pathname: string, st
     const kind = taskRoute[1] as TaskKind;
     try { return jsonResponse({ [taskName(kind)]: store.finishTask(kind, taskRoute[2] === "done" ? "done" : "dropped", { id: payload["id"], project: payload["project"], card_id: payload["card_id"], reason: payload["reason"] }) }); }
     catch (error) { return kanbanError(error); }
+  }
+  const action = /^\/api\/kanban\/asks\/(claim|release|start|delivered|no-lead|fallback-retry)$/.exec(pathname);
+  if (action) {
+    try { return await cardAnswerAction(store, deps.now(), action[1]!, payload, options); } catch (error) { return kanbanError(error); }
   }
   if (pathname === "/api/kanban/asks/answer") return kanbanAskAnswer(payload, store, deps, options);
   if (pathname === "/api/kanban/asks/resolve" || pathname === "/api/kanban/asks/cancel") {

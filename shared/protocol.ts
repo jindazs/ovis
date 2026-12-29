@@ -1364,6 +1364,8 @@ export interface PendingRemoval {
 export interface PendingMessage {
   id: string;
   request_id: number;
+  /** Number of ask answers in this native queue row. */
+  answer_count?: number;
   /** Native HTTP correlator; request_id remains the bridge-generated numeric presentation id. */
   client_request_id?: string;
   text: string;

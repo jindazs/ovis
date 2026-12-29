@@ -7,7 +7,7 @@ import type { KanbanStore } from "./kanban.ts";
 import { PendingInputError } from "./pending-input.ts";
 
 export interface KanbanDeliveryOptions extends ProjectOptions {
-  sendPane?: (request: PaneSendRequest) => Promise<PaneSendResponse>;
+  sendPane?: (request: PaneSendRequest & { ask_answer?: true }) => Promise<PaneSendResponse>;
   peekPaneSend?: (paneId: string, requestId: string) => Promise<PaneSendResponse> | undefined;
 }
 const flights = new WeakMap<KanbanStore, Map<string, { requestId: string; answer: Promise<Response> }>>();

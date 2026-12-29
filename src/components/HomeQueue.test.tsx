@@ -75,6 +75,13 @@ async function setup(screen = false) {
   };
 }
 
+it("shows one badge for a batch of answers", async () => {
+  const f = await setup();
+  await f.publish([{ ...f.row("answers", "a\nb\nc"), answer_count: 3 }]);
+  expect(f.page.container.textContent!.split("Answers ×3")).toHaveLength(2);
+  expect(f.chat().pending).toHaveLength(1);
+});
+
 it("shows multiple literal queued messages inside the scroll content and dedupes only IDs", async () => {
   const f = await setup();
   const rows = [f.row("image", "@/tmp/image.png look"), f.row("approve", "I approve (Ship?)"), f.row("hold", "Please hold (Ship?)"), f.row("same", "Please hold (Ship?)")];

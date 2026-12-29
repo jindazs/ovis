@@ -8,6 +8,7 @@
  */
 export const COMPOSER_ZH: Record<string, string> = {
   "Queued on another connection": "在另一个连接中排队",
+  "Answers ×{count}": "回答 ×{count}",
   "Next question": "下一个问题",
   "Edit queued message": "编辑排队消息",
   "Sent to Pi · waiting for transcript": "已发送到 Pi · 正在等待写入对话记录",

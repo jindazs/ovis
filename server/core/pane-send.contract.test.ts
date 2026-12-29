@@ -6,7 +6,7 @@ import { join } from "node:path";
 import type { HerdrPane, PaneSendResponse, PanePendingActionResponse, SessionSnapshot, ServerMessage } from "../../shared/protocol.ts";
 import * as herdr from "../herdr/client.ts";
 import * as processStart from "../process-start.ts";
-import { createPendingDelivery, FIRST_MESSAGE_OWNER } from "./pending.ts";
+import { createPendingDelivery, FIRST_MESSAGE_OWNER, REST_OWNER } from "./pending.ts";
 import { createSubmitText } from "./composer.ts";
 import { connectionData, type Client } from "./connections.ts";
 import { handlePaneRequest } from "../pane-routes.ts";
@@ -66,6 +66,60 @@ function fixture(status: "idle" | "working" = "idle") {
 }
 
 describe("native pane sends with fake pane input", () => {
+  it("batches three ask answers, retaining individual receipts through delivery", async () => {
+    const f = fixture("working");
+    const send = (id: number) => f.core.sendPane({ pane_id: f.pane.pane_id, request_id: "answer-" + id, text: `Q#${id}: Yes [ask:${id}]`, ask_answer: true, delivery: "queue" });
+    const first = await send(1);
+    const second = await send(2);
+    expect(second.pending).toMatchObject({ answer_count: 2, id: first.pending_id! });
+    const third = await send(3);
+    const text = "Q#1: Yes [ask:1]\nQ#2: Yes [ask:2]\nQ#3: Yes [ask:3]";
+    expect(f.core.listPending(f.pane.pane_id)).toEqual([expect.objectContaining({ text, answer_count: 3 })]);
+    expect(third.pending_id).toBe(first.pending_id);
+    expect(await send(2)).toMatchObject({ duplicate: true, request_id: "answer-2", pending: { text } });
+    f.turn("done");
+    await f.settle();
+    expect(f.input).toEqual([`\x1b[200~${text}\x1b[201~`]);
+    for (const id of [1, 2, 3]) {
+      expect(await send(id)).toMatchObject({ duplicate: true, state: "sent", request_id: "answer-" + id, pending_id: first.pending_id! });
+    }
+    expect(f.input).toEqual([`\x1b[200~${text}\x1b[201~`]);
+  });
+
+  it("isolates ordinary messages and a claimed answer even after a retry", async () => {
+    const f = fixture("working");
+    const send = (id: string) => f.core.sendPane({ pane_id: f.pane.pane_id, request_id: id, text: id, ask_answer: true, delivery: "queue" });
+    const first = await send("a");
+    const row = f.core.pending.get(REST_OWNER, f.pane.pane_id, first.pending_id!)!;
+    expect(f.core.pending.claim(row, false)).toBe(true);
+    expect(f.core.pending.appendAnswer(REST_OWNER, f.pane.pane_id, "b", row.identity)).toBeUndefined();
+    f.core.pending.settle(row, { code: "pending_wait", message: "wait" }, false, true);
+    await send("b");
+    await f.send("ordinary", "queue", "ordinary");
+    await send("c");
+    expect(f.core.listPending(f.pane.pane_id).map((item) => item.text)).toEqual(["a", "b", "ordinary", "c"]);
+  });
+
+  it("reports withdrawal for each batched request and distinguishes an uncertain dismissal", async () => {
+    const f = fixture("working");
+    const send = (request_id: string) => f.core.sendPane({ pane_id: f.pane.pane_id, request_id, text: request_id, ask_answer: true, delivery: "queue" });
+    const first = await send("a");
+    await send("b");
+    expect((await f.act(first.pending_id!, "discard")).body).toMatchObject({ ok: true, outcome: "discarded" });
+    for (const requestId of ["a", "b"]) {
+      expect(await f.core.peekPaneSend(f.pane.pane_id, requestId)).toMatchObject({ ok: false, state: "refused", code: "pending_discarded", request_id: requestId });
+    }
+    const next = await send("c");
+    const item = f.core.pending.get(REST_OWNER, f.pane.pane_id, next.pending_id!)!;
+    expect(f.core.pending.claim(item, false)).toBe(true);
+    f.core.pending.settle(item, { code: "submit_changed", message: "Outcome unknown" }, true);
+    expect(await f.core.peekPaneSend(f.pane.pane_id, "c")).toMatchObject({ pending: { state: "uncertain" } });
+    expect(f.core.pending.discard(item)).toBe(true);
+    const dismissed = await f.core.peekPaneSend(f.pane.pane_id, "c");
+    expect(dismissed).toMatchObject({ ok: false, state: "uncertain" });
+    expect(dismissed?.pending).toBeUndefined();
+  });
+
   it("sends immediately through the shared composer, and replays the identical body", async () => {
     const f = fixture();
     const first = await f.send("one");

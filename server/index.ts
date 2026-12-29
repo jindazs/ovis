@@ -11,6 +11,7 @@ import type { SshCandidatesOptions } from "./ssh-candidates.ts";
 import "./adopt-legacy-env.ts";
 import { projectKey, readProjectConfig } from "./kanban-projects.ts";
 import { kanbanDeps, KanbanStore, sweepCards } from "./kanban.ts";
+import { fallbackCardAnswers } from "./kanban-card-answers.ts";
 import { continueCards } from "./kanban-continue.ts";
 import { LAUNCHED_BY_RUST } from "./launcher-channel.ts";
 import { launcherUpdates } from "./launcher-updates.ts";
@@ -729,10 +730,13 @@ export function createServer(
   // a card merged and its branch deleted outside the board closes without the board open, and an agent
   // stopped at its usage limit is resumed or handed over (server/kanban-continue.ts); the prompts to agents
   // just started wait for them outside the board's queue
-  const kanbanTimer = setInterval(() => void kanban.exclusive(async () => {
-    await sweepCards(kanban, kanbanBoard);
-    await continueCards(kanban, kanbanBoard);
-  }).catch(() => undefined), 30_000);
+  const kanbanTimer = setInterval(() => {
+    void fallbackCardAnswers(kanban, kanbanBoard, { stateDir, sendPane: core.sendPane }).catch((error) => console.warn("kanban: dispatcher fallback failed:", error));
+    void kanban.exclusive(async () => {
+      await sweepCards(kanban, kanbanBoard);
+      await continueCards(kanban, kanbanBoard);
+    }).catch(() => undefined);
+  }, 30_000);
   kanbanTimer.unref();
 
   // the person's own browser chosen or let go, or this PC's browser turned on or off: every device hears whether this

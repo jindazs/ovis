@@ -1,7 +1,7 @@
 import { PendingInputError } from "./pending-input.ts";
 
 export const PANE_SEND_RETENTION_MS = 30 * 60 * 1000;
-interface Entry<T> { fingerprint: string; reply: Promise<T>; settledAt: number | null }
+interface Entry<T> { fingerprint: string; reply: Promise<T>; settledAt: number | null; pendingId?: string }
 
 /** HTTP receipts have no connection lifetime. Never evict a send whose outcome is still on its way. */
 export class PaneSendBook<T> {
@@ -9,14 +9,27 @@ export class PaneSendBook<T> {
   constructor(private readonly now: () => number = () => performance.now(), private readonly ttl = PANE_SEND_RETENTION_MS, private readonly limit = 1024) {}
   get size(): number { return this.entries.size; }
 
+  /** A shared row keeps all its request receipts alive until the row leaves the queue. */
+  track(paneId: string, requestId: string, pendingId: string): void {
+    this.entries.get(JSON.stringify([paneId, requestId]))!.pendingId = pendingId;
+  }
+
+  finish(pendingId: string): void {
+    for (const entry of this.entries.values()) {
+      if (entry.pendingId !== pendingId) continue;
+      delete entry.pendingId;
+      entry.settledAt = this.now();
+    }
+  }
+
   peek(paneId: string, requestId: string): Promise<T> | undefined {
     const entry = this.entries.get(JSON.stringify([paneId, requestId]));
-    if (!entry || (entry.settledAt !== null && this.now() - entry.settledAt >= this.ttl)) return undefined;
+    if (!entry || (entry.pendingId === undefined && entry.settledAt !== null && this.now() - entry.settledAt >= this.ttl)) return undefined;
     return entry.reply;
   }
 
   run(paneId: string, requestId: string, fingerprint: string, task: () => Promise<T>): { reply: Promise<T>; duplicate: boolean } {
-    for (const [key, entry] of this.entries) if (entry.settledAt !== null && this.now() - entry.settledAt >= this.ttl) this.entries.delete(key);
+    for (const [key, entry] of this.entries) if (entry.pendingId === undefined && entry.settledAt !== null && this.now() - entry.settledAt >= this.ttl) this.entries.delete(key);
     const key = JSON.stringify([paneId, requestId]);
     const previous = this.entries.get(key);
     if (previous) {
@@ -24,7 +37,7 @@ export class PaneSendBook<T> {
       return { reply: previous.reply, duplicate: true };
     }
     if (this.entries.size >= this.limit) {
-      const oldest = [...this.entries].filter(([, entry]) => entry.settledAt !== null).sort((a, b) => a[1].settledAt! - b[1].settledAt!)[0];
+      const oldest = [...this.entries].filter(([, entry]) => entry.pendingId === undefined && entry.settledAt !== null).sort((a, b) => a[1].settledAt! - b[1].settledAt!)[0];
       if (!oldest) throw new PendingInputError("pending_limit", "Too many pane sends are still in flight; try again later");
       this.entries.delete(oldest[0]);
     }
