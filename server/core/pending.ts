@@ -993,6 +993,8 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
     automatic: boolean, arrivedAt: number, committing: (working: boolean, restarting?: boolean, readMark?: number) => void = () => {}, interruptWorkingCodex = false,
     requestId = 0, agentOnly = false, queued = false,
     row: { withdrawn?: () => boolean; waiting?: (waits: boolean) => void; uncertain?: () => void } = {}, nativeItem?: PendingItem): Promise<SubmitReply> {
+    // Send now from an attached client can also write a native row.
+    if (authority.client && nativeItem?.owner === REST_OWNER) authority.beforeWrite = () => markRestWrite(nativeItem);
     let wrote = false;
     // a message for an agent alone pasted and then refused its Enter (#511): its text may sit in the input line, so it is
     // held for the user and never pasted again automatically
@@ -1327,9 +1329,7 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
       if (item.owner === REST_OWNER && by === null) return await dispatchRestItem(item, automatic, arrivedAt, interruptWorkingCodex);
       if (by === null) throw new HerdrError("input_not_ready", "No connection has the pane attached to type the message");
       const lease = item.lease ?? pendingLease(by, item.paneId);
-      const authority = clientAuthority(by, item.paneId, lease);
-      if (item.owner === REST_OWNER) authority.beforeWrite = () => markRestWrite(item);
-      reply = await dispatchPendingText(authority, item.paneId, item.message.text, item.identity,
+      reply = await clientDispatchPendingText(by, item.paneId, item.message.text, lease, item.identity,
         automatic, arrivedAt, (working, restarting, readMark) => pending.committing(item, working, restarting, readMark), interruptWorkingCodex, item.message.request_id, item.message.agent_only === true, false,
         { withdrawn: () => withdrawn.has(item), waiting: (waits) => pending.sendingWaitsFor(item, waits ? "omp_starting" : undefined) }, item);
     } catch (error) {
