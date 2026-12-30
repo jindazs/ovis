@@ -93,6 +93,19 @@ describe("native pane sends with fake pane input", () => {
     expect(f.input).toEqual([`\x1b[200~${text} \x1b[201~`]);
   });
 
+  it("refuses a native answer before typing if its write record cannot be saved", async () => {
+    const f = fixture();
+    const beforeWrite = mock(() => { throw new Error("fixture write record unavailable"); });
+    const send = await f.core.sendPane({
+      pane_id: f.pane.pane_id, request_id: "answer", text: "Q#1: Yes [ask:1]",
+      delivery: "queue", ask_answer: true, beforeWrite,
+    });
+    expect(beforeWrite).toHaveBeenCalledTimes(1);
+    expect(send).toMatchObject({ ok: false, state: "refused" });
+    expect(f.input).toEqual([]);
+    expect(f.keys).toEqual([]);
+  });
+
   it("isolates ordinary messages and a claimed answer even after a retry", async () => {
     const f = fixture("working");
     const send = (id: string) => f.core.sendPane({ pane_id: f.pane.pane_id, request_id: id, text: id, ask_answer: true, delivery: "queue" });

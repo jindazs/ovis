@@ -240,3 +240,8 @@ The model's native message is a queue row. `sendPane` can append an ask reply af
 authorization and context checks when the same native pane and agent still own the untouched
 queued row. This is a text update with no new lease, write, or queue position. `claim` seals that
 payload for every later attempt, including a retry after a refused write.
+
+Kanban answers record the start of the write synchronously in `beforeWrite`, after the
+existing authorization check for both server delivery and an attached client's Send now.
+Every answer in the native row records that boundary before the row can write. A failed
+record aborts the write through the existing refusal path.
