@@ -322,7 +322,7 @@ export type AskRouting = { fallback_at: number } & (
   | { phase: "pending" }
   | { phase: "claimed"; expires_at: number }
   | { phase: "started" | "delivered"; pane_id: string }
-  | { phase: "fallback_started" | "fallback_accepted"; pane_id: string; attempt_id: string }
+  | { phase: "fallback_started" | "fallback_accepted"; pane_id: string; attempt_id: string; write_started?: boolean; sent?: true; lead_pane_id?: string }
 );
 
 export interface KanbanUserAsk {

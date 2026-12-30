@@ -60,7 +60,7 @@ function askDetails(value: Record<string, unknown>, options: string[]): AskDetai
   return result;
 }
 
-export function askInput(value: unknown): Required<Omit<CreateAskInput, keyof AskDetails | "route" | "fallback_ms">> & AskDetails & Pick<CreateAskInput, "route" | "fallback_ms"> {
+export function askInput(value: unknown, defaultCardRoute = false): Required<Omit<CreateAskInput, keyof AskDetails | "route" | "fallback_ms">> & AskDetails & Pick<CreateAskInput, "route" | "fallback_ms"> {
   if (!isJsonObject(value) || !["question", "approval", "action"].includes(value["kind"] as string)) return invalid("kind must be question, approval or action");
   const options = value["options"] === undefined ? [] : value["options"];
   if (!Array.isArray(options) || options.length > MAX_ASK_OPTIONS) return invalid(`options must contain at most ${MAX_ASK_OPTIONS} entries`);
@@ -69,7 +69,7 @@ export function askInput(value: unknown): Required<Omit<CreateAskInput, keyof As
   const card = value["card_id"];
   if (card !== undefined && card !== null && (typeof card !== "string" || !card.trim())) return invalid("card_id must be a non-empty string or null");
   if (value["blocking"] !== undefined && typeof value["blocking"] !== "boolean") return invalid("blocking must be a boolean");
-  const route = value["route"];
+  const route = value["route"] === undefined && defaultCardRoute && card ? "card" : value["route"];
   const fallback = value["fallback_ms"];
   if (route !== undefined && (route !== "card" || !card)) return invalid("route must be card with a card_id");
   if (fallback !== undefined && (route !== "card" || !askInteger(fallback) || fallback > 86_400_000)) return invalid("fallback_ms must be 0 to 86400000 for a card route");
@@ -101,7 +101,9 @@ export function askAnswer(value: unknown, options: string[]): KanbanUserAskAnswe
 }
 
 type LeasedRouting = Extract<AskRouting, { phase: "claimed" | "started" | "delivered" }>;
-type StoredAskRouting = Exclude<AskRouting, LeasedRouting> | (LeasedRouting & { lease_hash: string });
+type DispatcherRouting = Extract<AskRouting, { attempt_id: string }>;
+type StoredAskRouting = Exclude<AskRouting, LeasedRouting | DispatcherRouting> | (LeasedRouting & { lease_hash: string })
+  | (DispatcherRouting & { lead_lease_hash?: string });
 export type StoredAsk = Omit<KanbanUserAsk, "routing"> & { routing?: StoredAskRouting };
 export type StoredProjectStatus = Omit<KanbanProjectStatus, "asks"> & { asks: StoredAsk[] };
 
@@ -112,6 +114,10 @@ export function publicAsk(ask: StoredAsk): KanbanUserAsk {
   }
   if (route?.phase === "started" || route?.phase === "delivered") {
     return { ...ask, routing: { phase: route.phase, fallback_at: route.fallback_at, pane_id: route.pane_id } };
+  }
+  if (route?.phase === "fallback_started" || route?.phase === "fallback_accepted") {
+    const { lead_lease_hash: _internal, ...routing } = route;
+    return { ...ask, routing };
   }
   return ask;
 }
@@ -128,7 +134,12 @@ function routingOf(value: unknown): StoredAskRouting {
     if ((phase === "started" || phase === "delivered") && typeof pane_id === "string" && pane_id.trim()) return { phase, fallback_at, lease_hash, pane_id };
   }
   if ((phase === "fallback_started" || phase === "fallback_accepted") && typeof pane_id === "string" && pane_id.trim() && typeof value["attempt_id"] === "string") {
-    return { phase, fallback_at, pane_id, attempt_id: value["attempt_id"] };
+    return { phase, fallback_at, pane_id, attempt_id: value["attempt_id"],
+      ...(typeof value["write_started"] === "boolean" ? { write_started: value["write_started"] } : {}),
+      ...(value["sent"] === true ? { sent: true } : {}),
+      ...(typeof value["lead_pane_id"] === "string" && typeof value["lead_lease_hash"] === "string"
+        ? { lead_pane_id: value["lead_pane_id"], lead_lease_hash: value["lead_lease_hash"] } : {}),
+    };
   }
   return invalid("invalid routing");
 }
@@ -146,7 +157,8 @@ export function askOf(value: unknown, project: string): StoredAsk | null {
     const reason = value["cancel_reason"] === null ? null : askText(value["cancel_reason"], "cancel reason");
     if (state !== "cancelled" && reason !== null) return null;
     const routing = value["routing"] === undefined ? undefined : routingOf(value["routing"]);
-    if (routing && (input.route !== "card" || answer?.source !== "ui")) return null;
+    if (routing && (answer?.source !== "ui" || (input.route !== "card" &&
+      routing.phase !== "pending" && routing.phase !== "fallback_started" && routing.phase !== "fallback_accepted"))) return null;
     if (input.route === "card" && answer?.source === "ui" && !routing) return null;
     return { ...input, ...(routing ? { routing } : {}), id: value["id"], project, revision: value["revision"], state, answer, created_at: value["created_at"], resolved_at: value["resolved_at"] as number | null, cancel_reason: reason };
   } catch { return null; }

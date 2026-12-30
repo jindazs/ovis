@@ -275,8 +275,7 @@ export class KanbanStore {
   }
 
   projectAnswers(): KanbanUserAsk[] {
-    return structuredClone(Object.values(this.statuses).flatMap(({ asks }) => asks.filter(({ state, routing }) =>
-      state === "answered" && (routing?.phase === "pending" || routing?.phase === "claimed")).map(publicAsk)));
+    return structuredClone(Object.values(this.statuses).flatMap(({ asks }) => asks.filter(({ state }) => state === "answered").map(publicAsk)));
   }
 
   private checkAskProject(project: string): void {
@@ -294,7 +293,7 @@ export class KanbanStore {
 
   createAsk(project: string, input: CreateAskInput): KanbanUserAsk {
     this.checkAskProject(project);
-    const normalized = askInput(input);
+    const normalized = askInput(input, true);
     const status = this.statuses[project] ?? { ...emptyProjectStatus(), asks: [] };
     if (status.asks.filter((ask) => !isClosedAsk(ask)).length >= MAX_OPEN_PROJECT_ASKS) throw new KanbanConflict("too_many_asks", `A project may have at most ${MAX_OPEN_PROJECT_ASKS} open or answered asks`);
     if (this.askSeq === Number.MAX_SAFE_INTEGER) throw new KanbanConflict("ask_id_exhausted", "No further ask ids are available");
@@ -324,9 +323,10 @@ export class KanbanStore {
   /** No await between the revision check and the durable transition. */
   changeRouting(current: KanbanUserAsk, routing: NonNullable<StoredAsk["routing"]>): KanbanUserAsk {
     const ask = this.requireAsk(current.id);
-    if (ask.state !== "answered" || ask.revision !== current.revision || !ask.routing) throw new KanbanConflict("stale_ask", "The ask has changed");
     const resolved = routing.phase === "delivered";
-    return this.recordAsk({ ...ask, routing, revision: ask.revision + 1, ...(resolved ? { state: "resolved", resolved_at: this.now() } : {}) });
+    const canChange = ask.state === "answered" || ask.state === "resolved" && resolved;
+    if (!canChange || ask.revision !== current.revision || !ask.routing) throw new KanbanConflict("stale_ask", "The ask has changed");
+    return this.recordAsk({ ...ask, routing, revision: ask.revision + 1, ...(resolved ? { state: "resolved", resolved_at: ask.resolved_at ?? this.now() } : {}) });
   }
 
   resolveAsk(id: number, answerText?: string): KanbanUserAsk {
@@ -334,7 +334,7 @@ export class KanbanStore {
     const text = answerText === undefined ? undefined : askText(answerText, "answer text");
     if (ask.state === "resolved") return publicAsk(ask);
     if (ask.state === "cancelled") throw new KanbanConflict("ask_cancelled", "The ask has been cancelled");
-    if (ask.routing && ask.routing.phase !== "fallback_accepted" && ask.routing.phase !== "fallback_started") throw new KanbanConflict("routing_active", "Use the card delivery route");
+    if (ask.route === "card" && ask.routing && ask.routing.phase !== "fallback_accepted" && ask.routing.phase !== "fallback_started") throw new KanbanConflict("routing_active", "Use the card delivery route");
     const at = this.now();
     return this.recordAsk({ ...ask, state: "resolved", revision: ask.revision + 1, resolved_at: at,
       answer: ask.state === "open" && text !== undefined ? { text, option: null, at, request_id: null, source: "kd" } : ask.answer });
@@ -349,8 +349,8 @@ export class KanbanStore {
     return this.recordAsk({ ...ask, state: "cancelled", revision: ask.revision + 1, resolved_at: this.now(), cancel_reason: normalized });
   }
 
-  /** Records only a successful UI delivery; the caller checks send acceptance before calling. */
-  answerAsk(id: number, revision: number, answer: KanbanUserAskAnswer): KanbanUserAsk {
+  /** Records the answer before native delivery. */
+  answerAsk(id: number, revision: number, answer: KanbanUserAskAnswer, routing?: NonNullable<StoredAsk["routing"]>): KanbanUserAsk {
     const ask = this.requireAsk(id);
     if (!askInteger(revision)) throw new KanbanAskValidation("invalid_ask", "revision must be a non-negative integer");
     const normalized = askAnswer(answer, ask.options);
@@ -358,7 +358,7 @@ export class KanbanStore {
     if (ask.answer?.request_id === normalized.request_id) return publicAsk(ask);
     if (ask.state !== "open" || ask.revision !== revision) throw new KanbanConflict("stale_ask", "The ask has changed");
     return this.recordAsk({ ...ask, state: "answered", revision: ask.revision + 1, answer: normalized,
-      ...(ask.route === "card" ? { routing: { phase: "pending", fallback_at: normalized.at + ask.fallback_ms! } } : {}) });
+      ...(ask.route === "card" ? { routing: { phase: "pending", fallback_at: normalized.at + ask.fallback_ms! } } : routing ? { routing } : {}) });
   }
 
   private queue: Promise<unknown> = Promise.resolve();
@@ -844,7 +844,7 @@ export async function handleKanbanRequest(request: Request, pathname: string, st
       if (payload instanceof Response) return payload;
       if (projectRoute[2] === "todos") return jsonResponse({ todo: store.createTodo(project, { text: payload["text"], card_id: payload["card_id"] }) }, 201);
       if (projectRoute[2] === "followups") return jsonResponse({ followup: store.createFollowup(project, { text: payload["text"], date: payload["date"], card_id: payload["card_id"] }) }, 201);
-      if (projectRoute[2] === "asks") return jsonResponse({ ask: store.createAsk(project, askInput(payload)) }, 201);
+      if (projectRoute[2] === "asks") return jsonResponse({ ask: store.createAsk(project, askInput(payload, true)) }, 201);
       return jsonResponse({ project, status: store.setStatus(project, statusPatch(payload)) });
     } catch (error) { return kanbanError(error); }
   }

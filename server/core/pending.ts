@@ -204,6 +204,11 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
   let nextRestRequestId = -2;
   const restBook = new PaneSendBook<Omit<PaneSendResponse, "duplicate">>();
   const restPanes = new Map<string, string>();
+  // A batched row crosses the write boundary for all of its answers together.
+  const restBeforeWrite = new WeakMap<PendingItem, Set<() => void>>();
+  const markRestWrite = (item: PendingItem): void => {
+    for (const fence of restBeforeWrite.get(item) ?? []) fence();
+  };
   const restQueuedAt = new WeakMap<PendingItem, number>();
   const restElapsed = now === Date.now ? () => performance.now() : now;
   const restEpochs = new Map<string, object>();
@@ -746,7 +751,7 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
       if (item && !item.inFlight && restElapsed() - (restQueuedAt.get(item) ?? restElapsed()) >= PANE_SEND_RETENTION_MS) pending.holdItem(item, REST_EXPIRED);
     }
   }
-  function serverAuthority(paneId: string, arrivedAt: number, item?: PendingItem, automatic = false) {
+  function serverAuthority(paneId: string, arrivedAt: number, item?: PendingItem, automatic = false, beforeWrite?: () => void) {
     const epoch = epochFor(paneId);
     let cols: number | undefined, written = false, handBack: (() => void) | undefined;
     const begin = (): void => { handBack ??= personTypedInto(paneId); };
@@ -760,7 +765,14 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
       },
       cols: () => cols,
       observed: (pane) => { cols = pane.grid?.cols; },
-      beforeWrite: () => { begin(); written = true; },
+      beforeWrite: () => {
+        if (!written) {
+          beforeWrite?.();
+          if (item) markRestWrite(item);
+        }
+        begin();
+        written = true;
+      },
     };
     /** the server authority as such (no deadline): no pane-wide hold and no other bridge's attach since it began */
     const current = (): boolean => running() && restEpochs.get(paneId) === epoch && !attachments.get(paneId)?.held;
@@ -788,7 +800,7 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
     void reconcileCodexDeliveries(item.paneId);
     return reply;
   }
-  async function sendPane(request: PaneSendRequest & { ask_answer?: true }): Promise<PaneSendResponse> {
+  async function sendPane(request: PaneSendRequest & { ask_answer?: true; beforeWrite?: () => void }): Promise<PaneSendResponse> {
     const delivery = request.delivery ?? "immediate";
     const framed = chatSubmit(request.text, delivery);
     const answer = request.ask_answer === true && delivery === "queue";
@@ -798,7 +810,7 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
       const paneId = request.pane_id;
       const base = { request_id: request.request_id, pane_id: paneId };
       let uncertain = false;
-      const guard = serverAuthority(paneId, arrivedAt);
+      const guard = serverAuthority(paneId, arrivedAt, undefined, false, request.beforeWrite);
       try {
         const initial = await currentIdentity(paneId);
         if (!initial.identity.session?.startsWith("acp:") && !agentRuns(initial.identity, initial.recognized)) throw new HerdrError(AGENT_NOT_READY.code, AGENT_NOT_READY.message);
@@ -840,6 +852,11 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
         if (!merged) {
           restPanes.set(item.message.id, paneId);
           restQueuedAt.set(item, restElapsed());
+        }
+        if (request.beforeWrite) {
+          let fences = restBeforeWrite.get(item);
+          if (!fences) restBeforeWrite.set(item, fences = new Set());
+          fences.add(request.beforeWrite);
         }
         if (answer) restBook.track(paneId, request.request_id, item.message.id);
         // a typed-now send put off by an await (Codex's server says a turn runs) may come back after a pane-wide hold
@@ -1310,7 +1327,9 @@ export function createPendingDelivery({ options, clients, attachments, sight, se
       if (item.owner === REST_OWNER && by === null) return await dispatchRestItem(item, automatic, arrivedAt, interruptWorkingCodex);
       if (by === null) throw new HerdrError("input_not_ready", "No connection has the pane attached to type the message");
       const lease = item.lease ?? pendingLease(by, item.paneId);
-      reply = await clientDispatchPendingText(by, item.paneId, item.message.text, lease, item.identity,
+      const authority = clientAuthority(by, item.paneId, lease);
+      if (item.owner === REST_OWNER) authority.beforeWrite = () => markRestWrite(item);
+      reply = await dispatchPendingText(authority, item.paneId, item.message.text, item.identity,
         automatic, arrivedAt, (working, restarting, readMark) => pending.committing(item, working, restarting, readMark), interruptWorkingCodex, item.message.request_id, item.message.agent_only === true, false,
         { withdrawn: () => withdrawn.has(item), waiting: (waits) => pending.sendingWaitsFor(item, waits ? "omp_starting" : undefined) }, item);
     } catch (error) {

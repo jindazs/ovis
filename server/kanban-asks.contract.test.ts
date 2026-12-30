@@ -7,8 +7,9 @@ import type { KanbanUserAsk } from "../shared/kanban.ts";
 import type { PaneSendRequest, PaneSendResponse, SessionSnapshot } from "../shared/protocol.ts";
 import { accountRouteAction, accountReadAllowed } from "./account/account-row-rights.ts";
 import { DISPATCH_READS, dispatchMutationRegistered } from "./dispatch-routes.ts";
-import { fallbackCardAnswers } from "./kanban-card-answers.ts";
+import { ANSWER_DELIVERY_GRACE_MS, fallbackCardAnswers } from "./kanban-card-answers.ts";
 import { handleKanbanRequest, KanbanStore, type KanbanDeps } from "./kanban.ts";
+import type { KanbanDeliveryOptions } from "./kanban-delivery.ts";
 import { PendingInputError } from "./pending-input.ts";
 
 // Only fake snapshots/sends and disposable state: no herdr session or real user data.
@@ -39,7 +40,7 @@ function fixture() {
   const config = (value: unknown) => writeFileSync(join(root, "projects.json"), JSON.stringify(value));
   config({ dispatch_config: join(root, ".dispatch", "config.json"), dispatcher: { pane_id: panes[0]!.pane_id }, projects: { "Project 日本語": { path: root } } });
   const deps = { sessionSnapshot: async () => snapshot, now: () => 123, git: mock(() => { throw new Error("asks must not read git"); }) } as unknown as KanbanDeps;
-  const send = mock<(request: PaneSendRequest) => Promise<PaneSendResponse>>(async (request) => ({ ok: true, request_id: request.request_id, pane_id: request.pane_id, state: "queued", duplicate: false }));
+  const send = mock<NonNullable<KanbanDeliveryOptions["sendPane"]>>(async (request) => ({ ok: true, request_id: request.request_id, pane_id: request.pane_id, state: "queued", duplicate: false }));
   const peek = mock<(paneId: string, requestId: string) => Promise<PaneSendResponse> | undefined>(() => undefined);
   const options = { stateDir: root, sendPane: send, peekPaneSend: peek };
   const request = async (path: string, method: string, body?: unknown, selected = store) => (await handleKanbanRequest(new Request(`http://localhost${path}`, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }), path, selected, deps, { timeout() {} }, options))!;
@@ -118,17 +119,17 @@ describe("project asks API with fake dependencies", () => {
     const result = await f.post(f.body);
     expect(result.status).toBe(200);
     const first = await result.json() as { send: PaneSendResponse };
-    expect(first).toMatchObject({ ask: { state: "answered", revision: 1, answer: { text: "Comment", option: "Yes", at: 123, source: "ui", request_id: "one" } } });
-    expect(f.send).toHaveBeenCalledWith({ pane_id: "fake:dispatcher", request_id: `kanban-ask:${f.ask.id}:one`, delivery: "queue", agent_only: true, ask_answer: true, text: `[Project 日本語] Q#${f.ask.id}: Yes — Comment [ask:${f.ask.id}]` });
+    expect(first).toMatchObject({ ask: { state: "answered", revision: 2, answer: { text: "Comment", option: "Yes", at: 123, source: "ui", request_id: "one" } } });
+    expect(f.send).toHaveBeenCalledWith({ pane_id: "fake:dispatcher", request_id: `kanban-ask:${f.ask.id}:one`, delivery: "queue", agent_only: true, ask_answer: true, beforeWrite: expect.any(Function), text: `[Project 日本語] Q#${f.ask.id}: Yes — Comment [ask:${f.ask.id}]` });
     Object.assign(f.options, { peekPaneSend: async (paneId: string, requestId: string) => {
       expect(paneId).toBe("fake:dispatcher"); expect(requestId).toBe(`kanban-ask:${f.ask.id}:one`);
       return { ...first.send, duplicate: true };
     } });
     f.deps.sessionSnapshot = async () => { throw new Error("replays must not discover the dispatcher"); };
-    expect(await (await f.post(f.body)).json()).toMatchObject({ duplicate: true, send: { duplicate: true }, ask: { revision: 1 } });
+    expect(await (await f.post(f.body)).json()).toMatchObject({ duplicate: true, send: { duplicate: true }, ask: { revision: 2 } });
     f.store.resolveAsk(f.ask.id);
-    expect(await (await f.post(f.body)).json()).toMatchObject({ duplicate: true, ask: { state: "resolved", revision: 2 } });
-    expect(await (await f.post(f.body, answerPath, new KanbanStore(f.root))).json()).toMatchObject({ duplicate: true, dispatcher_pane_id: null, ask: { state: "resolved" } });
+    expect(await (await f.post(f.body)).json()).toMatchObject({ duplicate: true, ask: { state: "resolved", revision: 3 } });
+    expect(await (await f.post(f.body, answerPath, new KanbanStore(f.root))).json()).toMatchObject({ duplicate: true, dispatcher_pane_id: "fake:dispatcher", ask: { state: "resolved" } });
     expect(f.send).toHaveBeenCalledTimes(1);
   });
 
@@ -152,11 +153,11 @@ describe("project asks API with fake dependencies", () => {
     await f.post(f.body);
     const answered = await f.post({ ...f.body, request_id: "different" });
     expect(answered.status).toBe(409);
-    expect(await answered.json()).toMatchObject({ error: { code: "stale_ask" }, ask: { state: "answered", revision: 1 } });
+    expect(await answered.json()).toMatchObject({ error: { code: "stale_ask" }, ask: { state: "answered", revision: 2 } });
     expect(f.send).toHaveBeenCalledTimes(1);
   });
 
-  it("rechecks state after dispatcher discovery and after send before recording", async () => {
+  it("rechecks state after discovery and keeps a concurrent dispatcher resolution", async () => {
     const f = fixture();
     const snapshot = await f.deps.sessionSnapshot();
     f.deps.sessionSnapshot = async () => { f.store.cancelAsk(f.ask.id); return snapshot; };
@@ -166,8 +167,8 @@ describe("project asks API with fake dependencies", () => {
     f.deps.sessionSnapshot = async () => snapshot;
     f.send.mockImplementation(async (request) => { f.store.resolveAsk(other.id); return { ok: true, state: "sent", duplicate: false, pane_id: request.pane_id, request_id: request.request_id }; });
     const raced = await f.post({ id: other.id, revision: 0, request_id: "race", text: "Comment" });
-    expect(raced.status).toBe(409);
-    expect(await raced.json()).toMatchObject({ error: { code: "stale_ask" }, ask: { state: "resolved", answer: null } });
+    expect(raced.status).toBe(200);
+    expect(await raced.json()).toMatchObject({ ask: { state: "resolved", answer: { text: "Comment" } } });
   });
 
   it("shares concurrent identical answers and rejects another request while in flight", async () => {
@@ -184,20 +185,42 @@ describe("project asks API with fake dependencies", () => {
     expect(f.send).toHaveBeenCalledTimes(1);
   });
 
-  it.each(["refused", "uncertain"] as const)("leaves %s sends open and records no answer", async (state) => {
+  it.each(["refused", "uncertain"] as const)("keeps a durable answer and reports a %s native send", async (state) => {
     const f = fixture();
     f.send.mockImplementation(async (request) => ({ ok: false, state, duplicate: false, pane_id: request.pane_id, request_id: request.request_id }));
-    expect(await (await f.post(f.body)).json()).toMatchObject({ ask: { state: "open", revision: 0, answer: null }, send: { state } });
-    expect(f.send).toHaveBeenCalledTimes(1);
-    expect(new KanbanStore(f.root).getAsk(f.ask.id)).toEqual(f.ask);
+    expect(await (await f.post(f.body)).json()).toMatchObject({ ask: { state: "answered" }, send: { state: "queued" } });
+    const restarted = new KanbanStore(f.root);
+    expect(restarted.getAsk(f.ask.id)).toMatchObject({ answer: { text: "Comment" }, routing: { phase: state === "refused" ? "pending" : "fallback_started" } });
+    await fallbackCardAnswers(restarted, f.deps, f.options);
+    expect(f.send).toHaveBeenCalledTimes(state === "refused" ? 2 : 1);
   });
 
-  it.each([["request_id_conflict", 409], ["pending_limit", 503]] as const)("maps %s send errors", async (error, status) => {
+  it("retries after queue capacity is exhausted", async () => {
     const f = fixture();
-    f.send.mockRejectedValue(new PendingInputError(error, "fixture"));
-    expect((await f.post(f.body)).status).toBe(status);
-    expect(f.store.getAsk(f.ask.id)).toEqual(f.ask);
-    expect(f.send).toHaveBeenCalledTimes(1);
+    f.send.mockRejectedValueOnce(new PendingInputError("pending_limit", "fixture"));
+    expect(await (await f.post(f.body)).json()).toMatchObject({ ask: { state: "answered", routing: { phase: "pending" } } });
+    await fallbackCardAnswers(new KanbanStore(f.root), f.deps, f.options);
+    expect(f.send).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([false, true])("recovers a queued dispatcher answer after restart, write started=%s", async (writeStarted) => {
+    const f = fixture();
+    f.send.mockImplementationOnce(async ({ request_id, pane_id, beforeWrite }) => {
+      if (writeStarted) beforeWrite?.();
+      return { ok: true, state: "queued", request_id, pane_id, duplicate: false };
+    });
+    const { ref, attachment } = await f.attach(f.ask.id, "restart.pdf");
+    await f.post({ ...f.body, attachment_refs: [ref] });
+    const restarted = new KanbanStore(f.root);
+    expect(restarted.getAsk(f.ask.id)).toMatchObject({ routing: { pane_id: "fake:dispatcher", write_started: writeStarted } });
+    if (writeStarted) f.deps.now = () => 123 + ANSWER_DELIVERY_GRACE_MS;
+    await fallbackCardAnswers(restarted, f.deps, f.options);
+    expect(f.send).toHaveBeenCalledTimes(writeStarted ? 1 : 2);
+    if (!writeStarted) expect(f.send.mock.calls[1]![0]).toMatchObject({
+      pane_id: "fake:dispatcher", text: `[${f.ask.project}] Q#${f.ask.id}: Yes — Comment [ask:${f.ask.id}]\n@${attachment.path}`,
+    });
+    const status = await (await f.request(readPath, "GET", undefined, restarted)).json();
+    expect(status.project_status[f.ask.project].flags).toContain("answered_unhandled");
   });
 
   it("requires a choice for ambiguous dispatchers and rejects missing, none and mismatched dispatchers", async () => {
@@ -410,6 +433,7 @@ describe("card answer routing", () => {
     await Promise.all([fallbackCardAnswers(f.store, f.deps, f.options), fallbackCardAnswers(f.store, f.deps, f.options)]);
     expect(f.send).toHaveBeenCalledTimes(1);
     expect(f.send.mock.calls[0]![0]).toMatchObject({ pane_id: "fake:dispatcher", delivery: "queue", agent_only: true, ask_answer: true, text: `[Project 日本語] Q#${id}: Proceed [ask:${id}]` });
+    f.peek.mockImplementation(async (pane_id, request_id) => ({ ok: true, pane_id, request_id, state: "queued", duplicate: true }));
     const restarted = new KanbanStore(f.root);
     await fallbackCardAnswers(restarted, f.deps, f.options);
     expect(f.send).toHaveBeenCalledTimes(1);
@@ -456,6 +480,7 @@ describe("card answer routing", () => {
     const path = routingPath("fallback-retry");
     expect(await code(await f.post({ ...retry, not_sent: true }, path))).toBe("fallback_busy");
     expect(f.peek).not.toHaveBeenCalled();
+    f.send.mock.calls[0]![0].beforeWrite?.();
     finish({ ok: true, state: "queued", request_id: request.request_id, pane_id: request.pane_id, duplicate: false });
     await sweep;
 
@@ -512,12 +537,31 @@ describe("card answer routing", () => {
     expect(f.send).toHaveBeenCalledTimes(2);
   });
 
-  it("routes legacy card-linked asks to the dispatcher and rejects route card without a card id", async () => {
+  it("defaults card-linked asks to the lead and falls back after a stale start across restart", async () => {
     const f = fixture();
     expect((await f.post({ kind: "question", text: "Which?", route: "card" }, createPath)).status).toBe(400);
-    const ask = f.store.createAsk("Project 日本語", { kind: "question", text: "Which?", card_id: "T54" });
-    expect((await f.post({ id: ask.id, revision: 0, request_id: "legacy", text: "Proceed" })).status).toBe(200);
+    const ask = f.store.createAsk(f.ask.project, { kind: "question", text: "Which?", card_id: "T54" });
+    const { ref, attachment } = await f.attach(ask.id, "lead.pdf");
+    expect((await f.post({ id: ask.id, revision: 0, request_id: "card", text: "Proceed", attachment_refs: [ref] })).status).toBe(200);
+    const { token } = await (await f.post({ id: ask.id, accepts_delivery_text: true }, routingPath("claim"))).json();
+    const lead = { id: ask.id, token, pane_id: "lead:p1" };
+    const text = `[${ask.project}] Q#${ask.id}: Proceed [ask:${ask.id}]\n@${attachment.path}`;
+    expect(await (await f.post(lead, routingPath("start"))).json()).toMatchObject({ delivery_text: text });
+    const restarted = new KanbanStore(f.root);
+    f.deps.now = () => 123 + ANSWER_DELIVERY_GRACE_MS - 1;
+    await fallbackCardAnswers(restarted, f.deps, f.options);
+    expect(f.send).not.toHaveBeenCalled();
+    f.deps.now = () => 123 + ANSWER_DELIVERY_GRACE_MS;
+    f.send.mockImplementationOnce(async ({ request_id, pane_id }) => ({ ok: true, state: "sent", request_id, pane_id, duplicate: false }));
+    await fallbackCardAnswers(restarted, f.deps, f.options);
+    expect(f.send.mock.calls[0]![0]).toMatchObject({
+      pane_id: "fake:dispatcher", text: `Delivery to lead lead:p1 could not be confirmed. Please review this answer.\n\n${text}`,
+    });
+    const secondRestart = new KanbanStore(f.root);
+    await fallbackCardAnswers(secondRestart, f.deps, f.options);
     expect(f.send).toHaveBeenCalledTimes(1);
-    expect(await (await f.request(routingPath("pending"), "GET")).json()).toEqual({ asks: [] });
+    const status = await (await f.request(readPath, "GET", undefined, secondRestart)).text();
+    expect(status).not.toContain("lead_lease_hash");
+    expect(await (await f.post(lead, routingPath("delivered"), secondRestart)).json()).toMatchObject({ ask: { state: "resolved", routing: { phase: "delivered" } } });
   });
 });

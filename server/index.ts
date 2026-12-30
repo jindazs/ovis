@@ -732,7 +732,7 @@ export function createServer(
   // stopped at its usage limit is resumed or handed over (server/kanban-continue.ts); the prompts to agents
   // just started wait for them outside the board's queue
   const kanbanTimer = setInterval(() => {
-    void fallbackCardAnswers(kanban, kanbanBoard, { stateDir, sendPane: core.sendPane }).catch((error) => console.warn("kanban: dispatcher fallback failed:", error));
+    void fallbackCardAnswers(kanban, kanbanBoard, { stateDir, sendPane: core.sendPane, peekPaneSend: core.peekPaneSend }).catch((error) => console.warn("kanban: dispatcher fallback failed:", error));
     void kanban.exclusive(async () => {
       await sweepCards(kanban, kanbanBoard);
       await continueCards(kanban, kanbanBoard);

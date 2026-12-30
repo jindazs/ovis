@@ -1,5 +1,5 @@
 import { MAX_FILES_PER_MESSAGE } from "../shared/attachments.ts";
-import { askMessage, MAX_ASK_OPTION_CHARS, type KanbanUserAsk } from "../shared/kanban.ts";
+import { MAX_ASK_OPTION_CHARS, type KanbanUserAsk } from "../shared/kanban.ts";
 import { readAskAttachment, uploadFileAttachment } from "./file-attachments.ts";
 import { readProjectConfig } from "./kanban-projects.ts";
 import { askInteger, askText, KanbanAskValidation } from "./kanban-asks.ts";
@@ -7,8 +7,8 @@ import { dashboardContext } from "./kanban-dashboard.ts";
 import { acceptedKanbanSend, deliveryIdentity, dispatcherDelivery, dispatcherInput, kanbanDeliveryError, kanbanFlight, type KanbanDeliveryOptions } from "./kanban-delivery.ts";
 import { badRequest, conflictResponse, jsonResponse } from "./http.ts";
 import type { KanbanDeps, KanbanStore } from "./kanban.ts";
+import { fallbackRequestId, sendDispatcherAnswer } from "./kanban-card-answers.ts";
 
-const answerPanes = new WeakMap<KanbanStore, Map<number, { requestId: string; paneId: string }>>();
 const missing = () => jsonResponse({ error: { code: "ask_not_found", message: "no ask with that id" } }, 404);
 const stale = (ask: KanbanUserAsk) => jsonResponse({ error: { code: "stale_ask", message: "The ask has changed" }, ask }, 409);
 
@@ -48,11 +48,12 @@ export async function kanbanAskAnswer(payload: Record<string, unknown>, store: K
     return kanbanFlight(store, `ask:${id}`, identity.request_id, { code: "ask_in_flight", message: "An answer for this ask is in flight" }, async () => {
       let ask = store.getAsk(id);
       if (!ask) return missing();
-      const requestId = `kanban-ask:${id}:${identity.request_id}`;
       if (ask.answer?.request_id === identity.request_id) {
         if (ask.route === "card") return jsonResponse({ ask, duplicate: true, dispatcher_pane_id: null });
-        const receipt = answerPanes.get(store)?.get(id);
-        const paneId = (receipt?.requestId === identity.request_id ? receipt.paneId : undefined) ?? (payload["dispatcher_pane_id"] as string | undefined) ?? null;
+        const routing = ask.routing;
+        const attempt = routing && "attempt_id" in routing ? routing : undefined;
+        const paneId = attempt?.pane_id ?? (payload["dispatcher_pane_id"] as string | undefined) ?? null;
+        const requestId = fallbackRequestId(id, attempt?.attempt_id ?? identity.request_id);
         let send;
         try { send = paneId ? await options.peekPaneSend?.(paneId, requestId) : undefined; } catch { /* a durable answer outlives its volatile receipt */ }
         return jsonResponse({ ask, duplicate: true, dispatcher_pane_id: paneId, ...(send ? { send } : {}) });
@@ -77,18 +78,18 @@ export async function kanbanAskAnswer(payload: Record<string, unknown>, store: K
       ask = store.getAsk(id);
       if (!ask) return missing();
       if (ask.state !== "open" || ask.revision !== revision) return stale(ask);
-      const send = await sendPane({ pane_id: paneId, request_id: requestId, text: askMessage(ask, option, text, attachments), delivery: "queue", agent_only: true, ask_answer: true });
+      const at = deps.now();
+      const started = store.answerAsk(id, revision, { ...answer, at }, { phase: "fallback_started",
+        pane_id: paneId, attempt_id: identity.request_id, fallback_at: at, write_started: false });
+      const send = await sendDispatcherAnswer(store, started, sendPane);
       ask = store.getAsk(id);
       if (!ask) return missing();
-      if (ask.state !== "open" || ask.revision !== revision) return stale(ask);
-      if (acceptedKanbanSend(send)) {
-        ask = store.answerAsk(id, revision, { ...answer, at: deps.now() });
-        let receipts = answerPanes.get(store);
-        if (!receipts) { receipts = new Map(); answerPanes.set(store, receipts); }
-        for (const key of receipts.keys()) if (!store.getAsk(key)) receipts.delete(key);
-        receipts.set(id, { requestId: identity.request_id, paneId });
-      }
-      return jsonResponse({ ask, send, dispatcher_pane_id: paneId });
+      // Older clients recognize acceptance through send.state. This answer is in the durable
+      // Kanban queue even when the native attempt could not be accepted.
+      const receipt = send && acceptedKanbanSend(send) ? send : {
+        ok: true, state: "queued", request_id: fallbackRequestId(id, identity.request_id), pane_id: paneId, duplicate: false,
+      };
+      return jsonResponse({ ask, send: receipt, dispatcher_pane_id: paneId });
     });
   } catch (error) { return kanbanDeliveryError(error); }
 }

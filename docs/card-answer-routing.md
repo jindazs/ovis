@@ -1,6 +1,6 @@
 # Card answer routing
 
-Create an ask with `POST /api/kanban/projects/{project}/asks`. Alongside the usual ask fields, send `"route": "card"` and a non-empty `card_id`. An optional integer `fallback_ms` sets the delay from answering. It defaults to 120000 ms and accepts 0 through 86400000. An ask without `route` uses dispatcher delivery when answered, including an ask with a `card_id`.
+Create an ask with `POST /api/kanban/projects/{project}/asks`. New asks with a non-empty `card_id` use the card route. Callers may also specify `"route": "card"` explicitly. An optional integer `fallback_ms` sets the delay from answering. It defaults to 120000 ms and accepts 0 through 86400000. Asks without a card go to the dispatcher. Previously stored asks retain their original route.
 
 `POST /api/kanban/asks/answer` accepts its usual `id`, `revision`, `request_id`, and answer fields. For a card route it returns `{ ask, dispatcher_pane_id: null }` after durably recording an `answered` ask with `routing.phase: "pending"`. A retry with the same request ID returns the current ask and `duplicate: true`.
 
@@ -25,12 +25,16 @@ The watcher must durably retain the token, target pane and one stable send ID be
 
 Ovis checks eligibility every 30 seconds. Once the deadline passes, it waits out any still-active claim and sends when a dispatcher is available. The response is routed through normal guarded native queue delivery with the original `[ask:<id>]` marker. The dispatcher can resolve it through the existing `POST /api/kanban/asks/resolve` with `{ id }`.
 
-Ovis saves `fallback_started` before attempting to queue the answer. An immediate, definite refusal returns it to `pending`. An accepted send becomes `fallback_accepted`, which can mean queued or held. Both fallback phases retain the answer, dispatcher pane and `attempt_id` in project status. They exclude lead delivery and survive a bridge restart even when the native queue and receipts are gone.
+Dispatcher delivery, including an answer with no card, saves the answer and `fallback_started` before submitting to the native queue. An immediate, definite refusal makes it eligible for another attempt. The answer endpoint can return a queued receipt for this durable Kanban queue while the native queue is unavailable. An accepted native send becomes `fallback_accepted`. Both fallback phases retain the answer, dispatcher pane and `attempt_id` in project status.
+
+Ovis marks each attempt before the native queue writes any input and checks native receipts on each sweep. A missing receipt with `write_started: false` identifies an unwritten attempt that can be retried after restart. A positive native send receipt is saved as `sent: true`. An attempt with a possible write and an inconclusive receipt remains visible under Home’s answered items and is logged after five minutes. These logs include the ask ID, pane, attempt ID when available, and failure code.
+
+If a lead remains in `started` at both the fallback deadline and five minutes after the answer, Ovis forwards the answer and its attachments to the dispatcher with a note that delivery to the lead could not be confirmed. The lead is never sent a second copy by this sweep. The original lead may still report a late confirmed delivery using its existing token and pane.
 
 Reconcile a fallback as follows.
 
 - If the dispatcher received the marker, or the native receipt confirms the send, resolve through `POST /api/kanban/asks/resolve` with `{ id }`. This works from either fallback phase, including if the dispatcher sees the marker before the sweep records acceptance.
-- To retry, use `POST /api/kanban/asks/fallback-retry` with `{ id, attempt_id }`. This route looks up the original send ID `kanban-ask:<id>:<attempt_id>` on the recorded pane. A definitive refusal or withdrawal allows retry. A live queue row, including a held or uncertain row, or an active send returns `fallback_busy`. A confirmed send returns `fallback_sent` and can be resolved as above. The attempt ID must still match. A successful call returns `{ ask }` in `pending` with a deadline at or before the current time. The next 30-second sweep can book a new dispatcher attempt when available.
+- To retry an attempt that the sweep could not reconcile, use `POST /api/kanban/asks/fallback-retry` with `{ id, attempt_id }`. This route looks up the original send ID `kanban-ask:<id>:<attempt_id>` on the recorded pane. A definitive refusal or withdrawal allows retry. A live queue row, including a held or uncertain row, or an active send returns `fallback_busy`. A confirmed send returns `fallback_sent` and can be resolved as above. The attempt ID must still match. A successful call returns `{ ask }` in `pending` with a deadline at or before the current time. The next 30-second sweep can book a new dispatcher attempt when available.
 - A missing or inconclusive receipt returns `fallback_unconfirmed`. If an operator can independently establish that the earlier attempt neither wrote input nor has any remaining queued or in-flight copy, include `not_sent: true` on the same retry request. A restart, a missing transcript entry or dismissal of uncertain input alone does not establish that. When the evidence is inconclusive, leave the durable fence in place.
 
 ## Queue batching

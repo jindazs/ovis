@@ -70,7 +70,10 @@ describe("native pane sends with fake pane input", () => {
   it("batches three ask answers, retaining individual receipts through delivery", async () => {
     const f = fixture("working");
     const answer = (id: number) => appendFileMentions(`Q#${id}: Yes [ask:${id}]`, [{ path: `/fixture/.ovis/attach-report-${id}.pdf` }]);
-    const send = (id: number) => f.core.sendPane({ pane_id: f.pane.pane_id, request_id: "answer-" + id, text: answer(id), ask_answer: true, delivery: "queue" });
+    const started: number[] = [];
+    const send = (id: number) => f.core.sendPane({ pane_id: f.pane.pane_id, request_id: "answer-" + id, text: answer(id), ask_answer: true, delivery: "queue",
+      beforeWrite: () => { if (!started.includes(id)) started.push(id); },
+    });
     const first = await send(1);
     const second = await send(2);
     expect(second.pending).toMatchObject({ answer_count: 2, id: first.pending_id! });
@@ -79,6 +82,8 @@ describe("native pane sends with fake pane input", () => {
     expect(f.core.listPending(f.pane.pane_id)).toEqual([expect.objectContaining({ text, answer_count: 3 })]);
     expect(third.pending_id).toBe(first.pending_id);
     expect(await send(2)).toMatchObject({ duplicate: true, request_id: "answer-2", pending: { text } });
+    expect(started).toEqual([]);
+    f.afterPaste(() => expect(started).toEqual([1, 2, 3]));
     f.turn("done");
     await f.settle();
     expect(f.input).toEqual([`\x1b[200~${text} \x1b[201~`]);
@@ -209,8 +214,12 @@ describe("native pane sends with fake pane input", () => {
     expect(f.input).toHaveLength(1); expect(f.keys).toEqual(["Enter"]);
   });
   it("lets an attached Web connection send a native row using its own lease", async () => {
-    const f = fixture(); const held = await f.send("web", "hold");
-    await f.core.pendingFrames["pending-action"](f.client, { type: "pending-action", id: 20, pane_id: f.pane.pane_id, pending_id: held.body.pending_id!, action: "steer" });
+    const f = fixture("working");
+    const beforeWrite = mock(() => {});
+    const queued = await f.core.sendPane({ pane_id: f.pane.pane_id, request_id: "web", text: "hello", delivery: "queue", ask_answer: true, beforeWrite });
+    expect(beforeWrite).not.toHaveBeenCalled();
+    f.afterPaste(() => expect(beforeWrite).toHaveBeenCalled());
+    await f.core.pendingFrames["pending-action"](f.client, { type: "pending-action", id: 20, pane_id: f.pane.pane_id, pending_id: queued.pending_id!, action: "steer" });
     expect(f.frames.at(-1)).toMatchObject({ type: "pending-result", ok: true }); expect(f.keys).toEqual(["Enter"]);
   });
   it("allows native discard of a first message without adopting its automatic authority", async () => {
