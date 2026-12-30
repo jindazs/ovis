@@ -49,7 +49,7 @@ describe("Home project cards and answers", () => {
     expect(label.nextElementSibling!.className).toBe("home-ask-details");
     expect(label.parentElement!.nextElementSibling!.className).toBe("home-ask-question");
     expect(page.one("textarea").getAttribute("rows")).toBe("2");
-    expect([...page.one(".home-ask-submit-actions").querySelectorAll("button")].map((item) => item.textContent)).toEqual(["Send", "Discuss"]);
+    expect([...page.one(".home-ask-submit-actions").querySelectorAll("button")].map((item) => item.getAttribute("aria-label") ?? item.textContent)).toEqual(["Attach files", "Send", "Discuss"]);
     const toggle = page.one<HTMLButtonElement>('[data-ask-id="2"] button.home-ask-heading');
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
     expect(toggle.querySelector("svg.lucide-chevron-right")).not.toBeNull();
@@ -140,7 +140,7 @@ describe("Home project cards and answers", () => {
     const original = send.mock.calls[0]![0];
     expect(page.one<HTMLTextAreaElement>("textarea").value).toBe("Keep draft");
     expect(page.one('[role="alert"]').textContent).toContain("Your draft is kept");
-    expect([...page.one(".home-ask-submit-actions").querySelectorAll("button")].map((item) => item.textContent)).toEqual(["Send", "Discuss", "Retry"]);
+    expect([...page.one(".home-ask-submit-actions").querySelectorAll("button")].map((item) => item.getAttribute("aria-label") ?? item.textContent)).toEqual(["Attach files", "Send", "Discuss", "Retry"]);
     await page.render(view()); expect(send).toHaveBeenCalledTimes(1);
     await click("Retry"); expect(send.mock.calls[1]![0]).toEqual(original);
   });
@@ -261,6 +261,28 @@ describe("Home project cards and answers", () => {
     await act(async () => { sheet.querySelector<HTMLButtonElement>(".modal-header .icon-button")!.click(); });
     expect(document.querySelector("dialog.home-ask-detail")).toBeNull();
   });
+  it("attaches a file to an ask option and shows the saved file in its detail sheet", async () => {
+    const item = ask(1, "question", { options: ["Approve the draft"] });
+    const asset = { name: "draft.txt", size: 12, path: "/fixture/.ovis/attach-draft.txt" };
+    const upload = spyOn(api, "uploadAskAttachment").mockResolvedValue("draft-ref");
+    const send = spyOn(api, "answerKanbanAsk").mockResolvedValue(delivered({
+      ...item, answer: { option: item.options[0]!, text: "", at: 1, source: "ui", request_id: "fixture", attachments: [asset] },
+    }));
+    const { page } = await mount(dashboard([project("Alpha", [item])]));
+    await act(async () => { page.one<HTMLButtonElement>(".home-ask-details").click(); });
+    const sheet = document.querySelector<HTMLDialogElement>("dialog.home-ask-detail")!;
+    const input = sheet.querySelector<HTMLInputElement>('input[type="file"]')!;
+    const file = new File(["test content"], asset.name, { type: "text/plain" });
+    Object.defineProperty(input, "files", { configurable: true, value: [file] });
+    await act(async () => { input.dispatchEvent(new page.window.Event("change", { bubbles: true }) as unknown as Event); });
+    expect(sheet.querySelector(".home-file-label")?.textContent).toBe("draft.txt12 B");
+    expect(upload).not.toHaveBeenCalled();
+    await act(async () => { button("Approve the draft", sheet).click(); });
+    expect(upload).toHaveBeenCalledWith(1, file);
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ option: "Approve the draft", attachment_refs: ["draft-ref"] }));
+    expect(sheet.querySelector(".home-answer-files")?.textContent).toContain(asset.path);
+  });
+
   it("opens an ask without detail in the same sheet", async () => {
     const { page } = await mount(dashboard([project("Alpha", [ask(1, "approval")])]));
     await act(async () => { page.one<HTMLButtonElement>(".home-ask-details").click(); });

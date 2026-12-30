@@ -1,3 +1,4 @@
+import { uploadFileAttachment } from "./file-attachments.ts";
 /** The dispatcher in index.ts runs the access gate first. */
 import { homeApprovalRequest } from "../shared/home-approval.ts";
 import { approvalMessage } from "../shared/approval-messages.ts";
@@ -659,6 +660,15 @@ export async function handlePaneRequest(request: Request, url: URL, pathname: st
     } catch (error) {
       return errorResponse(error);
     }
+  }
+
+  if (pathname === "/api/pane/attachment") {
+    setRequestRoute(pathname);
+    if (request.method !== "POST") return badRequest("method_not_allowed", "use POST");
+    const paneId = url.searchParams.get("pane_id");
+    if (!paneId?.trim()) return badRequest("missing_pane_id", "pane_id is required");
+    try { return await uploadFileAttachment(request, async () => (await paneGet(paneId)).cwd); }
+    catch (error) { return errorResponse(error); }
   }
 
   if (pathname === "/api/pane/image/delete") {

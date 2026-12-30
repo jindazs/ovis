@@ -1,3 +1,4 @@
+import { fileAttachmentLimit } from "./file-attachments.ts";
 import { AskAlerts } from "./apns/ask-alerts.ts";
 import { CardAlerts } from "./apns/card-alerts.ts";
 import { ChatAlerts } from "./apns/chat-alerts.ts";
@@ -174,7 +175,7 @@ const SHUTDOWN_DRAIN_MS = 4_000;
  * MAX_ATTACHMENT_BYTES before it uploads (src/lib/api.ts), so only a non-browser client that sends
  * more than this can still see Bun's own empty 413.
  */
-const BUN_BODY_CEILING = 64 * 1024 * 1024;
+const BUN_BODY_CEILING = Math.max(64 * 1024 * 1024, fileAttachmentLimit() + 1);
 
 export function herdrCoreInstaller(): HcInstaller {
   return {

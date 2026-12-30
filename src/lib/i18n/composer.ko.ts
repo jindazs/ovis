@@ -65,6 +65,7 @@ export const COMPOSER_KO: Record<string, string> = {
   "Close suggestions": "추천 목록 닫기",
   "Built in": "기본",
   "User": "사용자",
+  "Only the first {count} of {total} files were taken.": "파일 {total}개 중 앞의 {count}개만 가져왔습니다.",
   "Attached files": "첨부한 파일",
   "No room": "공간 없음",
   "Attached": "첨부됨",

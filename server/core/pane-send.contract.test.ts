@@ -1,3 +1,4 @@
+import { appendFileMentions } from "../../shared/attachments.ts";
 import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -68,22 +69,23 @@ function fixture(status: "idle" | "working" = "idle") {
 describe("native pane sends with fake pane input", () => {
   it("batches three ask answers, retaining individual receipts through delivery", async () => {
     const f = fixture("working");
-    const send = (id: number) => f.core.sendPane({ pane_id: f.pane.pane_id, request_id: "answer-" + id, text: `Q#${id}: Yes [ask:${id}]`, ask_answer: true, delivery: "queue" });
+    const answer = (id: number) => appendFileMentions(`Q#${id}: Yes [ask:${id}]`, [{ path: `/fixture/.ovis/attach-report-${id}.pdf` }]);
+    const send = (id: number) => f.core.sendPane({ pane_id: f.pane.pane_id, request_id: "answer-" + id, text: answer(id), ask_answer: true, delivery: "queue" });
     const first = await send(1);
     const second = await send(2);
     expect(second.pending).toMatchObject({ answer_count: 2, id: first.pending_id! });
     const third = await send(3);
-    const text = "Q#1: Yes [ask:1]\nQ#2: Yes [ask:2]\nQ#3: Yes [ask:3]";
+    const text = "Q#1: Yes [ask:1]\n@/fixture/.ovis/attach-report-1.pdf\nQ#2: Yes [ask:2]\n@/fixture/.ovis/attach-report-2.pdf\nQ#3: Yes [ask:3]\n@/fixture/.ovis/attach-report-3.pdf";
     expect(f.core.listPending(f.pane.pane_id)).toEqual([expect.objectContaining({ text, answer_count: 3 })]);
     expect(third.pending_id).toBe(first.pending_id);
     expect(await send(2)).toMatchObject({ duplicate: true, request_id: "answer-2", pending: { text } });
     f.turn("done");
     await f.settle();
-    expect(f.input).toEqual([`\x1b[200~${text}\x1b[201~`]);
+    expect(f.input).toEqual([`\x1b[200~${text} \x1b[201~`]);
     for (const id of [1, 2, 3]) {
       expect(await send(id)).toMatchObject({ duplicate: true, state: "sent", request_id: "answer-" + id, pending_id: first.pending_id! });
     }
-    expect(f.input).toEqual([`\x1b[200~${text}\x1b[201~`]);
+    expect(f.input).toEqual([`\x1b[200~${text} \x1b[201~`]);
   });
 
   it("isolates ordinary messages and a claimed answer even after a retry", async () => {

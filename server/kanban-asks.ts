@@ -1,3 +1,5 @@
+import { isAbsolute } from "node:path";
+import { MAX_FILES_PER_MESSAGE, type FileAttachment } from "../shared/attachments.ts";
 import { MAX_ASK_DETAIL_CHARS, MAX_ASK_OPTION_DETAIL_CHARS, MAX_ASK_OPTION_CHARS, MAX_ASK_OPTIONS, MAX_ASK_TEXT_CHARS, MAX_CLOSED_PROJECT_ASKS, MAX_OPEN_PROJECT_ASKS, MAX_PROJECT_STATUS_CHARS, type AskRouting, type KanbanProjectStatus, type KanbanUserAsk, type KanbanUserAskAnswer } from "../shared/kanban.ts";
 import { loadTasks } from "./kanban-tasks.ts";
 import { isJsonObject } from "./http.ts";
@@ -74,6 +76,18 @@ export function askInput(value: unknown): Required<Omit<CreateAskInput, keyof As
   return { ...(route === "card" ? { route, fallback_ms: typeof fallback === "number" ? fallback : 120_000 } : {}), kind: value["kind"] as KanbanUserAsk["kind"], text: askText(value["text"]), options: normalized, ...askDetails(value, normalized), card_id: typeof card === "string" ? card.trim() : null, blocking: value["blocking"] === true };
 }
 
+function storedAttachments(value: unknown): FileAttachment[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > MAX_FILES_PER_MESSAGE) return invalid("invalid answer attachments");
+  return value.map((file) => {
+    if (!isJsonObject(file)) return invalid("invalid attachment");
+    const { name, size, path } = file;
+    if (typeof name !== "string" || !name || !singleLine(name) || !askInteger(size)
+      || typeof path !== "string" || !isAbsolute(path) || !singleLine(path)) return invalid("invalid attachment");
+    return { name, size, path };
+  });
+}
+
 export function askAnswer(value: unknown, options: string[]): KanbanUserAskAnswer {
   if (!isJsonObject(value) || !timestamp(value["at"]) || !["ui", "kd"].includes(value["source"] as string)) return invalid("invalid answer");
   const option = value["option"];
@@ -81,8 +95,9 @@ export function askAnswer(value: unknown, options: string[]): KanbanUserAskAnswe
   const text = value["text"] === "" ? "" : askText(value["text"], "answer text");
   const request = value["request_id"];
   if (request !== null && (typeof request !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(request))) return invalid("invalid answer request_id");
-  if ((value["source"] === "ui" && (!request || (!option && !text))) || (value["source"] === "kd" && request !== null)) return invalid("invalid answer source or content");
-  return { text, option: option as string | null, at: value["at"], request_id: request as string | null, source: value["source"] as "ui" | "kd" };
+  const attachments = storedAttachments(value["attachments"]);
+  if ((value["source"] === "ui" && (!request || (!option && !text && !attachments.length))) || (value["source"] === "kd" && request !== null)) return invalid("invalid answer source or content");
+  return { text, option: option as string | null, ...(attachments.length ? { attachments } : {}), at: value["at"], request_id: request as string | null, source: value["source"] as "ui" | "kd" };
 }
 
 type LeasedRouting = Extract<AskRouting, { phase: "claimed" | "started" | "delivered" }>;

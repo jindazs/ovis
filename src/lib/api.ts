@@ -116,7 +116,7 @@ import { readInstalledNotes, readUpdateNotes, type HerdrUpdateStatus, type Insta
 import type { AlertPrefs } from "../../shared/notify-policy.ts";
 import type { TelemetryChange, TelemetryStatus } from "../../shared/telemetry.ts";
 import type { VoiceConfigUpdate, VoiceStatus } from "../../shared/voice.ts";
-import { MAX_ATTACHMENT_BYTES } from "../../shared/attachments.ts";
+import { MAX_ATTACHMENT_BYTES, type FileAttachment } from "../../shared/attachments.ts";
 import { uploadableImage } from "./composerImageMime.ts";
 import { t } from "./i18n.ts";
 import { chatReadDeadlineMs, withChatReadDeadline } from "./chatReadDeadline.ts";
@@ -1020,8 +1020,8 @@ export class AttachmentTooLargeError extends Error {
   readonly fileName: string;
   readonly size: number;
 
-  constructor(fileName: string, size: number) {
-    super(t("Too large to attach: {name} ({size}). A file can be up to {limit}.", { name: fileName, size: megabytes(size), limit: megabytes(MAX_ATTACHMENT_BYTES) }));
+  constructor(fileName: string, size: number, limit: number | null = MAX_ATTACHMENT_BYTES) {
+    super(limit === null ? t("File is too large to upload.") : t("Too large to attach: {name} ({size}). A file can be up to {limit}.", { name: fileName, size: megabytes(size), limit: megabytes(limit) }));
     this.name = "AttachmentTooLargeError";
     this.fileName = fileName;
     this.size = size;
@@ -1044,6 +1044,35 @@ export async function uploadPaneImage(paneId: string, file: Blob, machineId = "l
   });
   if (!response.ok) throw await errorFrom(machinePath(machineId, "pane/image"), response);
   return ((await response.json()) as { path: string }).path;
+}
+
+async function uploadAttachment<T>(url: string, file: File): Promise<T> {
+  const response = await apiFetch(url, {
+    method: "POST",
+    headers: {
+      "content-type": "application/octet-stream",
+      "x-herdr-machine": "1",
+      "x-ovis-filename": encodeURIComponent(file.name),
+    },
+    body: file,
+  });
+  if (response.status === 413) {
+    const body = await response.clone().json().catch(() => null) as { error?: { max_bytes?: number } } | null;
+    const limit = body?.error?.max_bytes;
+    throw new AttachmentTooLargeError(file.name, file.size, typeof limit === "number" ? limit : null);
+  }
+  if (!response.ok) throw await errorFrom(url, response);
+  return await response.json() as T;
+}
+
+export async function uploadPaneAttachment(paneId: string, file: File): Promise<FileAttachment> {
+  const result = await uploadAttachment<{ attachment: FileAttachment }>(`/api/pane/attachment?pane_id=${encodeURIComponent(paneId)}`, file);
+  return result.attachment;
+}
+
+export async function uploadAskAttachment(askId: number, file: File): Promise<string> {
+  const result = await uploadAttachment<{ ref: string }>(`/api/kanban/asks/attachment?id=${askId}`, file);
+  return result.ref;
 }
 
 /** Older servers have no deletion endpoint; their 404 is a successful best effort. */
@@ -1851,7 +1880,7 @@ export async function approveKanbanCard(body: { id: string; revision: number; de
   return await (await sendJson("/api/kanban/approval", "POST", body)).json();
 }
 export interface KanbanAskAnswerRequest {
-  id: number; revision: number; request_id: string; option?: string; text?: string; dispatcher_pane_id?: string; locale?: string;
+  id: number; revision: number; request_id: string; option?: string; text?: string; attachment_refs?: string[]; dispatcher_pane_id?: string; locale?: string;
 }
 export interface KanbanAskAnswerResult {
   ask: KanbanUserAsk; send?: import("../../shared/protocol.ts").PaneSendResponse; duplicate?: true; dispatcher_pane_id: string | null;

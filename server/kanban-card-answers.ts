@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { KanbanUserAsk } from "../shared/kanban.ts";
+import { askMessage, type KanbanUserAsk } from "../shared/kanban.ts";
 import { badRequest, conflictResponse, jsonResponse } from "./http.ts";
-import { askMessage } from "./kanban-ask-answer.ts";
 import { askInteger, askText, KanbanAskNotFound, publicAsk, type StoredAsk } from "./kanban-asks.ts";
 import { dashboardContext } from "./kanban-dashboard.ts";
 import { acceptedKanbanSend, dispatcherDelivery, type KanbanDeliveryOptions } from "./kanban-delivery.ts";
@@ -38,6 +37,8 @@ export async function cardAnswerAction(store: KanbanStore, now: number, action: 
   const available = claimable(route, now);
   const owned = route.phase === "claimed" && !available && route.lease_hash === lease_hash;
   const save = (next: NonNullable<StoredAsk["routing"]>) => jsonResponse({ ask: store.changeRouting(ask, next) });
+  const answer = ask.answer!;
+  const delivery = answer.attachments?.length ? { delivery_text: askMessage(ask, answer.option, answer.text, answer.attachments) } : {};
   const { fallback_at } = route;
 
   if (action === "delivered") {
@@ -49,7 +50,7 @@ export async function cardAnswerAction(store: KanbanStore, now: number, action: 
   if (ask.state !== "answered") return busy();
   if (route.phase === "started" && route.lease_hash === lease_hash) {
     if (action === "start") return askText(payload["pane_id"], "pane_id", 256, false) === route.pane_id
-      ? jsonResponse({ ask: publicAsk(ask), duplicate: true }) : busy();
+      ? jsonResponse({ ask: publicAsk(ask), duplicate: true, ...delivery }) : busy();
     // The watcher may only attest this when it can prove its send never crossed the write boundary.
     if (payload["not_sent"] === true && (action === "release" || action === "no-lead")) {
       return save({ phase: "pending", fallback_at: action === "no-lead" ? now : fallback_at });
@@ -57,6 +58,9 @@ export async function cardAnswerAction(store: KanbanStore, now: number, action: 
   }
   if (action === "claim") {
     if (!available || now >= fallback_at) return busy();
+    if ("delivery_text" in delivery && payload["accepts_delivery_text"] !== true) {
+      return conflictResponse("routing_conflict", "This answer includes files and needs a watcher that uses delivery_text");
+    }
     const token = randomUUID();
     const expires_at = now + LEASE_MS;
     const claimed = store.changeRouting(ask, { phase: "claimed", fallback_at, lease_hash: hash(token), expires_at });
@@ -66,7 +70,7 @@ export async function cardAnswerAction(store: KanbanStore, now: number, action: 
   if (!owned) return stale();
   if (action === "release" || action === "no-lead") return save({ phase: "pending", fallback_at: action === "no-lead" ? now : fallback_at });
   const pane_id = askText(payload["pane_id"], "pane_id", 256, false);
-  return save({ phase: "started", fallback_at, lease_hash, pane_id });
+  return jsonResponse({ ask: store.changeRouting(ask, { phase: "started", fallback_at, lease_hash, pane_id }), ...delivery });
 }
 
 async function retryFallback(store: KanbanStore, ask: StoredAsk, now: number, payload: Record<string, unknown>, { peekPaneSend }: KanbanDeliveryOptions): Promise<Response> {
@@ -111,7 +115,7 @@ export async function fallbackCardAnswers(store: KanbanStore, deps: KanbanDeps, 
     const answer = ask.answer!;
     active.add(ask.id);
     try {
-      const send = await sendPane({ pane_id: paneId, request_id: fallbackRequestId(ask.id, attempt_id), text: askMessage(ask, answer.option, answer.text), delivery: "queue", agent_only: true, ask_answer: true }).catch((error: unknown) => {
+      const send = await sendPane({ pane_id: paneId, request_id: fallbackRequestId(ask.id, attempt_id), text: askMessage(ask, answer.option, answer.text, answer.attachments), delivery: "queue", agent_only: true, ask_answer: true }).catch((error: unknown) => {
         if (error instanceof PendingInputError && error.code === "pending_limit") return undefined;
         console.warn("kanban: dispatcher delivery outcome is unknown for ask", ask.id);
         return null;

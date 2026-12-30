@@ -1,7 +1,8 @@
+import { DEFAULT_FILE_ATTACHMENT_BYTES, MAX_FILES_PER_MESSAGE, sanitizeAttachmentName, type FileAttachment } from "../../shared/attachments.ts";
 import { approvalMessage, type ApprovalDecision, type ApprovalLocale } from "../../shared/approval-messages.ts";
 import { homeApprovalRequest } from "../../shared/home-approval.ts";
 import type { PaneSendResponse } from "../../shared/protocol.ts";
-import type { KanbanCard, KanbanDashboard, KanbanDashboardEntry, KanbanDashboardProject, KanbanDashboardProjectStatus, KanbanUserAsk, KanbanTodo, KanbanFollowup, KanbanProjectFlag } from "../../shared/kanban.ts";
+import { askMessage, type KanbanCard, type KanbanDashboard, type KanbanDashboardEntry, type KanbanDashboardProject, type KanbanDashboardProjectStatus, type KanbanUserAsk, type KanbanTodo, type KanbanFollowup, type KanbanProjectFlag } from "../../shared/kanban.ts";
 import { NO_AGENT_MESSAGE } from "../../shared/submit-outcome.ts";
 import { resolveHerdrKeys } from "../../shared/herdr-keys.ts";
 import type { AgentIntegration, AgentStatus, CommandForm, CommandOutcome, ConversationTurn, DevicePairedEvent, DevicePairedSeenEvent, DevicesRevokedAll, HealthAuth, IntegrationsResponse, Machine, MachineEvent, OmoActivity, OmoTask, PairedDevice, PairingCode, PaneBackgroundAgentDetail, PaneDirection, PaneFindMatch, PaneFindRequest, PaneMoved, PanePlan, PaneResized, PaneSplit, PaneSwapped, PaneZoomed, PendingMessage, PlanStep, PluginActionResult, PluginActions, PluginActionsResponse, PortalStatus, RelayStatus, SecuritySummary, ServerMessage, SessionSnapshot, SideQuestionAnswer, SlashCommand, TabMoved, TabMovedToWorkspace, UsageReport, WorkspaceCreated, WorkspaceInfo, WorktreeEntry, WorktreeInventory, WorktreeListing, WorktreeOpened, WorktreeRemoved } from "../../shared/protocol.ts";
@@ -1379,6 +1380,25 @@ const STATIC_ROUTES: Record<string, (paneId: string) => Response> = {
   "/api/voice/transcribe": () => error("voice_not_configured", "transcription is unavailable in the demo", 409),
 };
 
+const demoAskAttachments = new Map<string, { askId: number; attachment: FileAttachment }>();
+
+async function demoAttachment(init: RequestInit | undefined, input: RequestInfo | URL, askId?: number): Promise<Response> {
+  const request = input instanceof Request ? input : undefined;
+  const encoded = new Headers(init?.headers ?? request?.headers).get("x-ovis-filename");
+  if (!encoded) return error("invalid_attachment_name", "Provide a filename", 400);
+  let name: string;
+  try { name = sanitizeAttachmentName(decodeURIComponent(encoded)); }
+  catch { return error("invalid_attachment_name", "Filename must be percent encoded UTF-8", 400); }
+  const size = init?.body instanceof Blob ? init.body.size : (await request?.clone().blob())?.size ?? 0;
+  if (size > DEFAULT_FILE_ATTACHMENT_BYTES) {
+    return json({ error: { code: "attachment_too_large", message: "File exceeds the upload limit", max_bytes: DEFAULT_FILE_ATTACHMENT_BYTES } }, 413);
+  }
+  const ref = `attach-${crypto.randomUUID()}-${name}`;
+  const attachment = { name, size, path: `/home/demo/.ovis/${ref}` };
+  if (askId !== undefined) demoAskAttachments.set(ref, { askId, attachment });
+  return json({ attachment, ...(askId === undefined ? {} : { ref }) }, 201);
+}
+
 async function route(url: URL, method: string, init: RequestInit | undefined, input: RequestInfo | URL): Promise<Response> {
   const path = url.pathname;
   const query = url.searchParams;
@@ -1499,6 +1519,19 @@ async function route(url: URL, method: string, init: RequestInit | undefined, in
       candidates: dispatcher ? [{ pane_id: dispatcher.pane_id, workspace_id: dispatcher.workspace_id, label: "Demo dispatcher", agent_status: dispatcher.agent_status }] : [] },
       entries, projects, attention: { count: projects.reduce((sum, project) => sum + project.status!.attention_count, 0), projects: projects.filter((project) => project.status!.attention_count > 0).map((project) => ({ project: project.name, count: project.status!.attention_count })) }, generated_at: now, client_local: true, config_error: null } satisfies KanbanDashboard);
   }
+  if (path === "/api/pane/attachment" || path === "/api/kanban/asks/attachment") {
+    if (method !== "POST") return error("method_not_allowed", "use POST", 400);
+    if (demoAuth.role === "watch") return readOnly();
+    if (path === "/api/pane/attachment") {
+      if (!snapshot().panes.some((pane) => pane.pane_id === paneId)) return error("pane_not_found", "Pane not found", 404);
+      return demoAttachment(init, input);
+    }
+    const id = Number(query.get("id"));
+    const ask = [...demoProjectStatuses.values()].flatMap((status) => status.asks).find((ask) => ask.id === id);
+    if (!ask) return error("ask_not_found", "Question not found", 404);
+    if (ask.state !== "open") return error("stale_ask", "This question was updated", 409);
+    return demoAttachment(init, input, id);
+  }
   if (path === "/api/kanban/asks/answer") {
     if (method !== "POST") return error("method_not_allowed", "use POST", 400);
     if (demoAuth.role === "watch") return readOnly();
@@ -1513,9 +1546,20 @@ async function route(url: URL, method: string, init: RequestInit | undefined, in
     const option = typeof body?.["option"] === "string" ? body["option"] : null;
     const text = typeof body?.["text"] === "string" ? body["text"].trim() : "";
     const requestId = body?.["request_id"];
-    if (typeof requestId !== "string" || !requestId || (!option && !text) || (option && !ask.options.includes(option))) return error("invalid_ask", "Invalid answer", 400);
-    const send = { ...demoApprovalSend(dispatcher.pane_id, `kanban-ask:${requestId}`, `[${ask.project}] Q#${ask.id}: ${[option, text].filter(Boolean).join(" — ")} [ask:${ask.id}]`), state: "queued" as const };
-    ask.state = "answered"; ask.revision++; ask.answer = { text, option, at: Date.now(), request_id: requestId, source: "ui" };
+    const refs = body["attachment_refs"] ?? [];
+    if (!Array.isArray(refs) || refs.length > MAX_FILES_PER_MESSAGE || new Set(refs).size !== refs.length) {
+      return error("invalid_attachment_refs", "Invalid attachment references", 400);
+    }
+    const attachments: FileAttachment[] = [];
+    for (const ref of refs) {
+      const file = demoAskAttachments.get(ref);
+      if (file?.askId !== ask.id) return error("invalid_attachment_refs", "Attachment not found for this question", 400);
+      attachments.push(file.attachment);
+    }
+    if (typeof requestId !== "string" || !requestId || (!option && !text && !attachments.length) || (option && !ask.options.includes(option))) return error("invalid_ask", "Invalid answer", 400);
+    const send = { ...demoApprovalSend(dispatcher.pane_id, `kanban-ask:${requestId}`, askMessage(ask, option, text, attachments)), state: "queued" as const };
+    for (const ref of refs) demoAskAttachments.delete(ref);
+    ask.state = "answered"; ask.revision++; ask.answer = { text, option, ...(attachments.length ? { attachments } : {}), at: Date.now(), request_id: requestId, source: "ui" };
     status.attention_count = status.asks.filter((ask) => ask.state === "open").length; status.answered_unhandled = true;
     return noStore({ ask, send, dispatcher_pane_id: dispatcher.pane_id });
   }

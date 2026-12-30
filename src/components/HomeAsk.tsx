@@ -1,10 +1,12 @@
 import { createPortal } from "react-dom";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { Star, X } from "lucide-react";
+import { Paperclip, Star, X } from "lucide-react";
+import { MAX_FILES_PER_MESSAGE } from "../../shared/attachments.ts";
 import type { KanbanUserAsk } from "../../shared/kanban.ts";
-import { answerKanbanAsk, ApiError, KanbanAskAnswerError, type KanbanAskAnswerRequest } from "../lib/api.ts";
+import { answerKanbanAsk, ApiError, AttachmentTooLargeError, KanbanAskAnswerError, uploadAskAttachment, type KanbanAskAnswerRequest } from "../lib/api.ts";
 import { useLocale, useT } from "../lib/i18n.ts";
 import { usePhoneSheetBack } from "../lib/sheetHistory.ts";
+import { HomeFileLabel } from "./HomeFileLabel.tsx";
 import { Markdown } from "./Markdown.tsx";
 
 interface DetailProps {
@@ -52,6 +54,10 @@ export interface HomeAskProps {
 export function HomeAsk({ detail, heading, expanded, ask, paneId, onUpdate, onReload, onDiscuss, onChooseDispatcher, onInteraction }: HomeAskProps) {
   const t = useT(), locale = useLocale();
   const [comment, setComment] = useState("");
+  const picker = useRef<HTMLInputElement>(null);
+  const [files, setFiles] = useState<File[]>([]);
+  const uploaded = useRef(new WeakMap<File, string>());
+  const [fileNote, setFileNote] = useState<string | null>(null);
   const canAnswer = ask.route === "card" || !!paneId;
   const [sending, setSending] = useState(false);
   const busy = useRef(false);
@@ -59,11 +65,25 @@ export function HomeAsk({ detail, heading, expanded, ask, paneId, onUpdate, onRe
   const [retry, setRetry] = useState<KanbanAskAnswerRequest | null>(null);
   const submit = async (body: KanbanAskAnswerRequest) => {
     if (!canAnswer || busy.current || ask.state !== "open") return;
-    busy.current = true; setSending(true); setError(null); onInteraction();
+    busy.current = true; setSending(true); setError(null); setFileNote(null); onInteraction();
     try {
-      const result = await answerKanbanAsk({ ...body, ...(ask.route === "card" ? {} : { dispatcher_pane_id: paneId! }) });
+      const refs: string[] = [];
+      for (const file of files) {
+        let ref = uploaded.current.get(file);
+        if (!ref) {
+          try { ref = await uploadAskAttachment(ask.id, file); }
+          catch (failure) {
+            setFileNote(failure instanceof AttachmentTooLargeError ? failure.message : t("File upload failed"));
+            setRetry(body);
+            return;
+          }
+          uploaded.current.set(file, ref);
+        }
+        refs.push(ref);
+      }
+      const result = await answerKanbanAsk({ ...body, ...(refs.length ? { attachment_refs: refs } : {}), ...(ask.route === "card" ? {} : { dispatcher_pane_id: paneId! }) });
       if (!result.duplicate && !(result.ask.route === "card" && result.ask.state === "answered") && !(result.send?.ok && ["sent", "queued", "held"].includes(result.send.state ?? ""))) throw new Error("delivery failed");
-      onUpdate(result.ask); setRetry(null); setComment(""); onReload();
+      onUpdate(result.ask); setRetry(null); setComment(""); setFiles([]); onReload();
     } catch (failure) {
       if (failure instanceof KanbanAskAnswerError && failure.code === "stale_ask" && failure.ask) {
         onUpdate(failure.ask); setError("stale"); setRetry(null);
@@ -75,7 +95,7 @@ export function HomeAsk({ detail, heading, expanded, ask, paneId, onUpdate, onRe
   const answer = (value?: string) => {
     const option = value && ask.options.includes(value) ? value : undefined;
     const text = option ? comment.trim() : [value, comment.trim()].filter(Boolean).join(" — ");
-    if (!option && !text) return;
+    if (!option && !text && !files.length) return;
     void submit({ id: ask.id, revision: ask.revision, request_id: crypto.randomUUID(), ...(option ? { option } : {}), ...(text ? { text } : {}), locale: locale.split("-")[0] });
   };
   const fixed = ask.kind === "approval" ? [t("Approve"), t("Hold")] : ask.kind === "action" ? [t("Done|ask"), t("Can't now")] : [];
@@ -95,14 +115,34 @@ export function HomeAsk({ detail, heading, expanded, ask, paneId, onUpdate, onRe
           return <div className="home-ask-option" key={option}>{button}{recommended}{description && <p>{description}</p>}</div>;
         })}</div>
         <label>{t("Comment|ask")}<textarea rows={2} value={comment} maxLength={1000} onChange={(event) => { setComment(event.target.value); setRetry(null); }} /></label>
+        <input ref={picker} type="file" multiple hidden onChange={(event) => {
+          const picked = Array.from(event.currentTarget.files ?? []);
+          event.currentTarget.value = "";
+          if (busy.current || !picked.length) return;
+          const available = MAX_FILES_PER_MESSAGE - files.length;
+          setFiles([...files, ...picked.slice(0, available)]);
+          setFileNote(picked.length > available ? t("You can attach up to {count} files.", { count: MAX_FILES_PER_MESSAGE }) : null);
+          setRetry(null);
+        }} />
+        {files.length > 0 && <div className="home-attachments">{files.map((file, index) => <div key={index} className="home-attachment">
+          <HomeFileLabel file={file} />
+          <button type="button" className="btn" aria-label={t("Remove {file}", { file: file.name })} onClick={() => {
+            setFiles(files.filter((_, position) => position !== index)); setRetry(null); setFileNote(null);
+          }}><X aria-hidden="true" /></button>
+        </div>)}</div>}
       </fieldset>
       <div className="home-ask-submit-actions">
-        <button type="button" className="btn" disabled={sending || !canAnswer || !comment.trim()} onClick={() => answer()}>{sending ? t("Sending…") : t("Send")}</button>
+        <button type="button" className="btn" aria-label={t("Attach files")} disabled={sending || !canAnswer || files.length >= MAX_FILES_PER_MESSAGE} onClick={() => picker.current?.click()}><Paperclip aria-hidden="true" /></button>
+        <button type="button" className="btn" disabled={sending || !canAnswer || (!comment.trim() && !files.length)} onClick={() => answer()}>{sending ? t("Sending…") : t("Send")}</button>
         <button type="button" className="btn" disabled={sending} onClick={() => { detail?.onClose(); onDiscuss(ask); }}>{t("Discuss")}</button>
         {retry && <button type="button" className="btn" disabled={sending || !canAnswer} onClick={() => void submit(retry)}>{t("Retry")}</button>}
       </div>
       {(!canAnswer || error === "dispatcher") && <button type="button" className="home-dispatcher-hint" onClick={() => { detail?.onClose(); onChooseDispatcher(); }}>{t("Choose a dispatcher")}</button>}
     </> : <p role="status">{ask.state === "cancelled" ? t("Cancelled") : t("Resolved|ask")}</p>}
+    {detail && !!ask.answer?.attachments?.length && <ul className="home-answer-files" aria-label={t("Answer attachments")}>
+      {ask.answer.attachments.map((file) => <li key={file.path} className="home-attachment"><HomeFileLabel file={file} /><code>{file.path}</code></li>)}
+    </ul>}
+    {fileNote && <p className="home-attachment-note" role="status">{fileNote}</p>}
     {error && <p role="alert">{error === "stale" ? t("This question was updated") : error === "dispatcher" ? t("Choose a dispatcher") : t("Not sent. Your draft is kept.")}</p>}
   </div>;
   return detail ? <>

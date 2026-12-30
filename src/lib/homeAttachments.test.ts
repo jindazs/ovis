@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
 import * as api from "./api.ts";
-import { ATTACH_LIMIT, UPLOADS_AT_ONCE } from "./composerAttachments.ts";
+import { MAX_FILES_PER_MESSAGE } from "../../shared/attachments.ts";
+import { UPLOADS_AT_ONCE } from "./composerAttachments.ts";
 import { addHomeAttachments, homeAttachments, isHomeImage, removeHomeAttachments, watchHomeAttachments } from "./homeAttachments.ts";
 import { uploadedImageUrl } from "./uploadedImages.ts";
 
@@ -15,14 +16,15 @@ describe("Home attachment queue", () => {
     }
     for (const [name, type] of [["photo.png", "text/plain"], ["photo.heic", "application/pdf"], ["file.txt", ""], ["image.svg", "image/svg+xml"], ["photo.avif", "image/avif"]]) expect(isHomeImage(new File([], name!, { type }))).toBe(false);
   });
-  it("caps each add at 100 and runs at most three uploads, skipping removed queued files", async () => {
+  it("caps the draft at ten and runs at most three uploads, skipping removed queued files", async () => {
     const finishes: (() => void)[] = [];
     const upload = spyOn(api, "uploadPaneImage").mockImplementation(() => new Promise((resolve) => { finishes.push(() => resolve("/fake/queued.png")); }));
     const pane = "fake-queue:p1";
-    const result = addHomeAttachments(pane, Array.from({ length: ATTACH_LIMIT + 1 }, (_, index) => new File(["fixture"], `${index}.png`, { type: "image/png" })));
+    const result = addHomeAttachments(pane, Array.from({ length: MAX_FILES_PER_MESSAGE + 1 }, (_, index) => new File(["fixture"], `${index}.png`, { type: "image/png" })));
     await Promise.resolve();
     expect(result).toEqual({ rejected: false, limited: true });
-    expect(homeAttachments(pane)).toHaveLength(ATTACH_LIMIT);
+    expect(addHomeAttachments(pane, [new File(["extra"], "extra.csv")])).toEqual({ rejected: false, limited: true });
+    expect(homeAttachments(pane)).toHaveLength(MAX_FILES_PER_MESSAGE);
     expect(upload).toHaveBeenCalledTimes(UPLOADS_AT_ONCE);
     removeHomeAttachments(pane, homeAttachments(pane).map(({ id }) => id));
     for (const finish of finishes) finish();

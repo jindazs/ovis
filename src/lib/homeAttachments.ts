@@ -1,14 +1,15 @@
 /** Memory-only Home drafts; uploads remain owned by their original pane across navigation. */
-import { AttachmentTooLargeError, uploadPaneImage } from "./api.ts";
+import { AttachmentTooLargeError, uploadPaneAttachment, uploadPaneImage } from "./api.ts";
 import { discardPaneImage } from "./discardPaneImage.ts";
-import { ATTACH_LIMIT, UPLOADS_AT_ONCE } from "./composerAttachments.ts";
+import { UPLOADS_AT_ONCE } from "./composerAttachments.ts";
 import { composerImageMimeType, normalizeComposerImageFile } from "./composerImageMime.ts";
+import { MAX_ATTACHMENT_BYTES, MAX_FILES_PER_MESSAGE } from "../../shared/attachments.ts";
 import { rememberUploadedImage } from "./uploadedImages.ts";
 
 export interface HomeAttachment {
   id: number;
   file: File;
-  url: string;
+  url: string | null;
   state: "uploading" | "ready" | "failed";
   path?: string;
   error?: string;
@@ -41,12 +42,17 @@ function pump() {
     running++;
     void (async () => {
       try {
-        const normalized = await normalizeComposerImageFile(attachment.file);
-        if (!homeAttachments(pane).some(({ id }) => id === attachment.id)) return;
-        const file = normalized.type === "image/jpeg" ? attachment.file : normalized;
-        const path = await uploadPaneImage(pane, file);
-        if (!homeAttachments(pane).some(({ id }) => id === attachment.id)) { discardPaneImage(pane, path); return; }
-        rememberUploadedImage("local", pane, path, file);
+        let path: string;
+        if (attachment.url) {
+          const normalized = await normalizeComposerImageFile(attachment.file);
+          if (!homeAttachments(pane).some(({ id }) => id === attachment.id)) return;
+          const file = normalized.type === "image/jpeg" ? attachment.file : normalized;
+          path = await uploadPaneImage(pane, file);
+          if (!homeAttachments(pane).some(({ id }) => id === attachment.id)) { discardPaneImage(pane, path); return; }
+          rememberUploadedImage("local", pane, path, file);
+        } else {
+          path = (await uploadPaneAttachment(pane, attachment.file)).path;
+        }
         update(pane, homeAttachments(pane).map((item) => item.id === attachment.id ? { ...item, state: "ready", path } : item));
       } catch (error) {
         update(pane, homeAttachments(pane).map((item) => item.id === attachment.id ? { ...item, state: "failed", error: error instanceof AttachmentTooLargeError ? error.message : undefined } : item));
@@ -54,21 +60,28 @@ function pump() {
     })();
   }
 }
-export function addHomeAttachments(pane: string, files: readonly File[]) {
-  const taken = files.slice(0, ATTACH_LIMIT);
-  const images = taken.filter(isHomeImage);
-  const added = images.map<HomeAttachment>((file) => ({ id: ++sequence, file, url: URL.createObjectURL(file), state: "uploading" }));
+export function addHomeAttachments(pane: string, files: readonly File[], pasteImages = false) {
+  const candidates = pasteImages ? files.filter(isHomeImage) : files;
+  const taken = candidates.slice(0, MAX_FILES_PER_MESSAGE - homeAttachments(pane).length);
+  const added = taken.map<HomeAttachment>((file) => ({
+    id: ++sequence,
+    file,
+    url: isHomeImage(file) && (pasteImages || file.size <= MAX_ATTACHMENT_BYTES) ? URL.createObjectURL(file) : null,
+    state: "uploading",
+  }));
   update(pane, [...homeAttachments(pane), ...added]);
   queue.push(...added.map((attachment) => ({ pane, attachment })));
   pump();
-  return { rejected: images.length !== taken.length, limited: files.length > ATTACH_LIMIT };
+  return { rejected: candidates.length !== files.length, limited: candidates.length !== taken.length };
 }
 export function removeHomeAttachments(pane: string, ids: readonly number[], reason: "removed" | "sent" = "removed") {
   const removed = new Set(ids);
   const kept = homeAttachments(pane).filter((item) => {
     if (!removed.has(item.id)) return true;
-    if (reason === "removed" && item.path) discardPaneImage(pane, item.path);
-    URL.revokeObjectURL(item.url);
+    if (item.url) {
+      if (reason === "removed" && item.path) discardPaneImage(pane, item.path);
+      URL.revokeObjectURL(item.url);
+    }
     return false;
   });
   update(pane, kept);

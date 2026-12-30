@@ -7,7 +7,7 @@ import { ApiError, approvePane, fetchPaneConversation, fetchPanePending } from "
 import { usePageVisible } from "./visibility.ts";
 import { assistantRevision, homeApprovalRequest } from "./home.ts";
 import { addHomeAttachments, homeAttachments, removeHomeAttachments, watchHomeAttachments } from "./homeAttachments.ts";
-import { ATTACH_LIMIT } from "./composerAttachments.ts";
+import { appendFileMentions, MAX_FILES_PER_MESSAGE } from "../../shared/attachments.ts";
 import { paneStorageId } from "../../shared/machines.ts";
 import { pendingMessages } from "./pendingMessages.ts";
 import { useMachineSessions } from "./machineSessionContext.tsx";
@@ -62,16 +62,16 @@ export function useHomeChat(socket: HomeSocket | null, paneId: string | null, li
   const visible = usePageVisible();
   const shown = useRef(chatVisible); shown.current = chatVisible;
   const modes = useRef({ tail: "", bracketed: false });
-  const addImages = useCallback((files: readonly File[]) => {
+  const addFiles = useCallback((files: readonly File[], pasteImages = false) => {
     if (!paneId || lock.current) return;
-    const result = addHomeAttachments(paneId, files);
+    const result = addHomeAttachments(paneId, files, pasteImages);
     setAttachmentNote([
       result.rejected ? t("Only images can be attached.") : null,
-      result.limited ? t("Only the first {count} of {total} files were taken.", { count: ATTACH_LIMIT, total: files.length }) : null,
+      result.limited ? t("You can attach up to {count} files.", { count: MAX_FILES_PER_MESSAGE }) : null,
     ].filter(Boolean).join(" ") || null);
     setSent(false);
   }, [paneId]);
-  const removeImage = useCallback((id: number) => { if (paneId && !lock.current) removeHomeAttachments(paneId, [id]); }, [paneId]);
+  const removeFile = useCallback((id: number) => { if (paneId && !lock.current) removeHomeAttachments(paneId, [id]); }, [paneId]);
   const setDraft = useCallback((text: string) => {
     if (paneId) { if (text) drafts.set(paneId, text); else { drafts.delete(paneId); agentOnlyDrafts.delete(paneId); } }
     setText(text); setSent(false);
@@ -221,7 +221,9 @@ export function useHomeChat(socket: HomeSocket | null, paneId: string | null, li
     return sendApproval(text, () => approvePane({ pane_id: paneId, revision: approvalRequest.revision, decision, request_id: crypto.randomUUID(), locale: currentLocale().split("-")[0] }));
   };
   const send = useCallback(async (provided?: string): Promise<boolean> => {
-    const text = provided ?? attachments.map((item) => item.path ? imageMention(item.path) : "").join("") + draft;
+    const images = attachments.flatMap((item) => item.url && item.path ? [imageMention(item.path)] : []);
+    const files = attachments.flatMap((item) => !item.url && item.path ? [{ path: item.path }] : []);
+    const text = provided ?? appendFileMentions(images.join("") + draft, files);
     if (provided !== undefined && (!socket || !paneId || !text.trim())) return false;
     if (lock.current || (!text.trim() && !attachments.length)) return false;
     if (!socket || !paneId || (provided === undefined && attachments.some((item) => item.state !== "ready")) || text.length > MAX_COMPOSER_CHARS || !socket.connected || !socket.canInput(paneId) || !socket.canQueueMessages()) {
@@ -255,5 +257,5 @@ export function useHomeChat(socket: HomeSocket | null, paneId: string | null, li
       return false;
     } finally { if (current === generation.current) { lock.current = false; setSending(false); } }
   }, [socket, paneId, draft, revision, setDraft, attachments, session]);
-  return { connected: socket?.connected ?? false, pending, readOnlyIds, actOnPending, queueUnsaved: pendingMessages.isUnsaved(owner), pendingBusy: (id: string) => pendingMessages.isBusy(owner, id), attachments, attachmentNote, addImages, removeImage, draft, setDraft, turns, error: error ?? readError, sending, ready, unread, approval, decideApproval, sendApproval, send, sent };
+  return { connected: socket?.connected ?? false, pending, readOnlyIds, actOnPending, queueUnsaved: pendingMessages.isUnsaved(owner), pendingBusy: (id: string) => pendingMessages.isBusy(owner, id), attachments, attachmentNote, addFiles, removeFile, draft, setDraft, turns, error: error ?? readError, sending, ready, unread, approval, decideApproval, sendApproval, send, sent };
 }

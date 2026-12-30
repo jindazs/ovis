@@ -1,7 +1,8 @@
-import { afterEach, describe, expect, it, mock } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { FileAttachment } from "../shared/attachments.ts";
 import type { KanbanUserAsk } from "../shared/kanban.ts";
 import type { PaneSendRequest, PaneSendResponse, SessionSnapshot } from "../shared/protocol.ts";
 import { accountRouteAction, accountReadAllowed } from "./account/account-row-rights.ts";
@@ -12,7 +13,15 @@ import { PendingInputError } from "./pending-input.ts";
 
 // Only fake snapshots/sends and disposable state: no herdr session or real user data.
 const roots: string[] = [];
-afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+let previousPasteDir: string | undefined;
+beforeEach(() => {
+  previousPasteDir = process.env["OVIS_PASTE_DIR"];
+  delete process.env["OVIS_PASTE_DIR"];
+});
+afterEach(() => {
+  if (previousPasteDir !== undefined) process.env["OVIS_PASTE_DIR"] = previousPasteDir;
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
 const base = "/api/kanban";
 const createPath = `${base}/projects/Project%20%E6%97%A5%E6%9C%AC%E8%AA%9E/asks`;
 const statusPath = createPath.replace(/asks$/, "status");
@@ -28,7 +37,7 @@ function fixture() {
   const panes = [{ pane_id: "fake:dispatcher", workspace_id: "fake", cwd: root, agent: "claude", agent_status: "idle" }];
   const snapshot = { workspaces: [{ workspace_id: "project", label: "Project 日本語", worktree: { repo_root: root, repo_name: "repo", is_linked_worktree: false } }], panes } as unknown as SessionSnapshot;
   const config = (value: unknown) => writeFileSync(join(root, "projects.json"), JSON.stringify(value));
-  config({ dispatcher: { pane_id: panes[0]!.pane_id }, projects: { "Project 日本語": { path: root } } });
+  config({ dispatch_config: join(root, ".dispatch", "config.json"), dispatcher: { pane_id: panes[0]!.pane_id }, projects: { "Project 日本語": { path: root } } });
   const deps = { sessionSnapshot: async () => snapshot, now: () => 123, git: mock(() => { throw new Error("asks must not read git"); }) } as unknown as KanbanDeps;
   const send = mock<(request: PaneSendRequest) => Promise<PaneSendResponse>>(async (request) => ({ ok: true, request_id: request.request_id, pane_id: request.pane_id, state: "queued", duplicate: false }));
   const peek = mock<(paneId: string, requestId: string) => Promise<PaneSendResponse> | undefined>(() => undefined);
@@ -36,7 +45,16 @@ function fixture() {
   const request = async (path: string, method: string, body?: unknown, selected = store) => (await handleKanbanRequest(new Request(`http://localhost${path}`, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }), path, selected, deps, { timeout() {} }, options))!;
   const post = (body: Record<string, unknown>, path = answerPath, selected = store) => request(path, "POST", body, selected);
   const body = { id: ask.id, revision: 0, request_id: "one", option: "Yes", text: " Comment " };
-  return { root, store, ask, panes, deps, send, peek, options, request, post, body, config };
+  async function attach(id: number, name: string) {
+    const path = routingPath("attachment");
+    const request = new Request(`http://localhost${path}?id=${id}`, { method: "POST",
+      headers: { "x-ovis-filename": encodeURIComponent(name) }, body: "test file",
+    });
+    const response = (await handleKanbanRequest(request, path, store, deps, { timeout() {} }, options))!;
+    expect(response.status).toBe(201);
+    return await response.json() as { ref: string; attachment: FileAttachment };
+  }
+  return { attach, root, store, ask, panes, deps, send, peek, options, request, post, body, config };
 }
 const code = async (response: Response) => (await response.json() as { error: { code: string } }).error.code;
 
@@ -77,6 +95,22 @@ describe("project asks API with fake dependencies", () => {
     f.store.answerAsk(f.ask.id, 0, { text: "", option: "Yes", at: 123, source: "ui", request_id: "record" });
     expect(await (await f.request(readPath, "GET")).json()).toMatchObject({ attention: { count: 2 } });
     expect(f.deps.git).not.toHaveBeenCalled();
+  });
+
+  it("validates attachment references and routes and persists attached answers", async () => {
+    const f = fixture();
+    const { ref, attachment } = await f.attach(f.ask.id, "source.csv");
+    const other = f.store.createAsk(f.ask.project, { kind: "question", text: "Other?" });
+    const wrongAsk = await f.post({ ...f.body, id: other.id, option: undefined, attachment_refs: [ref] });
+    expect(await code(wrongAsk)).toBe("invalid_attachment_refs");
+    for (const refs of [[attachment.path], [ref, ref], Array.from({ length: 11 }, (_, i) => String(i))]) {
+      expect(await code(await f.post({ ...f.body, attachment_refs: refs }))).toBe("invalid_attachment_refs");
+    }
+    expect(f.send).not.toHaveBeenCalled();
+    const response = await f.post({ ...f.body, attachment_refs: [ref] });
+    expect(await response.json()).toMatchObject({ ask: { state: "answered", answer: { attachments: [attachment] } } });
+    expect(f.send.mock.calls[0]?.[0].text).toBe(`[${f.ask.project}] Q#${f.ask.id}: Yes — Comment [ask:${f.ask.id}]\n@${attachment.path}`);
+    expect(new KanbanStore(f.root).getAsk(f.ask.id)?.answer?.attachments).toEqual([attachment]);
   });
 
   it("records a successful send once, peeks replay receipts, and survives resolution and restart without resending", async () => {
@@ -275,6 +309,30 @@ async function routedAnswer(f: ReturnType<typeof fixture>, fallback_ms?: number)
 }
 
 describe("card answer routing", () => {
+  it("returns the complete lead payload on start and keeps each file in dispatcher fallback", async () => {
+    const f = fixture();
+    for (const target of ["lead", "fallback"]) {
+      const ask = f.store.createAsk(f.ask.project, { kind: "question", text: "Review?", route: "card", card_id: "T54", fallback_ms: 500 });
+      const { ref, attachment } = await f.attach(ask.id, "report.pdf");
+      const delivery_text = `[${ask.project}] Q#${ask.id}: [ask:${ask.id}]\n@${attachment.path}`;
+      const response = await f.post({ id: ask.id, revision: ask.revision, request_id: target, attachment_refs: [ref] });
+      expect(await response.json()).toMatchObject({ ask: { answer: { attachments: [attachment] } }, dispatcher_pane_id: null });
+      if (target === "lead") {
+        expect(await code(await f.post({ id: ask.id }, routingPath("claim")))).toBe("routing_conflict");
+        expect(f.store.getAsk(ask.id)?.routing?.phase).toBe("pending");
+        const { token } = await (await f.post({ id: ask.id, accepts_delivery_text: true }, routingPath("claim"))).json();
+        const body = { id: ask.id, token, pane_id: "lead:p1" };
+        expect(await (await f.post(body, routingPath("start"))).json()).toMatchObject({ delivery_text });
+        expect(await (await f.post(body, routingPath("start"))).json()).toMatchObject({ delivery_text, duplicate: true });
+        await f.post(body, routingPath("delivered"));
+      } else {
+        f.deps.now = () => 624;
+        await fallbackCardAnswers(f.store, f.deps, f.options);
+        expect(f.send.mock.calls[0]?.[0].text).toBe(delivery_text);
+      }
+    }
+  });
+
   it("holds, claims exactly once, fences delivery, then records completion across restart", async () => {
     const f = fixture();
     const snapshot = await f.deps.sessionSnapshot();

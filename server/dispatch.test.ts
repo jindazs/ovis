@@ -1,5 +1,5 @@
 import { expect, it, spyOn } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { appBuild } from "./app-revision.ts";
@@ -518,5 +518,39 @@ it.each(["/api/browser/results/G1", "/api/machines/remote/browser/results/G1"])(
   } finally {
     app.stop();
     rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+
+it("requires a driving credential for file uploads through an HTTPS proxy", async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "ovis-attachment-auth-"));
+  const app = createServer({ port: 0, hostname: "127.0.0.1", stateDir, token: "fixture-owner", tailscaleOwner: null, machines: false, sidecar: false });
+  const pane = spyOn(herdr, "paneGet").mockResolvedValue({ cwd: stateDir } as Awaited<ReturnType<typeof herdr.paneGet>>);
+  const previousPasteDir = process.env["OVIS_PASTE_DIR"];
+  delete process.env["OVIS_PASTE_DIR"];
+  try {
+    const ask = app.context.services.kanban.createAsk("fixture", { kind: "question", text: "Which file?" });
+    const origin = `http://127.0.0.1:${app.port}`;
+    const upload = (path: string, credential?: string) => fetch(origin + path, {
+      method: "POST",
+      headers: {
+        "x-forwarded-for": "203.0.113.7", "x-forwarded-proto": "https", origin: origin.replace("http:", "https:"),
+        "x-ovis-filename": "report.csv", "content-type": "application/octet-stream",
+        ...(credential ? { authorization: `Bearer ${credential}` } : {}),
+      },
+      body: "a,b",
+    });
+    for (const path of ["/api/pane/attachment?pane_id=fake%3Ap1", `/api/kanban/asks/attachment?id=${ask.id}`]) {
+      expect((await upload(path))?.status).toBe(401);
+      const response = await upload(path, "fixture-owner");
+      expect(response?.status).toBe(201);
+      const result = await response!.json();
+      expect(result.attachment).toMatchObject({ name: "report.csv", size: 3 });
+      expect(readFileSync(result.attachment.path, "utf8")).toBe("a,b");
+    }
+    expect(pane).toHaveBeenCalledTimes(1);
+  } finally {
+    if (previousPasteDir !== undefined) process.env["OVIS_PASTE_DIR"] = previousPasteDir;
+    pane.mockRestore(); app.stop(); rmSync(stateDir, { recursive: true, force: true });
   }
 });

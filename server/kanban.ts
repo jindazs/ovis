@@ -10,7 +10,7 @@ import { followupDate, KanbanTaskNotFound, taskCard, taskInvalid, taskLimit, tas
 import { kanbanChecks } from "./kanban-checks.ts";
 import { askAnswer, askInput, askProject, KanbanAskNotFound, askInteger, askText, emptyProjectStatus, isClosedAsk, KanbanAskValidation, projectStatusOf, publicAsk, statusPatch, trimAsks, validAskProject, type CreateAskInput, type StatusPatch, type StoredAsk, type StoredProjectStatus } from "./kanban-asks.ts";
 import { cardAnswerAction, pendingCardAnswers } from "./kanban-card-answers.ts";
-import { kanbanAskAnswer } from "./kanban-ask-answer.ts";
+import { kanbanAskAnswer, kanbanAskAttachment } from "./kanban-ask-answer.ts";
 import { kanbanAttention } from "./kanban-attention.ts";
 import { dashboardContext } from "./kanban-dashboard.ts";
 import { kanbanApproval, type KanbanApprovalOptions } from "./kanban-approval.ts";
@@ -897,6 +897,9 @@ export async function handleKanbanRequest(request: Request, pathname: string, st
     return jsonResponse({ cards: store.list() });
   }
   if (request.method !== "POST") return badRequest("method_not_allowed", "use POST");
+  if (pathname === "/api/kanban/asks/attachment") {
+    try { return await kanbanAskAttachment(request, store, options); } catch (error) { return kanbanError(error); }
+  }
   const payload = await readJsonObject<Record<string, unknown>>(request);
   if (payload instanceof Response) return payload;
 

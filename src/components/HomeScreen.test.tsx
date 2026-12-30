@@ -424,9 +424,9 @@ describe("Home image attachments", () => {
     it(`attaches an image by ${type} and sends it only on press`, async () => {
       const { page, socket, upload, chat } = await mount(`fake-image-${type}:p1`);
       const input = page.one<HTMLInputElement>('input[type="file"]');
-      expect(input.accept).toBe("image/*"); expect(input.hasAttribute("capture")).toBe(false); expect(input.multiple).toBe(true);
+      expect(input.accept).toBe(""); expect(input.hasAttribute("capture")).toBe(false); expect(input.multiple).toBe(true);
       const pick = spyOn(input, "click");
-      await act(async () => { page.one<HTMLButtonElement>('[aria-label="Attach images"]').click(); });
+      await act(async () => { page.one<HTMLButtonElement>('[aria-label="Attach files"]').click(); });
       expect(pick).toHaveBeenCalledTimes(1);
       const file = image();
       const event = await filesEvent(page, selector, type, [file]);
@@ -441,13 +441,13 @@ describe("Home image attachments", () => {
       expect(chat().attachments).toHaveLength(0);
     });
   }
-  it("keeps text paste unchanged, rejects non-images and revokes removed previews", async () => {
+  it("keeps text paste unchanged and revokes removed previews", async () => {
     const { page, upload, chat } = await mount("fake-image-remove:p1");
     expect((await filesEvent(page, "textarea", "paste", [])).defaultPrevented).toBe(false);
-    await filesEvent(page, "form", "drop", [new File(["text"], "notes.txt", { type: "text/plain" })]);
+    const nonImage = await filesEvent(page, "textarea", "paste", [new File(["text"], "notes.txt", { type: "text/plain" })]);
+    expect(nonImage.defaultPrevented).toBe(false);
     expect(upload).not.toHaveBeenCalled();
     expect(page.container.textContent).toContain("Only images can be attached.");
-    expect((await filesEvent(page, "textarea", "paste", [new File(["text"], "notes.txt", { type: "text/plain" })])).defaultPrevented).toBe(false);
     await act(async () => { page.one("form").dispatchEvent(new page.window.Event("dragover", { bubbles: true, cancelable: true }) as unknown as Event); });
     expect(page.one("form").classList.contains("is-dropping")).toBe(true);
     await filesEvent(page, "form", "drop", [image()]);
@@ -458,6 +458,25 @@ describe("Home image attachments", () => {
     expect(chat().attachments).toHaveLength(0); expect(revoke).toHaveBeenCalledWith(url);
     expect(page.one<HTMLButtonElement>('button[type="submit"]').disabled).toBe(true);
   });
+  it("picks and drops other files and appends their paths after the draft", async () => {
+    const { page, socket, upload, chat } = await mount("fake-home-file:p1");
+    const fileUpload = spyOn(api, "uploadPaneAttachment").mockImplementation(async (_pane, file) => ({
+      name: file.name, size: file.size, path: `/fake/.ovis/attach-${file.name}`,
+    }));
+    const pdf = new File(["pdf!"], "guide.pdf", { type: "application/pdf" });
+    const csv = new File(["a,b"], "data.csv", { type: "text/csv" });
+    await filesEvent(page, 'input[type="file"]', "change", [pdf]);
+    await filesEvent(page, "form", "drop", [csv]);
+    expect(fileUpload.mock.calls).toEqual([["fake-home-file:p1", pdf], ["fake-home-file:p1", csv]]);
+    expect(upload).not.toHaveBeenCalled();
+    const chips = Array.from(page.container.querySelectorAll(".home-file-label"));
+    expect(chips.map((chip) => chip.textContent)).toEqual(["guide.pdf4 B", "data.csv3 B"]);
+    await act(async () => { chat().setDraft("Review these files"); });
+    await act(async () => { await chat().send(); });
+    expect(socket.submit.mock.calls[0]?.[1]).toBe("Review these files\n@/fake/.ovis/attach-guide.pdf\n@/fake/.ovis/attach-data.csv");
+    expect(chat().attachments).toHaveLength(0);
+  });
+
   it("keeps failed uploads visible without retrying and blocks Send", async () => {
     const { page, upload, chat, socket } = await mount("fake-image-fail:p1");
     upload.mockRejectedValue(new Error("fixture"));
@@ -468,7 +487,7 @@ describe("Home image attachments", () => {
     await act(async () => { expect(await chat().send()).toBe(false); });
     expect(chat().draft).toBe("keep text"); expect(chat().attachments).toHaveLength(1);
     expect(socket.submit).not.toHaveBeenCalled(); expect(upload).toHaveBeenCalledTimes(1);
-    await act(async () => { chat().removeImage(chat().attachments[0]!.id); chat().setDraft(""); });
+    await act(async () => { chat().removeFile(chat().attachments[0]!.id); chat().setDraft(""); });
   });
   it("orders mentions by addition, keeps a refused draft and leaves images out of provided actions", async () => {
     const { page, upload, chat, socket } = await mount("fake-image-body:p1");
@@ -503,7 +522,7 @@ describe("Home image attachments", () => {
     await page.render(view("fake-image-switch:p1"));
     expect(upload.mock.calls[0]?.[0]).toBe("fake-image-switch:p1");
     expect(chat().attachments[0]?.state).toBe("ready"); expect(socket.submit).not.toHaveBeenCalled();
-    await act(async () => { chat().removeImage(chat().attachments[0]!.id); });
+    await act(async () => { chat().removeFile(chat().attachments[0]!.id); });
   });
   it("keeps images and text when the combined message is too long or disconnected", async () => {
     const { page, chat, socket } = await mount("fake-image-limit:p1");
@@ -515,7 +534,7 @@ describe("Home image attachments", () => {
     await act(async () => { expect(await chat().send()).toBe(false); });
     expect(chat().draft).toBe("keep"); expect(chat().attachments).toHaveLength(1);
     expect(socket.submit).not.toHaveBeenCalled();
-    await act(async () => { chat().removeImage(chat().attachments[0]!.id); chat().setDraft(""); });
+    await act(async () => { chat().removeFile(chat().attachments[0]!.id); chat().setDraft(""); });
   });
   it("shows the readable over-size error", async () => {
     const { page, upload, chat } = await mount("fake-image-size:p1");
@@ -523,6 +542,6 @@ describe("Home image attachments", () => {
     upload.mockRejectedValue(error);
     await filesEvent(page, "form", "drop", [image()]);
     expect(page.one(".home-attachment.is-failed").textContent).toContain(error.message);
-    await act(async () => { chat().removeImage(chat().attachments[0]!.id); });
+    await act(async () => { chat().removeFile(chat().attachments[0]!.id); });
   });
 });

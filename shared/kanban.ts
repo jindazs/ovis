@@ -1,3 +1,5 @@
+import { appendFileMentions, type FileAttachment } from "./attachments.ts";
+
 /**
  * The work board (server/kanban.ts, src/components/KanbanBoard.tsx): ideas parked as cards, each
  * started as a git worktree of a project's repository with an agent in it, and closed by
@@ -61,10 +63,10 @@
  *  GET /api/kanban/project-status -> 200 { project_status: Record<string, KanbanProjectStatus>, attention, check }
  *    Full records: { goal, report, next, reported_at, asks, todos, followups, flags }; texts/timestamp nullable.
  *    Includes all retained asks, including the 20 most recent closed, unlike the dashboard's 5.
- *  POST /api/kanban/asks/answer { id, revision, request_id, option?, text?, locale?, dispatcher_pane_id? }
+ *  POST /api/kanban/asks/answer { id, revision, request_id, option?, text?, attachment_refs?, locale?, dispatcher_pane_id? }
  *    id positive integer; revision non-negative integer. request_id: 1..128 [A-Za-z0-9._:-].
  *    locale: en|ja|ko|zh (optional). dispatcher_pane_id: nonblank string; required to choose an
- *    ambiguous candidate. At least one of option/text; option must match ask.options. text trims
+ *    ambiguous candidate. At least one of option/text/attachment_refs; option must match ask.options. text trims
  *    to 1..1000 characters, or may be omitted/empty with an option. Sends only from open at revision.
  *    Fresh send -> 200 { ask, send: PaneSendResponse (shared/protocol.ts), dispatcher_pane_id: string }.
  *    Only send.ok with state sent|queued|held records answer { text, option, at, request_id,
@@ -84,7 +86,8 @@
  *    Dispatcher: 409 dispatcher_ambiguous/dispatcher_not_found/dispatcher_mismatch; native sends
  *    unavailable: 404 not_found; send request_id_conflict: 409, other pending send errors: 503.
  *    Delivery text: [<project>] Q#<id>: <option> — <text> [ask:<id>] (omit option and separator for
- *    text only, or separator and text for option only). Delivery is queue, agent_only true.
+ *    text only, or separator and text for option only). Each attachment adds an @path line after the marker.
+ *    Delivery is queue, agent_only true. See docs/file-attachments.md for uploads.
  *    Project names use the request route's URL decoding and nonblank/no-path-separators rules.
  *  POST /api/kanban/delete { id }                                           -> { ok }
  *  POST /api/kanban/start  { id, source_workspace_id, branch, agent?, first_message?, first_message_connection?, implementer?, fallback?, auto_continue? } -> KanbanStarted
@@ -311,6 +314,7 @@ export interface KanbanServiceStatus {
 export interface KanbanProjectRequest { summary: string; updated_at: number }
 
 export interface KanbanUserAskAnswer {
+  attachments?: FileAttachment[];
   text: string; option: string | null; at: number; request_id: string | null; source: "ui" | "kd";
 }
 
@@ -404,4 +408,9 @@ export interface KanbanDashboard {
   dispatcher: DispatcherInfo;
   entries: KanbanDashboardEntry[]; generated_at: number; projects: KanbanDashboardProject[];
   client_local: boolean; config_error: string | null;
+}
+
+export function askMessage(ask: KanbanUserAsk, option: string | null, text: string, attachments: readonly FileAttachment[] = []): string {
+  const content = option ? option + (text ? ` — ${text}` : "") : text;
+  return appendFileMentions(`[${ask.project}] Q#${ask.id}:${content ? ` ${content}` : ""} [ask:${ask.id}]`, attachments);
 }

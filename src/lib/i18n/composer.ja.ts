@@ -65,6 +65,7 @@ export const COMPOSER_JA: Record<string, string> = {
   "Close suggestions": "候補を閉じる",
   "Built in": "組み込み",
   "User": "ユーザー",
+  "Only the first {count} of {total} files were taken.": "{total} 個のファイルのうち先頭の {count} 個だけを受け取りました。",
   "Attached files": "添付ファイル",
   "No room": "入りきりません",
   "Attached": "添付済み",

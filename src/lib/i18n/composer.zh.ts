@@ -65,6 +65,7 @@ export const COMPOSER_ZH: Record<string, string> = {
   "Close suggestions": "关闭建议",
   "Built in": "内置",
   "User": "用户",
+  "Only the first {count} of {total} files were taken.": "{total} 个文件中只取了前 {count} 个。",
   "Attached files": "已附加的文件",
   "No room": "放不下",
   "Attached": "已附加",

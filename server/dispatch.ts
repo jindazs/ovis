@@ -245,7 +245,7 @@ export interface ServerContext {
 /** the tailscale CLI this server reads and, for its own window, runs: the one it was handed (tests), else this PC's */
 const tailscaleCli = (ctx: ServerContext): string | null => ctx.services.tailscaleBinary !== undefined ? ctx.services.tailscaleBinary : tailscaleBinary();
 
-const OTHER_MACHINE_FILES = /^\/api\/(?:fs\/|pane\/(?:files|docs|image)$|workspace\/(?:diff\/|git\/|directories$|pr(?:$|\/)))/;
+const OTHER_MACHINE_FILES = /^\/api\/(?:fs\/|pane\/(?:files|docs|image|attachment)$|workspace\/(?:diff\/|git\/|directories$|pr(?:$|\/)))/;
 
 /** one handler for the server's life, so the lists it keeps outlive a request; binaries found as the agent catalog finds them */
 let agentModels: ReturnType<typeof createAgentModelsHandler> | null = null;

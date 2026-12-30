@@ -66,11 +66,16 @@
 
 .home-composer.is-dropping { outline: var(--hairline) solid var(--accent); background: var(--bg-input); }
 .home-attachments { display: flex; gap: var(--space-2); width: 100%; overflow-x: auto; }
-.home-attachment { position: relative; flex: 0 0 auto; display: flex; flex-direction: column; gap: var(--space-1); padding: var(--space-2); border: var(--hairline) solid var(--border-input); border-radius: var(--radius-md); }
+.home-attachment { flex: 0 0 auto; display: flex; align-items: center; min-width: 0; gap: var(--space-1); padding: var(--space-2); border: var(--hairline) solid var(--border-input); border-radius: var(--radius-md); }
 .home-attachment img { width: 80px; height: 64px; object-fit: contain; }
-.home-attachment button { position: absolute; top: 0; right: 0; }
 .home-attachment span, .home-attachment-note { font-size: var(--fs-sm); color: var(--text-dim); }
 .home-attachment-note { margin: 0; }
+.home-file-label { display: grid; min-width: 0; gap: var(--space-1); }
+.home-file-name { max-width: 12rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.home-answer-files { display: grid; gap: var(--space-2); list-style: none; padding: 0; }
+.home-answer-files .home-attachment { align-items: start; flex-direction: column; }
+.home-answer-files code { overflow-wrap: anywhere; }
+
 
 .home-queue-count {
   display: inline-flex;

@@ -563,14 +563,23 @@ const OWN: Record<string, Record<string, string>> = {
 // the board and a pane's send queue answer from this server's own store, and reach herdr only for a card or request it holds
 const NOT_WALKED = /^(?:(?:GET|POST|PUT) \/api\/(?:usage\/login|agent-catalog\/(?:install|sign-in)|fs\/favicon|workspace\/directories|agent\/commands|kanban|pane\/(?:approval|send|pending))|PUT \/api\/fs\/text|POST \/api\/(?:layout\/ratio|pane\/image|pane\/prompt\/answer|pane\/scroll|pane\/swap|tab\/move|workspace\/move|workspace\/pr\/merge|worktree\/create|worktree\/open|tab\/create|workspace\/create|sessions\/resume)|(?:GET|POST|PUT) \/api\/pane\/(?:selection|conversation\/image)|GET \/api\/plugin\/action)(?:$|\?|\/)/;
 
+function walkInit(path: string, method: string, origin: string): RequestInit {
+  const upload = path === "/api/pane/attachment";
+  return {
+    method,
+    headers: { ...headers, origin, ...(upload ? { "content-type": "application/octet-stream", "x-ovis-filename": "fixture.txt" } : { "content-type": "application/json" }) },
+    ...(method === "GET" ? {} : { body: upload ? "fixture" : JSON.stringify({ ...walkBody, ...OWN[path] }) }),
+    signal: AbortSignal.timeout(10_000),
+  };
+}
+
 async function walk(ask: (path: string, init: RequestInit) => Promise<Response>, calls: () => number) {
   const answers: { route: string; status: number; code: string | null; text: string; headers: string; reached: boolean }[] = [];
   for (const path of shippedRoutes().filter((route) => !NO_HERDR.test(route))) {
     for (const method of ["GET", "POST", "PUT"]) {
       const before = calls();
       const own = OWN[path] ?? {};
-      const response = await ask(`${path}${walkQuery}&${new URLSearchParams(own).toString()}`, { method, headers: { ...headers, origin: "http://localhost", "content-type": "application/json" },
-        ...(method === "GET" ? {} : { body: JSON.stringify({ ...walkBody, ...own }) }), signal: AbortSignal.timeout(10_000) });
+      const response = await ask(`${path}${walkQuery}&${new URLSearchParams(own).toString()}`, walkInit(path, method, "http://localhost"));
       const text = await response.text();
       let code: string | null = null;
       try { code = (JSON.parse(text) as { error?: { code?: string } }).error?.code ?? null; } catch {}
@@ -617,8 +626,7 @@ it.each(["refusing every call", "answering only its snapshot and panes", "not li
     for (const answer of worded.filter((each) => each.route !== "GET /api/machines")) {
       const [method, path] = answer.route.split(" ") as [string, string];
       const own = OWN[path] ?? {};
-      const response = await fetch(`${ordinary}${path}${walkQuery}&${new URLSearchParams(own).toString()}`, { method, headers: { ...headers, origin: ordinary, "content-type": "application/json" },
-        ...(method === "GET" ? {} : { body: JSON.stringify({ ...walkBody, ...own }) }), signal: AbortSignal.timeout(10_000) });
+      const response = await fetch(`${ordinary}${path}${walkQuery}&${new URLSearchParams(own).toString()}`, walkInit(path, method, ordinary));
       const body = await response.json() as { error?: unknown };
       expect([answer.route, response.status, body.error, response.headers.get("cache-control")]).toEqual([answer.route, answer.status, { code: marker, message: `${marker} at ${socket}` }, null]);
     }
