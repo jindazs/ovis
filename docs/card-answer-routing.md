@@ -1,6 +1,6 @@
 # Card answer routing
 
-Create an ask with `POST /api/kanban/projects/{project}/asks`. New asks with a non-empty `card_id` use the card route. Callers may also specify `"route": "card"` explicitly. An optional integer `fallback_ms` sets the delay from answering. It defaults to 120000 ms and accepts 0 through 86400000. Asks without a card go to the dispatcher. Previously stored asks retain their original route.
+Create an ask with `POST /api/kanban/projects/{project}/asks`. Open asks with a non-empty `card_id` use the card route. Callers may also specify `"route": "card"` explicitly. An optional integer `fallback_ms` sets the delay from answering. It defaults to 120000 ms and accepts 0 through 86400000. Asks without a card go to the dispatcher. Previously recorded answers retain their original route.
 
 `POST /api/kanban/asks/answer` accepts its usual `id`, `revision`, `request_id`, and answer fields. For a card route it returns `{ ask, dispatcher_pane_id: null }` after durably recording an `answered` ask with `routing.phase: "pending"`. A retry with the same request ID returns the current ask and `duplicate: true`.
 

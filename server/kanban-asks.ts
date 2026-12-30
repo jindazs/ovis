@@ -148,7 +148,7 @@ export function askOf(value: unknown, project: string): StoredAsk | null {
   try {
     if (!isJsonObject(value) || !askInteger(value["id"]) || value["id"] === 0 || !askInteger(value["revision"]) || value["project"] !== project || !timestamp(value["created_at"]) || !["open", "answered", "resolved", "cancelled"].includes(value["state"] as string)) return null;
     if (!Array.isArray(value["options"]) || typeof value["blocking"] !== "boolean" || !(value["card_id"] === null || typeof value["card_id"] === "string")) return null;
-    const input = askInput(value);
+    const input = askInput(value, value["state"] === "open");
     const answer = value["answer"] === null ? null : askAnswer(value["answer"], input.options);
     const state = value["state"] as KanbanUserAsk["state"];
     const closed = state === "resolved" || state === "cancelled";

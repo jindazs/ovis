@@ -31,6 +31,22 @@ describe("project status and asks store", () => {
     expect(reload().getAsk(legacy.id)).not.toHaveProperty("detail");
   });
 
+  it("uses the card route for older open asks and preserves the route of older recorded answers", () => {
+    const { store, path, reload } = fixture();
+    const open = create(store);
+    const answered = create(store);
+    store.answerAsk(answered.id, 0, answer());
+    const status = store.projectStatus().App!;
+    writeFileSync(path, JSON.stringify({ cards: [], project_status: {
+      App: { ...status, asks: status.asks.map((ask) => ({ ...ask, card_id: "card" })) },
+    } }));
+    const restarted = reload();
+    expect(restarted.getAsk(open.id)).toMatchObject({ route: "card", fallback_ms: 120_000 });
+    expect(restarted.answerAsk(open.id, 0, answer("new-answer"))).toMatchObject({ routing: { phase: "pending" } });
+    expect(restarted.getAsk(answered.id)).toMatchObject({ state: "answered", answer: answer() });
+    expect(restarted.getAsk(answered.id)).not.toHaveProperty("route");
+  });
+
   it("roundtrips reports and every ask state alongside existing cards and requests", () => {
     const { state, path, store, reload } = fixture();
     const card = store.add("Existing card", "", null);
