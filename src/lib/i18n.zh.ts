@@ -37,6 +37,7 @@ import { MEMORY_ZH } from "./i18n/memory.zh.ts";
  * Placeholders in braces keep their English names.
  */
 const BASE: Record<string, string> = {
+  "Disconnected": "已断开连接",
   "Jump to latest": "跳转到最新",
   "File is too large to upload.": "文件过大，无法上传。",
   "Uploading": "正在上传",

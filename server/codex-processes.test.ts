@@ -24,6 +24,7 @@ let root: string;
 let home: string;
 let path: string;
 let screen: string;
+let visibleScreen: string | null;
 let peerScreens: Map<string, string | Error>;
 let foreground: { pid: number; name?: string; argv?: string[] }[];
 let foregrounds: Map<string, { pid: number; name?: string; argv?: string[] }[]>;
@@ -55,6 +56,7 @@ beforeEach(() => {
   db.query("INSERT INTO threads VALUES (?, ?, ?, 0, NULL, 1, 1, 'cli')").run(thread, path, root);
   db.close();
   screen = "";
+  visibleScreen = null;
   title = null;
   unlabelled = false;
   agentFolders = {};
@@ -76,7 +78,7 @@ beforeEach(() => {
       data(socket, chunk) {
         socket.data.buffer += chunk.toString();
         if (!socket.data.buffer.includes("\n")) return;
-        const request = JSON.parse(socket.data.buffer) as { id: string; method: string; params?: { pane_id?: string } };
+        const request = JSON.parse(socket.data.buffer) as { id: string; method: string; params?: { pane_id?: string; source?: string } };
         const peerScreen = peerScreens.get(request.params?.pane_id ?? "");
         if (request.method === "agent.get" && unlabelled) {
           socket.end(`${JSON.stringify({ id: request.id, error: { code: "agent_not_found", message: "outer shell" } })}\n`);
@@ -94,7 +96,7 @@ beforeEach(() => {
         const result = request.method === "pane.get" ? { pane: { pane_id: root, cwd: root, ...(title === null ? {} : { terminal_title: title, terminal_title_stripped: title }), ...(reportedSession === null ? {} : { agent_session: reportedSession }) } }
           : request.method === "agent.get" ? { agent: { terminal_id: root, agent_status: "working", ...agentFolders, ...(title === null ? {} : { terminal_title: title, terminal_title_stripped: title }), ...(reportedSession === null ? {} : { agent_session: reportedSession }) } }
           : request.method === "pane.process_info" ? (own === null ? {} : { process_info: { ...(shellPid === undefined || request.params?.pane_id !== root ? {} : { shell_pid: shellPid }), foreground_processes: own ?? foregrounds.get(request.params?.pane_id ?? "") ?? foreground } })
-          : request.method === "pane.read" ? { read: { text: peerScreen ?? screen } }
+          : request.method === "pane.read" ? { read: { text: peerScreen ?? (request.params?.source === "visible" ? visibleScreen ?? screen : screen) } }
           : request.method === "session.snapshot" ? { snapshot: { panes: [{ pane_id: root, workspace_id: root, tab_id: root, terminal_id: root, agent: "codex", agent_status: "working", cwd: root, focused: false, revision: 0 }], workspaces: [], tabs: [], layouts: [], agents: [] } }
           : null;
         if (result === null) throw new Error(`unexpected RPC ${request.method}`);
@@ -3734,6 +3736,7 @@ describe("a Codex pane whose last answer is shorter than 64 letters and digits b
     competingStore.close();
     const third = "01a0c7a1-56d9-7e20-9f08-fffffffffff2";
     folderThread(third, turn("p2", "Check the third sample.", "The third synthetic conversation records an independent set of measurements across all of its experimental trials."), 5);
+    const newThread = "01a0c7a1-56d9-7e20-9f08-fffffffffff3";
     const registry = join(root, "loaded.json");
     const control = join(home, "app-server-control");
     const locks = join(home, "thread-writer-locks");
@@ -3771,14 +3774,19 @@ describe("a Codex pane whose last answer is shorter than 64 letters and digits b
       "    fcntl.flock(fd, fcntl.LOCK_EX)",
       "    os.set_inheritable(fd, True)",
       "os.execv(sys.argv[1], sys.argv[1:5])",
-    ].join("\n"), process.execPath, fixture, socket, registry, ...[thread, otherThread, third, internal].map((id) => join(locks, `${id}.lock`))], { stdout: "pipe" });
+    ].join("\n"), process.execPath, fixture, socket, registry, ...[thread, otherThread, third, internal, newThread].map((id) => join(locks, `${id}.lock`))], { stdout: "pipe" });
     children.push(child);
     const listThreads = daemonThreads.daemonLoadedCodexThreads;
     const daemonRoot = spyOn(daemonThreads, "daemonLoadedCodexThreads")
       .mockImplementation((home, pids, limit) => listThreads(home, pids, limit, () => daemonDirectory));
     const nativePeer = daemonThreads.sharedCodexPeer;
+    const delayedProof = Promise.withResolvers<void>();
+    let delayProof = false;
     const sharedPeer = spyOn(daemonThreads, "sharedCodexPeer")
-      .mockImplementation((home, tui, worker) => nativePeer(home, tui, worker, () => daemonDirectory));
+      .mockImplementation(async (home, tui, worker) => {
+        if (delayProof) await delayedProof.promise;
+        return nativePeer(home, tui, worker, () => daemonDirectory);
+      });
     try {
       expect(await firstLine(child.stdout)).toBe("READY\n");
       const completed = (turnId: string, prompt: string, reply: string): RolloutRecord[] => [
@@ -3826,10 +3834,23 @@ describe("a Codex pane whose last answer is shorter than 64 letters and digits b
       appendFileSync(path, jsonl(complete, records.length + completed("t2", "Reply with the word done.", "done").length));
       screen = knownScreen;
       expect(codexModule.matchCodexTranscript(screen, [{ path, text: fs.readFileSync(path, "utf8") }])).toBe(path);
+      delayProof = true;
       expect(await resolve()).toBe(path);
       const initial = await conversationModule.paneConversation(root, home);
+      delayProof = false;
+      delayedProof.resolve();
       const prompt = "Measure the effect of the new filter on this synthetic sample.";
       appendFileSync(path, jsonl(completed("t4", prompt, "unused").slice(0, 3), records.length + 2 * complete.length));
+      const blank = "› Ask Codex to do anything\n\n  GPT-6 low · /tmp/proj";
+      const inFlight = (text: string) => `› ${text}\n\n• Working (2s • esc to interrupt)\n\n${blank}`;
+      for (const viewport of [inFlight(prompt), `${knownScreen}\n\n${inFlight(prompt)}`]) {
+        screen = viewport;
+        const justSent = await conversationModule.paneConversation(root, home);
+        expect(justSent.history_id).toBe(initial.history_id);
+        expect(justSent.turns.slice(initial.turns.length)).toContainEqual(expect.objectContaining({
+          role: "user", parts: expect.arrayContaining([expect.objectContaining({ kind: "text", text: prompt })]),
+        }));
+      }
       screen = `› ${prompt}\n\n• I am comparing the partial results in sample guide, and\n\n› Draft for the next turn\n\n  GPT-6 low · /tmp/proj`;
       expect(codexModule.matchCodexTranscript(screen, [path, recent].map((file) => ({ path: file, text: fs.readFileSync(file, "utf8") })))).toBeNull();
       expect(await resolve()).toBe(path);
@@ -3837,21 +3858,62 @@ describe("a Codex pane whose last answer is shorter than 64 letters and digits b
       expect(running.history_id).toBe(initial.history_id);
       expect(running.turns.length).toBeGreaterThan(initial.turns.length);
 
+      const streaming = screen;
+      const tui = foreground[0]!.pid;
+      const samePeer = await nativePeer(home, tui, child.pid, () => daemonDirectory);
+      expect(samePeer).not.toBeNull();
+      const unavailable = () => expect(conversationModule.paneConversation(root, home)).rejects.toMatchObject({ message: "no_session_path" });
+
+      // The old reply is still in recent scrollback even though the TUI has switched.
+      // Read the new viewport before it shows any fragment, with and without a prompt.
+      visibleScreen = inFlight("Review a different experimental setup before continuing.");
+      await unavailable();
+      visibleScreen = blank;
+      await unavailable();
+      visibleScreen = inFlight(`${prompt} Check the control too.`);
+      await unavailable();
+
+      const competing = fs.readFileSync(recent);
+      const competingTurn = completed("competing", prompt, "unused");
+      // The switched-to thread starts before its prompt reaches the rollout.
+      appendFileSync(recent, jsonl(competingTurn.slice(0, 1)));
+      visibleScreen = inFlight(prompt);
+      await unavailable();
+      appendFileSync(recent, jsonl(competingTurn.slice(1, 3), 1));
+      await unavailable();
+      visibleScreen = `${knownScreen}\n\n${inFlight(prompt)}`;
+      await unavailable();
+      visibleScreen = streaming;
+      await unavailable();
+      writeFileSync(recent, competing);
+      const similar = `${prompt} Check the control too.`;
+      appendFileSync(recent, jsonl(completed("similar", similar, "unused").slice(0, 3)));
+      visibleScreen = streaming.replace(prompt, similar);
+      await unavailable();
+      writeFileSync(recent, competing);
+
+      // The same daemon loads an empty /new thread and leaves the older reply in scrollback.
+      folderThread(newThread, [], 6);
+      writeFileSync(registry, JSON.stringify([thread, otherThread, third, newThread]));
+      screen = knownScreen;
+      visibleScreen = blank;
+      await unavailable();
+      expect(foreground[0]!.pid).toBe(tui);
+      expect(await nativePeer(home, tui, child.pid, () => daemonDirectory)).toBe(samePeer);
+      visibleScreen = null;
+
       screen = "• The other workspace sample contains seven synthetic widgets and keeps its own independent conversation history.";
       expect(await resolve()).toBe(recent);
       expect((await conversationModule.paneConversation(root, home)).history_id).not.toBe(initial.history_id);
 
       screen = knownScreen;
       expect(await resolve()).toBe(path);
-      screen = `› ${prompt}\n\n• I am comparing the partial results in sample guide, and\n\n› Draft for the next turn\n\n  GPT-6 low · /tmp/proj`;
-      const competing = fs.readFileSync(recent);
-      appendFileSync(recent, jsonl(completed("competing", prompt, "unused").slice(0, 3)));
-      expect(await resolve()).toBeNull();
-      writeFileSync(recent, competing);
+      screen = streaming;
       expect(await resolve()).toBe(path);
       await connect();
       expect(await resolve()).toBeNull();
     } finally {
+      delayedProof.resolve();
       sharedPeer.mockRestore();
       daemonRoot.mockRestore();
       child.kill();

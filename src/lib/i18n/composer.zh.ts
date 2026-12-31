@@ -7,6 +7,7 @@
  * Register and fixed terms follow ../i18n.zh.ts; a key another feature also uses goes there.
  */
 export const COMPOSER_ZH: Record<string, string> = {
+  "Delivery unconfirmed": "送达未确认",
   "Queued on another connection": "在另一个连接中排队",
   "Answers ×{count}": "回答 ×{count}",
   "Next question": "下一个问题",

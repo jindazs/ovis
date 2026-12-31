@@ -85,7 +85,6 @@ export const KANBAN_ZH: Record<string, string> = {
   "Message dispatcher": "给调度员发消息",
   "Could not read dispatcher chat": "无法读取调度员聊天",
   "Dispatcher transcript unavailable": "调度员对话记录暂不可用",
-  "Delivery unconfirmed": "送达未确认",
   "Not sent. Your draft is kept.": "未发送。草稿已保留。",
   "expires unknown": "到期时间未知",
   "expires {date}": "到期时间 {date}",

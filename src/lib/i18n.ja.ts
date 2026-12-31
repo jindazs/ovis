@@ -35,6 +35,7 @@ import { MEMORY_JA } from "./i18n/memory.ja.ts";
  * in English. Placeholders in braces keep their English names.
  */
 const BASE: Record<string, string> = {
+  "Disconnected": "切断されました",
   "Jump to latest": "最新に移動",
   "File is too large to upload.": "ファイルが大きすぎてアップロードできません。",
   "Uploading": "アップロード中",

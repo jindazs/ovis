@@ -7,6 +7,7 @@
  * Register and fixed terms follow ../i18n.ja.ts; a key another feature also uses goes there.
  */
 export const COMPOSER_JA: Record<string, string> = {
+  "Delivery unconfirmed": "配信未確認",
   "Queued on another connection": "別の接続でキュー待ち",
   "Answers ×{count}": "回答 ×{count}",
   "Next question": "次の質問",

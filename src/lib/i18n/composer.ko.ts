@@ -7,6 +7,7 @@
  * Register and fixed terms follow ../i18n.ko.ts; a key another feature also uses goes there.
  */
 export const COMPOSER_KO: Record<string, string> = {
+  "Delivery unconfirmed": "전송 확인 안 됨",
   "Queued on another connection": "다른 연결에서 대기 중",
   "Answers ×{count}": "답변 ×{count}",
   "Next question": "다음 질문",

@@ -2735,16 +2735,18 @@ async function loadedConversation(screen: string, weighed: readonly string[], ho
   } catch { return null; }
 }
 
-type SharedCodexBinding = {
+type SharedCodexCandidate = {
   terminal: string;
   processes: string;
   birth: number;
-  peer: string;
-  worker: number;
-  thread: string;
   path: string;
   identity: string;
 };
+type SharedCodexProof = {
+  peer: string;
+  worker: number;
+};
+type SharedCodexBinding = SharedCodexCandidate & { proof: Promise<SharedCodexProof | null> };
 const sharedBindings = new Map<string, SharedCodexBinding>();
 
 function rolloutIdentity(path: string): string | null {
@@ -3546,9 +3548,10 @@ function answerKept<Found>(kind: string, paneId: string, weighed: string, weigh:
  * order, the screen again and then the loaded threads again: a thread loaded before that last screen read is
  * then among them.
  */
-async function stillAsWeighed(paneId: string, processes: string, screen: string, home: string, known: ReadonlySet<string>): Promise<boolean> {
+async function stillAsWeighed(paneId: string, processes: string, screen: string, home: string, known: ReadonlySet<string>,
+  source: "recent" | "visible" = "recent"): Promise<boolean> {
   try {
-    const [now, running] = await Promise.all([paneRead({ paneId, source: "recent", lines: 400, stripAnsi: true }), codexProcessesOf(paneId)]);
+    const [now, running] = await Promise.all([paneRead({ paneId, source, lines: 400, stripAnsi: true }), codexProcessesOf(paneId)]);
     if (running.key !== processes || shownScreen(now.text) !== shownScreen(screen)) return false;
     const threads = await loadedRollouts(home);
     return threads !== null && [...threads.keys()].every((path) => known.has(path));
@@ -3673,17 +3676,17 @@ async function withoutStartedThreads(paneId: string, processes: string, screen: 
   } catch { return null; }
 }
 
-/** The prompt just above an in-progress reply and the composer, excluding its unsubmitted draft. */
-function sharedScreenPrompt(screen: string): string | null {
+/** The last committed viewport prompt and whether it has a reply below it. */
+function sharedScreenTurn(screen: string): { prompt: string; reply: boolean } | null {
   const view = footedView(screen.slice(Math.max(0, screen.lastIndexOf("OpenAI Codex (v"))));
   const parts = codexScreenParts(view);
   const markers = parts.flatMap((part, at) => part.prompt && /^[\u203a\u00bb]/.test(part.text) ? [at] : []);
   const composer = markers.at(-1), asked = markers.at(-2);
   // Do not mistake the last committed prompt for the composer in a read that cut off.
   if (composer === undefined || asked === undefined || !parts[composer]!.text.split("\n").some((line) => FOOTER.test(line.trim()))) return null;
-  if (!parts.slice(asked + 1, composer).some((part) => !part.prompt && !part.tool && part.text.trimStart().startsWith("• "))) return null;
-  const shown = collapsed(parts[asked]!.text.slice(1));
-  return shown.length >= 24 ? shown : null;
+  const prompt = collapsed(parts[asked]!.text.slice(1));
+  const reply = parts.slice(asked + 1, composer).some((part) => !part.prompt && !part.tool && shownAnswers(part.text).trim() !== "");
+  return { prompt, reply };
 }
 
 function activePromptBelongs(shown: string, path: string, loaded: ReadonlyMap<string, LoadedThread>, home: string): boolean {
@@ -3704,22 +3707,35 @@ function activePromptBelongs(shown: string, path: string, loaded: ReadonlyMap<st
   } catch { return false; }
 }
 
-async function bindSharedCodex(paneId: string, terminal: string, processes: string, pid: number, birth: number,
-  home: string, path: string): Promise<SharedCodexBinding | null> {
+async function proveSharedCodex(paneId: string, pid: number, home: string, candidate: SharedCodexCandidate): Promise<SharedCodexProof | null> {
+  const { terminal, processes, birth, path, identity } = candidate;
   try {
-    const loaded = await loadedRollouts(home);
-    const holder = loaded?.get(path);
+    const holder = (await loadedRollouts(home))?.get(path);
     const [worker] = holder?.pids ?? [];
-    const thread = rolloutThread(path);
-    if (loaded === null || !holder?.offered || holder.pids.size !== 1 || worker === undefined || thread === null) return null;
+    if (!holder?.offered || holder.pids.size !== 1 || worker === undefined) return null;
     const peer = await sharedCodexPeer(home, pid, worker);
-    const identity = rolloutIdentity(path);
-    if (peer === null || identity === null || processStartIdentity(pid) !== birth) return null;
+    if (peer === null || processStartIdentity(pid) !== birth) return null;
     const current = await codexAgentInfo(paneId);
     if (current.terminal_id !== terminal || (await codexProcessesOf(paneId, current.processRead?.info)).key !== processes
       || processStartIdentity(pid) !== birth || rolloutIdentity(path) !== identity) return null;
-    return { terminal, processes, birth, peer, worker, thread, path, identity };
+    return { peer, worker };
   } catch { return null; }
+}
+
+function bindSharedCodex(paneId: string, pid: number, home: string,
+  candidate: Omit<SharedCodexCandidate, "identity">): void {
+  const identity = rolloutIdentity(candidate.path);
+  if (identity === null || rolloutThread(candidate.path) === null) return;
+  const bound = { ...candidate, identity };
+  // Only a later, inconclusive read needs the proof. A strong match can answer while
+  // the daemon inventory and peer verification run, and a switch replaces this attempt.
+  const proof = proveSharedCodex(paneId, pid, home, bound);
+  const binding = { ...bound, proof };
+  sharedBindings.set(paneId, binding);
+  if (sharedBindings.size > 64) sharedBindings.delete(sharedBindings.keys().next().value!);
+  void proof.then((verified) => {
+    if (verified === null && sharedBindings.get(paneId) === binding) sharedBindings.delete(paneId);
+  });
 }
 
 /**
@@ -3914,7 +3930,10 @@ export async function codexTranscriptPath(paneId: string, cwd: string, home = de
     boundHere = undefined;
     boundNewer = [];
   }
-  const screen = paths.length ? await paneRead({ paneId, source: "recent", lines: 400, stripAnsi: true }) : null;
+  // A shared TUI can keep another thread's rows in scrollback after its picker
+  // switches threads. Only the viewport can corroborate an existing binding.
+  const source = shared === undefined ? "recent" : "visible";
+  const screen = paths.length || shared !== undefined ? await paneRead({ paneId, source, lines: 400, stripAnsi: true }) : null;
   const candidates = paths.flatMap((path) => {
     try { return [{ path, text: codexHistoryTail(path, 1024 * 1024, home) }]; } catch { return []; }
   });
@@ -3931,11 +3950,18 @@ export async function codexTranscriptPath(paneId: string, cwd: string, home = de
         boundNewer = [];
       }
     } else if (retried !== null) {
-      if (!await stillAsWeighed(paneId, processes, screen.text, home, retried.known)) return null;
+      if (!await stillAsWeighed(paneId, processes, screen.text, home, retried.known, source)) return null;
       matched = retried.found;
     }
   }
-  if (matched !== null) {
+  const visibleTurn = shared !== undefined && screen !== null ? sharedScreenTurn(screen.text) : null;
+  const prompt = visibleTurn?.prompt ?? "";
+  // Before the reply begins, an older visible answer cannot settle the thread.
+  // The committed prompt can retain the binding if its active rollout proves it.
+  const needsPromptProof = shared !== undefined && screen !== null && (matched === null || matched === shared.path)
+    && (visibleTurn?.reply === false || shownAnswers(screen.text).trim() === "");
+  if (needsPromptProof && (prompt.length < 24 || agent.agent_status !== "working" || elsewhere)) return null;
+  if (!needsPromptProof && matched !== null) {
     if (matched === addedResume && screen !== null) {
       // This thread was offered by argv, not by the folder. A picker can load a
       // different thread from outside the folder that shows the same answer.
@@ -3943,19 +3969,15 @@ export async function codexTranscriptPath(paneId: string, cwd: string, home = de
       if (loaded === null
         || ([...loaded.keys()].some((path) => path !== matched)
           && await loadedConversation(screen.text, paths.filter((path) => path !== matched), home, loaded) !== matched)
-        || !await stillAsWeighed(paneId, processes, screen.text, home, new Set(loaded.keys()))) {
+        || !await stillAsWeighed(paneId, processes, screen.text, home, new Set(loaded.keys()), source)) {
         boundRollouts.delete(paneId);
         return null;
       }
     }
     if (shared?.path !== matched) {
       sharedBindings.delete(paneId);
-      if (sharedTui !== undefined && tuiBirth !== null && screen !== null && !elsewhere) {
-        const linked = await bindSharedCodex(paneId, agent.terminal_id, processes, sharedTui.pid, tuiBirth, home, matched);
-        if (linked !== null) {
-          sharedBindings.set(paneId, linked);
-          if (sharedBindings.size > 64) sharedBindings.delete(sharedBindings.keys().next().value!);
-        }
+      if (sharedTui !== undefined && tuiBirth !== null && !elsewhere) {
+        bindSharedCodex(paneId, sharedTui.pid, home, { terminal: agent.terminal_id, processes, birth: tuiBirth, path: matched });
       }
     }
     boundRollouts.delete(paneId);
@@ -3963,17 +3985,17 @@ export async function codexTranscriptPath(paneId: string, cwd: string, home = de
     if (boundRollouts.size > 64) boundRollouts.delete(boundRollouts.keys().next().value!);
     return inferred(matched);
   }
-  if (screen !== null && (listed || crowded) && candidates.length === paths.length && !agent.nestedTerminal && !agent.unlabelled && (resumed === null || resumedPath !== null)
+  if (!needsPromptProof && screen !== null && (listed || crowded) && candidates.length === paths.length && !agent.nestedTerminal && !agent.unlabelled && (resumed === null || resumedPath !== null)
     && !elsewhere) {
     const tied = await lastTurnConversation(paneId, processes, screen.text, candidates, resumedPath, folderRollouts, home, crowded);
     if (tied !== null) {
-      if (!await stillAsWeighed(paneId, processes, screen.text, home, tied.known)) return null;
+      if (!await stillAsWeighed(paneId, processes, screen.text, home, tied.known, source)) return null;
       if (boundHere !== undefined && boundHere.path !== tied.found) boundRollouts.delete(paneId);
       return inferred(tied.found);
     }
   }
   const unsure = [...new Set([...boundNewer, ...(resumedPath !== null ? resumedNewer : [])])];
-  if (unsure.length > 0) {
+  if (!needsPromptProof && unsure.length > 0) {
     const own = [boundHere?.path, resumedPath].filter((path): path is string => typeof path === "string");
     const claimed = await claimedByOtherPanes(paneId, cwd, unsure, own, firsts, home, panes);
     boundNewer = theirs(boundNewer, paneId, claimed);
@@ -3983,32 +4005,33 @@ export async function codexTranscriptPath(paneId: string, cwd: string, home = de
   // Without a current match, neither the launch argv nor the old screen breaks that tie.
   const local = open.size === 0 && !elsewhere;
   const loaded = local && (boundHere !== undefined || resumedPath !== null || shared !== undefined) ? await loadedRollouts(home) : null;
-  if (screen !== null && loaded !== null && [...loaded.keys()].some((path) => !paths.includes(path))) {
+  if (!needsPromptProof && screen !== null && loaded !== null && [...loaded.keys()].some((path) => !paths.includes(path))) {
     const found = await loadedConversation(screen.text, paths, home, loaded);
     if (found !== null) return inferred(found);
   }
   if (shared !== undefined && sharedTui !== undefined && !elsewhere && screen !== null && agent.agent_status === "working") {
-    const peer = await sharedCodexPeer(home, sharedTui.pid, shared.worker);
-    const identity = rolloutIdentity(shared.path);
-    const prompt = sharedScreenPrompt(screen.text);
-    if (peer !== shared.peer || identity !== shared.identity || rolloutThread(shared.path) !== shared.thread || codexRolloutPath(shared.path, home) !== shared.path) {
-      sharedBindings.delete(paneId);
-    } else if (prompt !== null && loaded !== null) {
+    if (rolloutIdentity(shared.path) !== shared.identity || codexRolloutPath(shared.path, home) !== shared.path) {
+      if (sharedBindings.get(paneId) === shared) sharedBindings.delete(paneId);
+    } else if (prompt.length >= 24 && loaded !== null) {
+      const proof = await shared.proof;
       const holder = loaded.get(shared.path);
-      if (holder?.offered && holder.pids.size === 1 && holder.pids.has(shared.worker)
+      if (proof !== null && holder?.offered && holder.pids.size === 1 && holder.pids.has(proof.worker)
+        && await sharedCodexPeer(home, sharedTui.pid, proof.worker) === proof.peer
         && activePromptBelongs(prompt, shared.path, loaded, home)) {
         const current = await codexAgentInfo(paneId);
-        const now = await paneRead({ paneId, source: "recent", lines: 400, stripAnsi: true });
+        const now = sharedScreenTurn((await paneRead({ paneId, source: "visible", stripAnsi: true })).text);
         if (current.terminal_id === shared.terminal && current.agent_status === "working"
           && (await codexProcessesOf(paneId, current.processRead?.info)).key === shared.processes
           && processStartIdentity(sharedTui.pid) === shared.birth && rolloutIdentity(shared.path) === shared.identity
-          && sharedScreenPrompt(now.text) === prompt && await sharedCodexPeer(home, sharedTui.pid, shared.worker) === shared.peer) {
+          && now?.prompt === prompt && await sharedCodexPeer(home, sharedTui.pid, proof.worker) === proof.peer
+          && sharedBindings.get(paneId) === shared) {
           proofs?.set(shared.path, shared.identity);
           return inferred(shared.path);
         }
       }
     }
   }
+  if (needsPromptProof) return null;
   // A different pane's cached binding does not prove it still holds the thread.
   const plausible = [...new Set([...paths, ...(loaded?.keys() ?? [])])];
   const onlyPlausible = (path: string) => listed && loaded !== null && plausible.every((candidate) => candidate === path);

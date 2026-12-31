@@ -33,6 +33,7 @@ import { MEMORY_KO } from "./i18n/memory.ko.ts";
  * braces keep their English names.
  */
 const BASE: Record<string, string> = {
+  "Disconnected": "연결 끊김",
   "Jump to latest": "최신 메시지로 이동",
   "File is too large to upload.": "파일이 너무 커서 업로드할 수 없습니다.",
   "Uploading": "올리는 중",
