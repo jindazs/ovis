@@ -59,3 +59,36 @@ describe("whole rendered assistant messages during a tool run", () => {
     expect(matchCodexTranscript(screen("확인했습니다."), [candidate("short", "**확인했습니다.**")])).toBeNull();
   });
 });
+
+describe("file labels in a narrow Codex TUI", () => {
+  const withPath = (path: string) => [
+    "**Validation is complete.** The fallback keeps the editor open while the index rebuilds.",
+    "",
+    `See [setup.ts](${path}) for the retry settings and the rollback instructions.`,
+  ].join("\n");
+  const rows = [
+    "• Validation is complete. The fallback keeps",
+    "  the editor open while the index rebuilds.",
+    "",
+    "  See setup.ts for the retry settings and the",
+    "  rollback instructions.",
+    "",
+    "──────────────────────────────────────────────────────────",
+    "› Ask Codex to do anything",
+    "──────────────────────────────────────────────────────────",
+  ];
+  const stored = candidate("main", withPath("/tmp/project/setup.ts"));
+
+  it("matches the complete Markdown reply when the TUI displays only the file label", () => {
+    expect(matchCodexTranscript(rows.join("\n"), [stored])).toBe("main");
+  });
+
+  it("refuses different link destinations that render as the same complete reply", () => {
+    expect(matchCodexTranscript(rows.join("\n"), [stored, candidate("fork", withPath("/tmp/other/setup.ts"))])).toBeNull();
+  });
+
+  it("does not mistake an indented list bullet in a clipped answer or prompt for an answer start", () => {
+    const clipped = ["› Summarize the retry settings", "    while the index rebuilds.", "", `  ${rows[0]}`, ...rows.slice(1)];
+    expect(matchCodexTranscript(clipped.join("\n"), [stored])).toBeNull();
+  });
+});

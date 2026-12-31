@@ -44,7 +44,8 @@ async function setup(withObserver = true, initiallyShown = true, initial = conve
   spyOn(page.window, "requestAnimationFrame").mockImplementation((callback) => { const id = ++frameId as unknown as Frame; frames.set(id, callback); return id; });
   spyOn(page.window, "cancelAnimationFrame").mockImplementation((id) => { frames.delete(id); });
   const read = spyOn(api, "fetchPaneConversation").mockResolvedValue(initial);
-  spyOn(api, "fetchPanePending").mockResolvedValue(null);
+  const pending = spyOn(api, "fetchPanePending").mockResolvedValue(null);
+  const openTerminal = mock(() => {});
   const handlers = new Set<(message: ServerMessage) => void>();
   const socket: HomeSocket = {
     connected: true, attach() {}, detach() {}, watchConversation() {},
@@ -56,7 +57,7 @@ async function setup(withObserver = true, initiallyShown = true, initial = conve
   };
   function Harness({ shown, pane }: { shown: boolean; pane: string }) {
     const chat = useHomeChat(socket, pane, "fixture", shown, "idle");
-    return createElement(HomeChat, { shown, paneId: pane, dispatcher: null, chat, inputRef: useRef(null), onChoose() {} });
+    return createElement(HomeChat, { shown, paneId: pane, dispatcher: null, chat, inputRef: useRef(null), onChoose() {}, onOpenTerminal: openTerminal });
   }
   const render = (shown = true, pane = "fake-scroll:p1") => currentPage.render(createElement(SettingsProvider, { children: createElement(Harness, { shown, pane }) }));
   await render(initiallyShown);
@@ -66,15 +67,87 @@ async function setup(withObserver = true, initiallyShown = true, initial = conve
     scrollTop: { configurable: true, get: () => top, set: (value: number) => { top = Math.max(0, Math.min(value, height - viewport)); } },
   });
   const dispatch = async (target: EventTarget, name: string) => act(async () => { target.dispatchEvent(new currentPage.window.Event(name) as unknown as Event); });
+  const refresh = async (pane = "fake-scroll:p1") => act(async () => {
+    for (const handler of handlers) handler({ type: "conversation-changed", pane_id: pane, signature: "next" });
+  });
   return {
-    page, log, observed, disconnect, render, resize: async () => act(async () => { resize(); }),
+    page, log, observed, disconnect, render, read, pending, openTerminal, refresh, resize: async () => act(async () => { resize(); }),
     height: (value: number) => { height = value; }, viewport: (value: number) => { viewport = value; },
     scroll: async (value: number) => { log.scrollTop = value; await dispatch(log, "scroll"); },
     dispatch, frames: async () => act(async () => { const pending = [...frames.values()]; frames.clear(); for (const callback of pending) callback(0); }),
-    async turn(next = conversation("Next")) { read.mockResolvedValue(next); await act(async () => { for (const handler of handlers) handler({ type: "conversation-changed", pane_id: "fake-scroll:p1", signature: "next" }); }); },
+    async turn(next = conversation("Next")) { read.mockResolvedValue(next); await refresh(); },
   };
 }
-const conversation = (text: string): ConversationResponse => ({ source: "claude-transcript", turns: [{ role: "assistant", ts: text, parts: [{ kind: "text", text }] }] });
+const conversation = (text: string, history_id = "history-one"): ConversationResponse => ({
+  source: "claude-transcript", history_id, turns: [{ role: "assistant", ts: text, parts: [{ kind: "text", text }] }],
+});
+
+describe("Home chat transcript identity", () => {
+  it("clears the previous history on scrollback fallback and offers the terminal", async () => {
+    const view = await setup();
+    expect(view.log.textContent).toContain("First");
+    await view.turn({ source: "scrollback", turns: conversation("Unverified").turns, unavailable: "not_found" });
+    expect(view.log.querySelector(".home-turn")).toBeNull();
+    expect(view.page.container.textContent).toContain("Could not read dispatcher chat");
+    const open = [...view.page.container.querySelectorAll("button")].find((button) => button.textContent === "Terminal");
+    expect(open).toBeDefined();
+    await act(async () => { open!.click(); });
+    expect(view.openTerminal).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the previous history with a notice on request failure and clears the notice on recovery", async () => {
+    const view = await setup();
+    view.read.mockRejectedValue(new Error("offline"));
+    await view.refresh();
+    expect(view.log.textContent).toContain("First");
+    expect(view.page.container.textContent).toContain("Could not read dispatcher chat");
+    const open = [...view.page.container.querySelectorAll("button")].find((button) => button.textContent === "Terminal");
+    expect(open).toBeDefined();
+    await act(async () => { open!.click(); });
+    expect(view.openTerminal).toHaveBeenCalledTimes(1);
+    await view.turn(conversation("Recovered"));
+    expect(view.log.textContent).toContain("Recovered");
+    expect(view.page.container.textContent).not.toContain("Could not read dispatcher chat");
+  });
+
+  it("updates the verified transcript when the pending list fails", async () => {
+    const view = await setup();
+    view.pending.mockRejectedValue(new Error("queue unavailable"));
+    await view.turn(conversation("Verified reply"));
+    expect(view.log.textContent).toContain("Verified reply");
+    expect(view.log.textContent).not.toContain("First");
+    expect(view.page.container.textContent).not.toContain("Could not read dispatcher chat");
+  });
+
+  it("replaces a same-pane history and ignores the earlier outstanding read", async () => {
+    const view = await setup();
+    const old = Promise.withResolvers<ConversationResponse>();
+    const newest = Promise.withResolvers<ConversationResponse>();
+    view.read.mockReturnValueOnce(old.promise);
+    await view.refresh();
+    view.read.mockReturnValue(newest.promise);
+    await view.refresh();
+    await act(async () => { old.resolve(conversation("Late history")); });
+    expect(view.log.textContent).not.toContain("Late history");
+    await act(async () => { newest.resolve(conversation("New history", "history-two")); });
+    expect(view.log.textContent).toContain("New history");
+    expect(view.log.textContent).not.toContain("First");
+  });
+
+  it("hides the old pane immediately and ignores its late response", async () => {
+    const view = await setup();
+    const old = Promise.withResolvers<ConversationResponse>();
+    const next = Promise.withResolvers<ConversationResponse>();
+    view.read.mockReturnValueOnce(old.promise).mockReturnValue(next.promise);
+    await view.refresh();
+    await view.render(true, "fake-scroll:p2");
+    expect(view.log.querySelector(".home-turn")).toBeNull();
+    await act(async () => { next.resolve(conversation("Other pane")); });
+    await act(async () => { old.resolve(conversation("Late pane")); });
+    expect(view.log.textContent).toContain("Other pane");
+    expect(view.log.textContent).not.toContain("Late pane");
+  });
+});
 
 describe("Home chat scroll following", () => {
   it("opens at bottom and follows new turns without mistaking its scroll event for reading up", async () => {

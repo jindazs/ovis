@@ -15,7 +15,7 @@ const CHOICE_KEY = "ovis.home.dispatcher";
 const SPLIT_KEY = "ovis.home.split";
 const read = (key: string) => { try { return window.localStorage.getItem(key); } catch { return null; } };
 const save = (key: string, value: string) => { try { window.localStorage.setItem(key, value); } catch { /* usable without storage */ } };
-export interface HomeScreenProps { socket: HomeSocket | null; snapshot: SessionSnapshot | null; onOpenPane(pane: string): void; onBoard(focusCardId?: string): void }
+export interface HomeScreenProps { socket: HomeSocket | null; snapshot: SessionSnapshot | null; onOpenPane(pane: string, view?: "terminal"): void; onBoard(focusCardId?: string): void }
 export function HomeScreen(props: HomeScreenProps) { return <MachineContext.Provider value="local"><HomeContent {...props} /></MachineContext.Provider>; }
 function HomeContent({ socket, snapshot, onOpenPane, onBoard }: HomeScreenProps) {
   const t = useT();
@@ -55,6 +55,7 @@ function HomeContent({ socket, snapshot, onOpenPane, onBoard }: HomeScreenProps)
       onPointerMove={(event) => { if (!event.currentTarget.hasPointerCapture(event.pointerId)) return; const rect = host.current!.getBoundingClientRect(); if (rect.width > 0) resize((event.clientX - rect.left) / rect.width); }}
       onPointerUp={(event) => event.currentTarget.releasePointerCapture(event.pointerId)} />}
     <div className="home-chat-pane" hidden={!split && tab !== "chat"}><HomeChat shown={split || tab === "chat"} dispatcher={dashboard?.dispatcher ?? null} paneId={paneId} chat={chat} inputRef={inputRef}
+      onOpenTerminal={paneId === null ? undefined : () => onOpenPane(paneId, "terminal")}
       onChoose={(id) => { setChoice(id); save(CHOICE_KEY, id); }} /></div>
     {!split && <nav className="home-switcher" aria-label={t("Home panes")}><button type="button" aria-pressed={tab === "dashboard"} onClick={() => setTab("dashboard")}>{t("Dashboard")}</button><button type="button" aria-pressed={tab === "chat"} onClick={() => setTab("chat")}>{t("Chat")}{chat.pending.length > 0 && <span className="home-queue-count" role="status" aria-label={t("{count} messages waiting to send", { count: chat.pending.length })}>{chat.pending.length}</span>}{chat.unread && <span className="home-unread" role="img" aria-label={t("Unread dispatcher message")} />}</button></nav>}
   </div>;

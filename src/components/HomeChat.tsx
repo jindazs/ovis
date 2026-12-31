@@ -19,9 +19,9 @@ import { MicButton, VoiceRecordingPill, useDictation } from "./VoiceInput.tsx";
 
 export interface HomeChatProps {
   shown: boolean; dispatcher: DispatcherInfo | null; paneId: string | null; chat: ReturnType<typeof useHomeChat>;
-  inputRef: RefObject<HTMLTextAreaElement | null>; onChoose(pane: string): void;
+  inputRef: RefObject<HTMLTextAreaElement | null>; onChoose(pane: string): void; onOpenTerminal?: () => void;
 }
-export function HomeChat({ shown, dispatcher, paneId, chat, inputRef, onChoose }: HomeChatProps) {
+export function HomeChat({ shown, dispatcher, paneId, chat, inputRef, onChoose, onOpenTerminal }: HomeChatProps) {
   const t = useT();
   const machineId = useMachineId();
   const files = useRef<HTMLInputElement>(null);
@@ -73,7 +73,7 @@ export function HomeChat({ shown, dispatcher, paneId, chat, inputRef, onChoose }
     toBottom();
     const frame = window.requestAnimationFrame(() => { if (follows.current) toBottom(); });
     return () => window.cancelAnimationFrame(frame);
-  }, [shown, paneId, toBottom]);
+  }, [shown, paneId, chat.historyId, toBottom]);
   useLayoutEffect(() => { if (follows.current) toBottom(); }, [chat.turns, chat.pending, toBottom]);
   useEffect(() => {
     const resume = () => { if (follows.current) toBottom(); };
@@ -136,6 +136,9 @@ export function HomeChat({ shown, dispatcher, paneId, chat, inputRef, onChoose }
       </div>
       {away && (chat.turns.length > 0 || chat.pending.length > 0) && <button type="button" className="btn home-jump-latest" aria-label={t("Jump to latest")} onClick={() => { follows.current = true; setAway(false); toBottom(); }}><ArrowDown aria-hidden="true" />{t("Jump to latest")}</button>}
     </div>
+    {chat.unavailable && <div className="home-chat-notice" role="status">{t("Could not read dispatcher chat")}
+      {onOpenTerminal && <button type="button" className="btn btn-ghost" onClick={onOpenTerminal}>{t("Terminal")}</button>}
+    </div>}
     {chat.error && <p className="home-chat-notice" role="alert">{chat.error}</p>}
     {chat.sent && <p className="home-chat-notice" role="status">{t("Message queued")}</p>}
     {request && <div className="home-approval-actions"><p className="home-approval-request">{request}</p><button type="button" className="btn" disabled={!chat.ready || chat.sending} onClick={() => void chat.decideApproval("approve")}>{t("Approve")}</button><button type="button" className="btn" disabled={!chat.ready || chat.sending} onClick={() => void chat.decideApproval("hold")}>{t("Hold")}</button></div>}

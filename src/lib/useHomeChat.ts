@@ -1,7 +1,8 @@
 /** A Home chat owns a normal socket attachment and never retries a submission. */
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import type { ConversationTurn, ConversationResponse, PanePendingResponse, PendingMessage } from "../../shared/protocol.ts";
+import type { ConversationResponse, ConversationTurn, PendingMessage } from "../../shared/protocol.ts";
 import type { HerdrSocket } from "./ws.ts";
+import { withChatReadDeadline } from "./chatReadDeadline.ts";
 import { MAX_COMPOSER_CHARS, composerMessage, composerPayload, imageMention } from "./compose.ts";
 import { ApiError, approvePane, fetchPaneConversation, fetchPanePending } from "./api.ts";
 import { usePageVisible } from "./visibility.ts";
@@ -18,6 +19,14 @@ import { t, currentLocale } from "./i18n.ts";
 const drafts = new Map<string, string>();
 const agentOnlyDrafts = new Set<string>();
 const POLL_MS = 3000;
+const NO_TURNS: readonly ConversationTurn[] = [];
+interface HomeTranscript {
+  pane: string;
+  lifetime: string | undefined;
+  historyId?: string;
+  turns: readonly ConversationTurn[];
+  unavailable: boolean;
+}
 export type HomeSocket = Pick<HerdrSocket, "attach" | "detach" | "watchConversation" | "on" | "onDisconnect" | "outputAcknowledgement" | "connected" | "canInput" | "canQueueMessages" | "submit" | "pendingAction">;
 export function useHomeChat(socket: HomeSocket | null, paneId: string | null, lifetime: string | undefined, chatVisible: boolean, agentStatus: string | null) {
   const [refreshApproval, setRefreshApproval] = useState(0);
@@ -49,8 +58,11 @@ export function useHomeChat(socket: HomeSocket | null, paneId: string | null, li
   const attachments = useSyncExternalStore(watchHomeAttachments, () => homeAttachments(paneId));
   const [attachmentNote, setAttachmentNote] = useState<string | null>(null);
   const [draft, setText] = useState(() => paneId ? drafts.get(paneId) ?? "" : "");
-  const [turns, setTurns] = useState<ConversationTurn[]>([]);
-  const [readError, setReadError] = useState<string | null>(null);
+  const [transcript, setTranscript] = useState<HomeTranscript | null>(null);
+  const currentTranscript = transcript?.pane === paneId && transcript.lifetime === lifetime ? transcript : null;
+  const turns = currentTranscript?.turns ?? NO_TURNS;
+  const historyId = currentTranscript?.historyId;
+  const unavailable = currentTranscript?.unavailable ?? false;
   const [error, setError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [ready, setReady] = useState(false);
@@ -102,7 +114,7 @@ export function useHomeChat(socket: HomeSocket | null, paneId: string | null, li
       }) ?? null;
     },
   });
-  useEffect(() => { setListed(null); setText(paneId ? drafts.get(paneId) ?? "" : ""); setTurns([]); setUnread(false); setError(null); setReadError(null); setAttachmentNote(null); setDismissed(null); setSent(false); }, [paneId, lifetime]);
+  useEffect(() => { setListed(null); setText(paneId ? drafts.get(paneId) ?? "" : ""); setTranscript(null); setUnread(false); setError(null); setAttachmentNote(null); setDismissed(null); setSent(false); }, [paneId, lifetime]);
   useEffect(() => { if (chatVisible) setUnread(false); }, [chatVisible]);
   useEffect(() => {
     const current = ++generation.current;
@@ -137,33 +149,57 @@ export function useHomeChat(socket: HomeSocket | null, paneId: string | null, li
     let live = true;
     let reading = false;
     let again = false;
+    let change = 0;
     let previous: string | null = null;
     let deferred: { ids: string; skips: number; since: number } | null = null;
     const abort = new AbortController();
     const read = async () => {
       if (reading) { again = true; return; }
       reading = true;
+      const observed = change;
+      const current = () => live && paneRef.current === paneId && observed === change;
+      const scope = session?.scope ?? null;
+      const ownIds = () => pendingMessages.read(paneStorageId("local", paneId)).filter((message) =>
+        message.serverOwned && pendingMessages.isOwned(paneStorageId("local", paneId), message.id, scope)).map((message) => message.id);
       try {
-        let response: ConversationResponse | undefined;
-        let failed = false;
-        try { response = await fetchPaneConversation(paneId, "local", { signal: abort.signal }); }
-        catch { failed = true; }
-        // Read after the transcript, behind delivery in the pane lane. Publish both together.
-        let queue: PanePendingResponse | null = null;
-        try { queue = await fetchPanePending(paneId, abort.signal); }
-        catch { failed = true; }
-        if (!live) return;
-        if (queue) setListed({ pane: paneId, messages: queue.messages });
-        setReadError(failed ? t("Could not read dispatcher chat") : null);
-        if (!response || failed) return;
-        const queueIds = queue ? new Set(queue.messages.map((message) => message.id)) : null;
+        const response = await withChatReadDeadline((signal) => fetchPaneConversation(paneId, "local", { signal }), undefined, abort.signal).catch(() => null);
+        if (!current()) return;
+        const available = response !== null && response.source !== "scrollback" && response.unavailable === undefined;
+        const publish = (answer: ConversationResponse) => {
+          const revision = transcriptRevision(answer.history_id, answer.turns);
+          if (previous !== null && revision !== previous && !shown.current) setUnread(true);
+          previous = revision;
+          setTranscript({ pane: paneId, lifetime, historyId: answer.history_id, turns: answer.turns, unavailable: false });
+        };
+        const waitsForQueue = available && socket?.connected === true && ownIds().length > 0;
+        if (response === null) {
+          setTranscript((shown) => shown?.pane === paneId && shown.lifetime === lifetime
+            ? { ...shown, unavailable: true }
+            : { pane: paneId, lifetime, turns: NO_TURNS, unavailable: true });
+        } else if (!available) {
+          previous = null;
+          deferred = null;
+          setTranscript({ pane: paneId, lifetime, turns: NO_TURNS, unavailable: true });
+        } else if (waitsForQueue) {
+          setTranscript((shown) => shown?.pane === paneId && shown.lifetime === lifetime && shown.historyId === response.history_id
+            ? { ...shown, unavailable: false }
+            : null);
+        } else {
+          publish(response);
+          deferred = null;
+        }
+        // Read behind delivery in the pane lane. A slow or failed list only delays the bounded
+        // receipt check for messages this connection owns.
+        const queue = await withChatReadDeadline((signal) => fetchPanePending(paneId, signal), POLL_MS, abort.signal).catch(() => null);
+        if (!current()) return;
+        if (queue?.pane_id === paneId) setListed({ pane: paneId, messages: queue.messages });
+        if (!waitsForQueue) return;
+        const queueIds = queue?.pane_id === paneId ? new Set(queue.messages.map((message) => message.id)) : null;
         // Only this live connection can still supply an own receipt. Give it at most two
         // reads or six seconds for the same missing IDs, then resume the transcript without
         // settling the saved rows: an HTTP omission never proves delivery or withdrawal.
-        const scope = session?.scope ?? null;
         const missing = queueIds && socket?.connected
-          ? pendingMessages.read(paneStorageId("local", paneId)).filter((message) => message.serverOwned
-            && pendingMessages.isOwned(paneStorageId("local", paneId), message.id, scope) && !queueIds.has(message.id)).map((message) => message.id).sort()
+          ? ownIds().filter((id) => !queueIds.has(id)).sort()
           : [];
         if (missing.length === 0) deferred = null;
         else {
@@ -171,19 +207,19 @@ export function useHomeChat(socket: HomeSocket | null, paneId: string | null, li
           if (deferred?.ids !== ids) deferred = { ids, skips: 0, since: now };
           if (deferred.skips < 2 && now - deferred.since < 2 * POLL_MS) { deferred.skips++; return; }
         }
-        const revision = assistantRevision(response.turns);
-        if (previous !== null && revision !== previous && !shown.current) setUnread(true);
-        previous = revision;
-        setTurns(response.turns);
-      } catch { if (live) setReadError(t("Could not read dispatcher chat")); }
-      finally { reading = false; if (again && live) { again = false; void read(); } }
+        publish(response);
+      } finally { reading = false; if (again && live) { again = false; void read(); } }
     };
-    const off = socket?.on((message) => { if ((message.type === "conversation-changed" || message.type === "pending-messages") && message.pane_id === paneId) void read(); });
+    const off = socket?.on((message) => {
+      if ((message.type !== "conversation-changed" && message.type !== "pending-messages") || message.pane_id !== paneId) return;
+      if (message.type === "conversation-changed") change++;
+      void read();
+    });
     void read();
     const timer = window.setInterval(() => void read(), POLL_MS);
     return () => { live = false; abort.abort(); off?.(); window.clearInterval(timer); };
   }, [paneId, lifetime, socket, visible, session, refreshApproval]);
-  const revision = assistantRevision(turns);
+  const revision = transcriptRevision(historyId, turns);
   const approvalRequest = dismissed === revision ? null : homeApprovalRequest(turns, agentStatus);
   const approval = approvalRequest?.text ?? null;
   const sendApproval = async (text: string, action: () => Promise<{ send?: import("../../shared/protocol.ts").PaneSendResponse; duplicate?: true }>, reload?: () => void): Promise<boolean> => {
@@ -257,5 +293,9 @@ export function useHomeChat(socket: HomeSocket | null, paneId: string | null, li
       return false;
     } finally { if (current === generation.current) { lock.current = false; setSending(false); } }
   }, [socket, paneId, draft, revision, setDraft, attachments, session]);
-  return { connected: socket?.connected ?? false, pending, readOnlyIds, actOnPending, queueUnsaved: pendingMessages.isUnsaved(owner), pendingBusy: (id: string) => pendingMessages.isBusy(owner, id), attachments, attachmentNote, addFiles, removeFile, draft, setDraft, turns, error: error ?? readError, sending, ready, unread, approval, decideApproval, sendApproval, send, sent };
+  return { connected: socket?.connected ?? false, pending, readOnlyIds, actOnPending, queueUnsaved: pendingMessages.isUnsaved(owner), pendingBusy: (id: string) => pendingMessages.isBusy(owner, id), attachments, attachmentNote, addFiles, removeFile, draft, setDraft, turns, historyId, unavailable, error, sending, ready, unread, approval, decideApproval, sendApproval, send, sent };
+}
+
+function transcriptRevision(historyId: string | undefined, turns: readonly ConversationTurn[]): string {
+  return JSON.stringify([historyId, assistantRevision(turns)]);
 }

@@ -5,7 +5,7 @@ import { open, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import nodePath, { isAbsolute, join, type PlatformPath } from "node:path";
 import { pathToFileURL } from "node:url";
-import { parseMarkdown, shownText, type InlineNode } from "../shared/markdown.ts";
+import { parseMarkdown, shownText, type InlineNode, type MarkdownBlock } from "../shared/markdown.ts";
 import type { ConversationPart, ConversationTurn, HerdrPane } from "../shared/protocol.ts";
 import { patchFiles, patchText } from "../shared/patch.ts";
 import { processStartedAt, processStartIdentity, processStartLowerBound, processStartUpperBound } from "./process-start.ts";
@@ -1126,10 +1126,11 @@ function completedRowsMatch(answer: string, screen: string): boolean {
 }
 
 /** Codex repeats a bare URL's destination even when its label is already that URL. */
-function codexShownText(nodes: InlineNode[]): string | null {
+function codexShownText(nodes: InlineNode[], fileLabels: boolean): string | null {
   const rendered = (node: InlineNode): InlineNode => {
     if (node.type === "link" || node.type === "file") {
       const label = shownText(node.children);
+      if (fileLabels && node.type === "file" && label !== null) return { type: "text", value: label };
       const target = node.type === "link" ? node.href : node.written ?? node.path;
       if (label === target) return { type: "text", value: `${label} (${target})` };
     }
@@ -1141,26 +1142,34 @@ function codexShownText(nodes: InlineNode[]): string | null {
 
 function completedAnswerMatches(answer: string, screen: string): boolean {
   if (completedRowsMatch(answer, screen)) return true;
+  const blocks = parseMarkdown(answer);
+  // The TUI can draw a file link as its label alone. Compare the entire rendered
+  // answer in either format, so two rollouts with the same labels still compete.
+  return renderedAnswerMatches(blocks, screen, false)
+    || (answer.includes("](") && renderedAnswerMatches(blocks, screen, true));
+}
+
+function renderedAnswerMatches(blocks: readonly MarkdownBlock[], screen: string, fileLabels: boolean): boolean {
   const words: string[] = [];
   let table = false;
-  for (const block of parseMarkdown(answer)) {
+  for (const block of blocks) {
     if (block.type === "paragraph") {
       for (const line of block.lines) {
-        const text = codexShownText(line);
+        const text = codexShownText(line, fileLabels);
         if (text === null) return false;
         words.push(text);
       }
     } else if (block.type === "table") {
       table = true;
       for (const row of [block.header, ...block.rows]) {
-        const cells = row.map(codexShownText);
+        const cells = row.map((cell) => codexShownText(cell, fileLabels));
         if (cells.some((cell) => cell === null)) return false;
         words.push(cells.join(" "));
       }
     } else if (block.type === "list" && block.ordered) {
       for (const [index, item] of block.items.entries()) {
         if (item.checked !== undefined || item.blocks?.length) return false;
-        const text = codexShownText(item.content);
+        const text = codexShownText(item.content, fileLabels);
         if (text === null) return false;
         words.push(`${(block.start ?? 1) + index}. ${text}`);
       }
