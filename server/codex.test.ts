@@ -1456,6 +1456,13 @@ describe("a Codex pane whose last answer is shorter than 64 letters and digits (
     expect(footedShortTranscript(shortAnswerScreen(prompt, "ok", { hint: "← for agents · ? for shortcu" }), candidates, owners)).toBe(path);
   });
 
+  it("weighs a competing answer that records a literal copy of the Codex turn tip", () => {
+    const tip = "  └ Tip: Press ⌃o to copy the latest agent response as Markdown.";
+    const screen = shortAnswerScreen(prompt, `ok\n${tip}`);
+    const literalTip = { path: other, text: shortTurn("t2", prompt, `ok\n${tip}`) };
+    expect(footedShortTranscript(screen, [...candidates, literalTip], both)).toBeNull();
+  });
+
   it("binds a prompt or an answer the pane wraps, inside a word too", () => {
     const long = "Reply with just the word ok about electroencephalography and nothing else.";
     const wrappedPrompt = shortAnswerScreen(long, "ok").replace(`› ${long}`, "› Reply with just the word ok about electroencephalo\n  graphy and nothing else.");

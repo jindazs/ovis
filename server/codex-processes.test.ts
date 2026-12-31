@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import { appendFileSync, closeSync, mkdirSync, mkdtempSync, openSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -3715,6 +3716,80 @@ describe("a Codex pane whose last answer is shorter than 64 letters and digits b
     "  GPT-6-Luna low · /tmp/proj · Reply with one word",
     "  ← for agents · ? for shortcuts",
   ].join("\n");
+
+  heldIt("binds a Codex 0.180 daemon's completed chat beside its internal writer lock", async () => {
+    foreground = live;
+    const internal = "01a0c7a1-56d9-7e20-9f08-ffffffffffff";
+    const registry = join(root, "loaded.json");
+    const control = join(home, "app-server-control");
+    const locks = join(home, "thread-writer-locks");
+    mkdirSync(control);
+    mkdirSync(locks);
+    const advertised = join(fs.realpathSync(control), "app-server-control.sock");
+    const daemonDirectory = join(fs.realpathSync("/tmp"), `codex-daemon-${process.geteuid!()}`);
+    mkdirSync(daemonDirectory, { recursive: true, mode: 0o700 });
+    const socket = join(daemonDirectory, createHash("sha256").update(advertised).digest("hex"));
+    symlinkSync(socket, advertised);
+    writeFileSync(registry, JSON.stringify([thread]));
+    const fixture = join(root, "daemon.ts");
+    writeFileSync(fixture, `
+      import { readFileSync } from "node:fs";
+      Bun.serve({
+        unix: process.argv[2],
+        fetch(request, server) { if (!server.upgrade(request)) return new Response(null, { status: 400 }); },
+        websocket: {
+          message(ws, data) {
+            const { id, method } = JSON.parse(String(data));
+            if (method === "initialized") return;
+            const result = method === "initialize" ? { userAgent: "codex_cli_rs/0.180.0 (Unix)" }
+              : { data: JSON.parse(readFileSync(process.argv[3], "utf8")), nextCursor: null };
+            ws.send(JSON.stringify({ id, result }));
+          },
+        },
+      });
+      console.log("READY");
+    `);
+    const child = Bun.spawn(["python3", "-c", [
+      "import fcntl, os, sys",
+      "for lock in sys.argv[5:]:",
+      "    fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)",
+      "    fcntl.flock(fd, fcntl.LOCK_EX)",
+      "    os.set_inheritable(fd, True)",
+      "os.execv(sys.argv[1], sys.argv[1:5])",
+    ].join("\n"), process.execPath, fixture, socket, registry, join(locks, `${thread}.lock`), join(locks, `${internal}.lock`)], { stdout: "pipe" });
+    children.push(child);
+    try {
+      expect(await firstLine(child.stdout)).toBe("READY\n");
+      const completed = (turnId: string, prompt: string, reply: string): RolloutRecord[] => [
+        { type: "event_msg", payload: { type: "task_started", turn_id: turnId } },
+        { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: prompt }] } },
+        { type: "event_msg", payload: { type: "item_completed", turn_id: turnId, item: { type: "UserMessage", content: [{ type: "text", text: prompt, text_elements: [] }] } } },
+        { type: "event_msg", payload: { type: "item_completed", turn_id: turnId, item: { type: "AgentMessage", phase: "final_answer", content: [{ type: "Text", text: reply }] } } },
+        { type: "response_item", payload: { type: "message", role: "assistant", phase: "final_answer", content: [{ type: "output_text", text: reply }] } },
+        { type: "event_msg", payload: { type: "task_complete", turn_id: turnId, last_agent_message: reply } },
+      ];
+      const records = [{ type: "session_meta", payload: { id: thread, session_id: thread, cwd: root, source: "vscode", thread_source: "user", cli_version: "0.180.0" } },
+        ...completed("t1", asked, "ok")];
+      const jsonl = (entries: RolloutRecord[], start = 0) => entries.map((entry, index) => JSON.stringify({ ordinal: start + index, ...entry })).join("\n") + "\n";
+      writeFileSync(path, jsonl(records));
+      screen = footed([`› ${asked}`], ["• ok"]).replace("v0.164.0", "v0.180.0");
+      expect(await resolve()).toBe(path);
+      foreground = [{ pid: live[0]!.pid, argv: ["codex", "--remote", "unix://"] }];
+      appendFileSync(path, jsonl(completed("t2", "Reply with the word done.", "done"), records.length));
+      screen = footed(["› Reply with the word done."], [
+        "• done",
+        "  └ Tip: Press ⌃o to copy the latest agent response as Markdown.",
+      ]).replace("v0.164.0", "v0.180.0");
+      expect(await resolve()).toBe(path);
+      // When the server actually lists the rowless thread as loaded, it may show the reply.
+      writeFileSync(registry, JSON.stringify([thread, internal]));
+      expect(await resolve()).toBeNull();
+    } finally {
+      child.kill();
+      await child.exited;
+      rmSync(socket, { force: true });
+    }
+  });
 
   it("binds the one conversation that finished the short turn shown, while that screen stands", async () => {
     foreground = live;

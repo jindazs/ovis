@@ -23,6 +23,7 @@ import { FOOTER } from "./codex-steering.ts";
 import { codexStartScreenUnused } from "./start-screen.ts";
 import { servedConversations } from "./approvals/codex.ts";
 import { codexAppServerSocket, type CodexConversationMode, isCodexExecutable, optionValue } from "./codex-executable.ts";
+import { daemonLoadedCodexThreads } from "./codex-daemon.ts";
 import { tmuxCodexProcess, tmuxWrapper } from "./tmux-terminal.ts";
 import { codexUnixPeer } from "./codex-unix-peer.ts";
 import { descriptorTargets, sameDescriptors, socketInodes } from "./unix-peer.ts";
@@ -1552,13 +1553,16 @@ function finishedAnswerTexts(rollout: string): string[] {
 const HOOK_ROW = /^\s*↳ Hook · /;
 /** Codex's hint row under the composer ("← for agents · ? for shortcuts"), which a narrow pane cuts short. */
 const HINT_ROW = /^\s*(?:←|\?\s+for\b)/;
+/** Codex 0.180 draws a single optional tip row between a completed reply and its footer. */
+const TURN_TIP_ROW = /^  └ Tip: \S/;
 
 /**
  * A screen as the footer paths read it, as the reporter of #3262 saw it live (2026-11-07, Codex 0.164): without
  * the hooks' messages Codex draws between an answer and its footer (a Stop hook's: each "↳ Hook ·" row, the
  * lines it wraps onto up to the next blank line, and that blank line), and without the hint row under the idle
  * composer, which a split pane cuts ("? for shortcu") so FOOTER no longer reads it. The model row (FOOTER) must
- * still be there. An answer may hold a paragraph shaped like a hook row, drawn the same way: what is left then
+ * still be there. A one-row turn tip directly above the footer's blank line is also presentation.
+ * An answer may hold a paragraph shaped like a hook or tip row, drawn the same way: what is left then
  * reads as a shorter answer, which binds nothing by itself (the conversation that gave the whole answer was asked
  * the prompt shown, and keeps any other from owning the turn: footedTurnOwner).
  */
@@ -1569,6 +1573,7 @@ function footedView(screen: string): string {
   const kept: string[] = [];
   for (let at = 0; at < lines.length; at++) {
     if (composer >= 0 && at > composer && HINT_ROW.test(lines[at]!)) continue;
+    if (TURN_TIP_ROW.test(lines[at]!) && lines[at + 1]?.trim() === "" && CODEX_TURN_FOOTER.test(lines[at + 2] ?? "")) continue;
     if (!HOOK_ROW.test(lines[at]!)) { kept.push(lines[at]!); continue; }
     while (at + 1 < lines.length && lines[at + 1]!.trim() !== "") at++;
     if (at + 1 < lines.length) at++;
@@ -2232,6 +2237,7 @@ export function resumedThread(argvs: readonly (readonly string[])[]): string | n
 /** A lock Codex takes for a thread it loads to write: `<thread>.lock` in `thread-writer-locks`. */
 const WRITER_LOCK = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.lock$/i;
 const HELD_THREAD_LIMIT = 32;
+type WriterLock = { loadedAt: number; exec: boolean; pids: Set<number> };
 
 /**
  * The ids of the threads a Codex process of this store has loaded right now, each with when it was
@@ -2245,12 +2251,17 @@ const HELD_THREAD_LIMIT = 32;
  * file's inode by a process that has that very file open; on macOS, a file a process has open
  * there (lsof). null where neither can be read (Windows).
  */
-async function heldThreadIds(home: string): Promise<Map<string, { loadedAt: number; exec: boolean }> | null> {
+async function heldThreadIds(home: string): Promise<Map<string, WriterLock> | null> {
   if (process.platform !== "linux" && process.platform !== "darwin") return null;
   let folder: string;
   try { folder = realpathSync(join(home, "thread-writer-locks")); } catch { return new Map(); }
-  const held = new Map<string, { loadedAt: number; exec: boolean }>();
-  const hold = (id: string, loadedAt: number, exec: boolean) => held.set(id, { loadedAt, exec: exec && (held.get(id)?.exec ?? true) });
+  const held = new Map<string, WriterLock>();
+  const hold = (id: string, loadedAt: number, exec: boolean, pid: string) => {
+    const prior = held.get(id);
+    const pids = prior?.pids ?? new Set<number>();
+    pids.add(Number(pid));
+    held.set(id, { loadedAt, exec: exec && (prior?.exec ?? true), pids });
+  };
   if (process.platform === "darwin") {
     // no -b here (openRollouts has it): +d must stat the folder, which -b forbids (lsof 4.91)
     const child = Bun.spawn(["/usr/sbin/lsof", "-nPw", "-Fn", "+d", folder], { stdout: "pipe", stderr: "ignore" });
@@ -2272,7 +2283,7 @@ async function heldThreadIds(home: string): Promise<Map<string, { loadedAt: numb
       }
     } finally { clearTimeout(timer); }
     const runs = await execRuns(holders.map((holder) => holder.pid));
-    for (const { id, born, pid } of holders) hold(id, born, runs.has(pid));
+    for (const { id, born, pid } of holders) hold(id, born, runs.has(pid), pid);
     return held;
   }
   const named = new Map<string, string>();
@@ -2318,7 +2329,7 @@ async function heldThreadIds(home: string): Promise<Map<string, { loadedAt: numb
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") return null;
         }
       }
-      if (names.has(name)) hold(name.slice(0, -".lock".length).toLowerCase(), born.get(name) ?? 0, execRun(readArgv(lock[1]!)));
+      if (names.has(name)) hold(name.slice(0, -".lock".length).toLowerCase(), born.get(name) ?? 0, execRun(readArgv(lock[1]!)), lock[1]!);
     }
   }
   return held;
@@ -2372,13 +2383,13 @@ interface LoadedThread {
  * subagent's or a `codex exec` run's thread only competes. Codex has locked threads so since before
  * its shared app-server daemon (rust-v0.155.0; the daemon came in 0.157), so the conversation a TUI
  * shows is always one of them, from any folder, the one a resume through the picker opened included
- * (#896). null when that cannot be read, when one of them has no row or no rollout in the store, or
- * misses an earlier rollout it continues, or when more than 32 are loaded: one left out, or what it
- * said, could be the one a pane shows, and another would then win by elimination.
+ * (#896). Codex 0.180 also holds internal writer locks outside the daemon's loaded thread registry.
+ * A lock without a row is accounted for only if its owner is the daemon and the daemon excludes
+ * that ID. A loaded thread with unreadable history or an unknown owner keeps the answer uncertain.
  */
 async function loadedRollouts(home: string): Promise<Map<string, LoadedThread> | null> {
   const ids = await heldThreadIds(home);
-  if (ids === null || ids.size > HELD_THREAD_LIMIT) return null;
+  if (ids === null || ids.size > 2 * HELD_THREAD_LIMIT) return null;
   const loaded = new Map<string, LoadedThread>();
   if (ids.size === 0) return loaded;
   let db: Database | undefined;
@@ -2389,8 +2400,16 @@ async function loadedRollouts(home: string): Promise<Map<string, LoadedThread> |
     const rows = db.query<{ id: string; rollout_path: string; offered: number }, string[]>(
       `SELECT id, rollout_path, (archived = 0 AND agent_role IS NULL${interactive(db)}) AS offered FROM threads WHERE lower(id) IN (${list.map(() => "?").join(", ")})`,
     ).all(...list);
+    const recorded = new Set(rows.map((row) => row.id.toLowerCase()));
+    if (recorded.size > HELD_THREAD_LIMIT) return null;
+    const missing = [...ids].filter(([id]) => !recorded.has(id));
+    if (missing.length > 0) {
+      const pids = [...new Set(missing.flatMap(([, lock]) => [...lock.pids]))];
+      const inventory = await daemonLoadedCodexThreads(home, pids, HELD_THREAD_LIMIT);
+      if (inventory === null || [...inventory.ids].some((id) => !recorded.has(id))
+        || missing.some(([, lock]) => lock.pids.size !== 1 || !lock.pids.has(inventory.pid))) return null;
+    }
     opened.settled();
-    if (new Set(rows.map((row) => row.id.toLowerCase())).size !== ids.size) return null;
     for (const row of rows) {
       const path = storeRolloutPath(row.rollout_path, home);
       if (path === null) return null;
@@ -3664,6 +3683,10 @@ export async function codexTranscriptPath(paneId: string, cwd: string, home = de
   const { codexProcesses, processes, open, held } = found;
   if (codexProcesses.length === 0) return null;
   const attached = processes.startsWith("tmux:");
+  // The bare unix endpoint is Codex's own shared daemon in this home. Other explicit
+  // endpoints can serve a different store and cannot use this home's loaded threads.
+  const elsewhere = codexProcesses.some(({ argv = [] }) =>
+    argv.some((arg) => arg === "--remote" || arg.startsWith("--remote=")) && optionValue(argv, "--remote") !== "unix://");
   // Windows lists no process's open files: the Restart Manager proves the one rollout of the store the pane's Codex
   // holds open, as /proc does on Linux. Without it only a long answer on screen tied the pane to its conversation
   if (process.platform === "win32" && !attached) {
@@ -3834,7 +3857,7 @@ export async function codexTranscriptPath(paneId: string, cwd: string, home = de
     return { path: matched, how: "inferred" };
   }
   if (screen !== null && (listed || crowded) && candidates.length === paths.length && !agent.nestedTerminal && !agent.unlabelled && (resumed === null || resumedPath !== null)
-    && !codexProcesses.some(({ argv = [] }) => argv.some((arg) => arg === "--remote" || arg.startsWith("--remote=")))) {
+    && !elsewhere) {
     const tied = await lastTurnConversation(paneId, processes, screen.text, candidates, resumedPath, folderRollouts, home, crowded);
     if (tied !== null) {
       if (!await stillAsWeighed(paneId, processes, screen.text, home, tied.known)) return null;
@@ -3851,8 +3874,7 @@ export async function codexTranscriptPath(paneId: string, cwd: string, home = de
   }
   // The picker can switch to a thread older than both the process and the binding.
   // Without a current match, neither the launch argv nor the old screen breaks that tie.
-  const local = codexProcesses.length > 0 && open.size === 0
-    && !codexProcesses.some(({ argv = [] }) => argv.some((arg) => arg === "--remote" || arg.startsWith("--remote=")));
+  const local = open.size === 0 && !elsewhere;
   const loaded = local && (boundHere !== undefined || resumedPath !== null) ? await loadedRollouts(home) : null;
   if (screen !== null && loaded !== null && [...loaded.keys()].some((path) => !paths.includes(path))) {
     const found = await loadedConversation(screen.text, paths, home);
