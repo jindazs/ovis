@@ -23,7 +23,7 @@ import { FOOTER } from "./codex-steering.ts";
 import { codexStartScreenUnused } from "./start-screen.ts";
 import { servedConversations } from "./approvals/codex.ts";
 import { codexAppServerSocket, type CodexConversationMode, isCodexExecutable, optionValue } from "./codex-executable.ts";
-import { daemonLoadedCodexThreads } from "./codex-daemon-threads.ts";
+import { daemonLoadedCodexThreads, sharedCodexPeer } from "./codex-daemon-threads.ts";
 import { tmuxCodexProcess, tmuxWrapper } from "./tmux-terminal.ts";
 import { codexUnixPeer } from "./codex-unix-peer.ts";
 import { descriptorTargets, sameDescriptors, socketInodes } from "./unix-peer.ts";
@@ -864,6 +864,7 @@ const INCOMPLETE_CHAIN_MS = 30_000;
 
 export function forgetHistoryChains(): void {
   historyChains.clear();
+  sharedBindings.clear();
 }
 
 export function forgetHistoryChain(path: string): void {
@@ -1288,6 +1289,10 @@ export type CodexTurnEnd = "failed" | "answered" | "running" | null;
  * than the one begun last (a sub-agent's) is not this turn's, as the chat reads it (createCodexTranscriptParser).
  */
 export function codexTurnEnd(rollout: string): CodexTurnEnd {
+  return codexTurnState(rollout).end;
+}
+
+function codexTurnState(rollout: string): { end: CodexTurnEnd; active: string | undefined } {
   let end: CodexTurnEnd = null;
   let active: string | undefined;
   for (const line of rollout.split("\n")) {
@@ -1304,7 +1309,7 @@ export function codexTurnEnd(rollout: string): CodexTurnEnd {
       end = type === "task_complete" && string(record(entry.payload?.["error"]).message) !== "" ? "failed" : "answered";
     } catch {}
   }
-  return end;
+  return { end, active };
 }
 
 export async function codexLastTurnEnd(path: string, tailBytes = 256 * 1024): Promise<CodexTurnEnd> {
@@ -1608,7 +1613,7 @@ function turnless(candidate: { path: string; text: string }): boolean {
     && !candidate.text.includes('"task_complete"') && turnOf(candidate) !== true;
 }
 
-function askedPrompts(rollout: string): string[] {
+function askedPrompts(rollout: string, activeTurn?: string): string[] {
   const asked = new Map<string, string>();
   for (const line of rollout.split("\n")) {
     if (!line.includes('"item_completed"')) continue;
@@ -1616,7 +1621,7 @@ function askedPrompts(rollout: string): string[] {
       const payload = (JSON.parse(line) as { payload?: Record<string, unknown> }).payload ?? {};
       const turn = payload["turn_id"];
       const item = payload["item"] as { type?: unknown; content?: unknown } | undefined;
-      if (typeof turn !== "string" || payload["type"] !== "item_completed" || item?.type !== "UserMessage" || !Array.isArray(item.content)) continue;
+      if (typeof turn !== "string" || (activeTurn !== undefined && turn !== activeTurn) || payload["type"] !== "item_completed" || item?.type !== "UserMessage" || !Array.isArray(item.content)) continue;
       asked.set(turn, (asked.get(turn) ?? "") + item.content.map((part: { text?: unknown }) => typeof part?.text === "string" ? part.text : "").join(""));
     } catch {}
   }
@@ -2385,6 +2390,7 @@ interface LoadedThread {
   /** held by a `codex exec` run (execRun), which shows an answer only once it has written it */
   exec: boolean;
   loadedAt: number;
+  pids: ReadonlySet<number>;
 }
 
 /**
@@ -2431,6 +2437,7 @@ async function loadedRollouts(home: string): Promise<Map<string, LoadedThread> |
         segments,
         exec: holder?.exec ?? false,
         loadedAt: holder?.loadedAt ?? 0,
+        pids: holder?.pids ?? new Set(),
       });
     }
     return loaded;
@@ -2728,6 +2735,25 @@ async function loadedConversation(screen: string, weighed: readonly string[], ho
   } catch { return null; }
 }
 
+type SharedCodexBinding = {
+  terminal: string;
+  processes: string;
+  birth: number;
+  peer: string;
+  worker: number;
+  thread: string;
+  path: string;
+  identity: string;
+};
+const sharedBindings = new Map<string, SharedCodexBinding>();
+
+function rolloutIdentity(path: string): string | null {
+  try {
+    const { dev, ino } = statSync(path, { bigint: true });
+    return `${dev}:${ino}`;
+  } catch { return null; }
+}
+
 const boundRollouts = new Map<string, { processes: string; path: string; at: number; titled?: boolean; screen?: string }>();
 
 /**
@@ -2808,7 +2834,7 @@ async function codexProcessesOf(paneId: string, known?: ProcessInfo | null): Pro
   return { list, key: list.map((process) => process.pid).sort((left, right) => left - right).join(",") };
 }
 
-async function codexAgentInfo(paneId: string): Promise<Pick<AgentInfo, "agent_session" | "terminal_title" | "terminal_title_stripped" | "cwd" | "foreground_cwd"> & { nestedTerminal?: true; unlabelled?: true; processRead?: { info: ProcessInfo | undefined } }> {
+async function codexAgentInfo(paneId: string): Promise<Pick<AgentInfo, "agent_session" | "terminal_title" | "terminal_title_stripped" | "cwd" | "foreground_cwd" | "terminal_id" | "agent_status"> & { nestedTerminal?: true; unlabelled?: true; processRead?: { info: ProcessInfo | undefined } }> {
   try {
     const agent = await agentGet(paneId);
     let processRead: { info: ProcessInfo | undefined } | undefined;
@@ -3647,6 +3673,55 @@ async function withoutStartedThreads(paneId: string, processes: string, screen: 
   } catch { return null; }
 }
 
+/** The prompt just above an in-progress reply and the composer, excluding its unsubmitted draft. */
+function sharedScreenPrompt(screen: string): string | null {
+  const view = footedView(screen.slice(Math.max(0, screen.lastIndexOf("OpenAI Codex (v"))));
+  const parts = codexScreenParts(view);
+  const markers = parts.flatMap((part, at) => part.prompt && /^[\u203a\u00bb]/.test(part.text) ? [at] : []);
+  const composer = markers.at(-1), asked = markers.at(-2);
+  // Do not mistake the last committed prompt for the composer in a read that cut off.
+  if (composer === undefined || asked === undefined || !parts[composer]!.text.split("\n").some((line) => FOOTER.test(line.trim()))) return null;
+  if (!parts.slice(asked + 1, composer).some((part) => !part.prompt && !part.tool && part.text.trimStart().startsWith("• "))) return null;
+  const shown = collapsed(parts[asked]!.text.slice(1));
+  return shown.length >= 24 ? shown : null;
+}
+
+function activePromptBelongs(shown: string, path: string, loaded: ReadonlyMap<string, LoadedThread>, home: string): boolean {
+  try {
+    for (const [candidate, entry] of loaded) {
+      if (!entry.offered) continue;
+      const text = codexHistoryTail(candidate, 1024 * 1024, home);
+      const { end, active } = codexTurnState(text);
+      if (candidate === path) {
+        if (end !== "running" || active === undefined || collapsed(askedPrompts(text, active).at(-1) ?? "") !== shown) return false;
+      } else {
+        const prompts = askedPrompts(text, end === "running" ? active : undefined);
+        if (end === "running" && (active === undefined || prompts.length === 0)
+          || prompts.some((prompt) => collapsed(prompt) === shown)) return false;
+      }
+    }
+    return true;
+  } catch { return false; }
+}
+
+async function bindSharedCodex(paneId: string, terminal: string, processes: string, pid: number, birth: number,
+  home: string, path: string): Promise<SharedCodexBinding | null> {
+  try {
+    const loaded = await loadedRollouts(home);
+    const holder = loaded?.get(path);
+    const [worker] = holder?.pids ?? [];
+    const thread = rolloutThread(path);
+    if (loaded === null || !holder?.offered || holder.pids.size !== 1 || worker === undefined || thread === null) return null;
+    const peer = await sharedCodexPeer(home, pid, worker);
+    const identity = rolloutIdentity(path);
+    if (peer === null || identity === null || processStartIdentity(pid) !== birth) return null;
+    const current = await codexAgentInfo(paneId);
+    if (current.terminal_id !== terminal || (await codexProcessesOf(paneId, current.processRead?.info)).key !== processes
+      || processStartIdentity(pid) !== birth || rolloutIdentity(path) !== identity) return null;
+    return { terminal, processes, birth, peer, worker, thread, path, identity };
+  } catch { return null; }
+}
+
 /**
  * A pane's rollout and how codexTranscriptPath knew it: `served` when the Codex server Ovis started beside the pane
  * says it (servedRollouts), `held` when the pane's Codex, or the server its TUI runs on, is proven to hold that file open, and
@@ -3677,6 +3752,7 @@ export async function codexTranscriptPath(paneId: string, cwd: string, home = de
   proofs?: Map<string, string>): Promise<CodexTranscript | null> {
   if (panes !== undefined) {
     const open = new Set(panes.map((pane) => pane.pane_id));
+    for (const pane of sharedBindings.keys()) if (!open.has(pane)) sharedBindings.delete(pane);
     for (const pane of [...boundRollouts.keys()]) if (!open.has(pane)) boundRollouts.delete(pane);
     for (const key of [...lookupAnswers.keys()]) if (!open.has(key.slice(key.indexOf("\0") + 1))) lookupAnswers.delete(key);
   }
@@ -3691,6 +3767,17 @@ export async function codexTranscriptPath(paneId: string, cwd: string, home = de
   // bind a conversation to the wrong one
   const found = await openRollouts(paneId, home, agent.processRead?.info);
   const { codexProcesses, processes, open, held } = found;
+  const sharedTui = open.size === 0 && !processes.startsWith("tmux:") && codexProcesses.length === 1
+    && !agent.nestedTerminal && !agent.unlabelled && agent.terminal_id ? codexProcesses[0] : undefined;
+  const priorShared = sharedBindings.get(paneId);
+  const tuiBirth = sharedTui === undefined ? null : processStartIdentity(sharedTui.pid);
+  const shared = priorShared !== undefined && sharedTui !== undefined && priorShared.terminal === agent.terminal_id
+    && priorShared.processes === processes && priorShared.birth === tuiBirth ? priorShared : undefined;
+  if (priorShared !== undefined && shared === undefined) sharedBindings.delete(paneId);
+  const inferred = (path: string): CodexTranscript => {
+    if (sharedBindings.get(paneId)?.path !== path) sharedBindings.delete(paneId);
+    return { path, how: "inferred" };
+  };
   if (codexProcesses.length === 0) return null;
   const attached = processes.startsWith("tmux:");
   // The bare unix endpoint is Codex's own shared daemon in this home. Other explicit
@@ -3730,7 +3817,7 @@ export async function codexTranscriptPath(paneId: string, cwd: string, home = de
     // the screen read is held to what the server held around it: a resume in between may show another
     const again = matched === null ? null : await servedRollouts(paneId, codexProcesses, home);
     return matched !== null && again !== null && "among" in again && !("running" in again) && again.among.length === told.among.length
-      && again.among.every((path, at) => path === told.among[at]) ? { path: matched, how: "inferred" } : null;
+      && again.among.every((path, at) => path === told.among[at]) ? inferred(matched) : null;
   }
   // an unlabelled pane on an app server elsewhere (--remote) shows that server's conversation: nothing this store
   // holds is proof of it, by the id its command line resumed or by an answer both happen to hold
@@ -3861,10 +3948,20 @@ export async function codexTranscriptPath(paneId: string, cwd: string, home = de
         return null;
       }
     }
+    if (shared?.path !== matched) {
+      sharedBindings.delete(paneId);
+      if (sharedTui !== undefined && tuiBirth !== null && screen !== null && !elsewhere) {
+        const linked = await bindSharedCodex(paneId, agent.terminal_id, processes, sharedTui.pid, tuiBirth, home, matched);
+        if (linked !== null) {
+          sharedBindings.set(paneId, linked);
+          if (sharedBindings.size > 64) sharedBindings.delete(sharedBindings.keys().next().value!);
+        }
+      }
+    }
     boundRollouts.delete(paneId);
     boundRollouts.set(paneId, { processes, path: matched, at: Date.now(), screen: bindingScreen(screen?.text ?? ""), ...(matched === titledElsewhere ? { titled: true } : {}) });
     if (boundRollouts.size > 64) boundRollouts.delete(boundRollouts.keys().next().value!);
-    return { path: matched, how: "inferred" };
+    return inferred(matched);
   }
   if (screen !== null && (listed || crowded) && candidates.length === paths.length && !agent.nestedTerminal && !agent.unlabelled && (resumed === null || resumedPath !== null)
     && !elsewhere) {
@@ -3872,7 +3969,7 @@ export async function codexTranscriptPath(paneId: string, cwd: string, home = de
     if (tied !== null) {
       if (!await stillAsWeighed(paneId, processes, screen.text, home, tied.known)) return null;
       if (boundHere !== undefined && boundHere.path !== tied.found) boundRollouts.delete(paneId);
-      return { path: tied.found, how: "inferred" };
+      return inferred(tied.found);
     }
   }
   const unsure = [...new Set([...boundNewer, ...(resumedPath !== null ? resumedNewer : [])])];
@@ -3885,10 +3982,32 @@ export async function codexTranscriptPath(paneId: string, cwd: string, home = de
   // The picker can switch to a thread older than both the process and the binding.
   // Without a current match, neither the launch argv nor the old screen breaks that tie.
   const local = open.size === 0 && !elsewhere;
-  const loaded = local && (boundHere !== undefined || resumedPath !== null) ? await loadedRollouts(home) : null;
+  const loaded = local && (boundHere !== undefined || resumedPath !== null || shared !== undefined) ? await loadedRollouts(home) : null;
   if (screen !== null && loaded !== null && [...loaded.keys()].some((path) => !paths.includes(path))) {
-    const found = await loadedConversation(screen.text, paths, home);
-    if (found !== null) return { path: found, how: "inferred" };
+    const found = await loadedConversation(screen.text, paths, home, loaded);
+    if (found !== null) return inferred(found);
+  }
+  if (shared !== undefined && sharedTui !== undefined && !elsewhere && screen !== null && agent.agent_status === "working") {
+    const peer = await sharedCodexPeer(home, sharedTui.pid, shared.worker);
+    const identity = rolloutIdentity(shared.path);
+    const prompt = sharedScreenPrompt(screen.text);
+    if (peer !== shared.peer || identity !== shared.identity || rolloutThread(shared.path) !== shared.thread || codexRolloutPath(shared.path, home) !== shared.path) {
+      sharedBindings.delete(paneId);
+    } else if (prompt !== null && loaded !== null) {
+      const holder = loaded.get(shared.path);
+      if (holder?.offered && holder.pids.size === 1 && holder.pids.has(shared.worker)
+        && activePromptBelongs(prompt, shared.path, loaded, home)) {
+        const current = await codexAgentInfo(paneId);
+        const now = await paneRead({ paneId, source: "recent", lines: 400, stripAnsi: true });
+        if (current.terminal_id === shared.terminal && current.agent_status === "working"
+          && (await codexProcessesOf(paneId, current.processRead?.info)).key === shared.processes
+          && processStartIdentity(sharedTui.pid) === shared.birth && rolloutIdentity(shared.path) === shared.identity
+          && sharedScreenPrompt(now.text) === prompt && await sharedCodexPeer(home, sharedTui.pid, shared.worker) === shared.peer) {
+          proofs?.set(shared.path, shared.identity);
+          return inferred(shared.path);
+        }
+      }
+    }
   }
   // A different pane's cached binding does not prove it still holds the thread.
   const plausible = [...new Set([...paths, ...(loaded?.keys() ?? [])])];
@@ -3915,15 +4034,15 @@ export async function codexTranscriptPath(paneId: string, cwd: string, home = de
       })))) {
     boundRollouts.delete(paneId);
     boundRollouts.set(paneId, boundHere);
-    return { path: boundHere.path, how: "inferred" };
+    return inferred(boundHere.path);
   }
   if (resumed === null && reported !== null && !agent.nestedTerminal && !agent.unlabelled
-    && await freshReportedThread(paneId, cwd, home, reported, codexProcesses, panes)) return { path: reported, how: "inferred" };
+    && await freshReportedThread(paneId, cwd, home, reported, codexProcesses, panes)) return inferred(reported);
   if (resumed !== null) {
     if (resumedPath === null || resumedNewer.length > 0) return null;
     // A verified launch ID is still useful before any answer is visible (including terminals
     // with tool output only). A visible answer that fits no candidate is not launch evidence.
-    if ((!screenHasAnswer && onlyPlausible(resumedPath)) || withoutAnswer(resumedPath) || visibleMatch(resumedPath)) return { path: resumedPath, how: "inferred" };
+    if ((!screenHasAnswer && onlyPlausible(resumedPath)) || withoutAnswer(resumedPath) || visibleMatch(resumedPath)) return inferred(resumedPath);
   }
   if (agent.nestedTerminal || agent.unlabelled) return null;
   const short = screen === null ? null : await (async () => {
@@ -3937,10 +4056,10 @@ export async function codexTranscriptPath(paneId: string, cwd: string, home = de
     if (boundHere !== undefined || resumed !== null || titledElsewhere !== null) return null;
     return shortThreadFromProcess(paneId, cwd, home, screen.text, codexProcesses, panes);
   })();
-  if (short !== null) return { path: short, how: "inferred" };
+  if (short !== null) return inferred(short);
   // Not for a TUI of an app server elsewhere (--remote), which has
   // its conversation loaded there, nor for one holding rollouts open itself.
   if (!local) return null;
   const loadedFound = await loadedConversation((screen ?? await paneRead({ paneId, source: "recent", lines: 400, stripAnsi: true })).text, paths, home);
-  return loadedFound === null ? null : { path: loadedFound, how: "inferred" };
+  return loadedFound === null ? null : inferred(loadedFound);
 }

@@ -25,7 +25,7 @@ interface HomeTranscript {
   lifetime: string | undefined;
   historyId?: string;
   turns: readonly ConversationTurn[];
-  unavailable: boolean;
+  status: "available" | "request_failed" | "unavailable";
 }
 export type HomeSocket = Pick<HerdrSocket, "attach" | "detach" | "watchConversation" | "on" | "onDisconnect" | "outputAcknowledgement" | "connected" | "canInput" | "canQueueMessages" | "submit" | "pendingAction">;
 export function useHomeChat(socket: HomeSocket | null, paneId: string | null, lifetime: string | undefined, chatVisible: boolean, agentStatus: string | null) {
@@ -34,19 +34,22 @@ export function useHomeChat(socket: HomeSocket | null, paneId: string | null, li
   const session = sessions?.peek("local") ?? null;
   const owner = paneId === null ? "" : paneStorageId("local", paneId);
   const ownPending = useSyncExternalStore(pendingMessages.subscribe, () => pendingMessages.read(owner));
-  const [listed, setListed] = useState<{ pane: string; messages: PendingMessage[] } | null>(null);
+  const [listed, setListed] = useState<{ pane: string; lifetime: string | undefined; messages: PendingMessage[] } | null>(null);
   const settled = useRef<{ owner: string; lifetime: string | undefined; ids: Set<string> }>({ owner, lifetime, ids: new Set() });
   if (settled.current.owner !== owner || settled.current.lifetime !== lifetime) settled.current = { owner, lifetime, ids: new Set() };
   const scope = session?.scope ?? null;
+  const [dismissedRows, setDismissedRows] = useState<{ pane: string; lifetime: string | undefined; ids: ReadonlySet<string> } | null>(null);
   const { pending, readOnlyIds } = useMemo(() => {
     const ownIds = new Set(ownPending.map((message) => message.id));
-    const foreign = (listed?.pane === paneId ? listed.messages : []).filter((message) => !ownIds.has(message.id) && !settled.current.ids.has(message.id));
+    const hidden = dismissedRows?.pane === paneId && dismissedRows.lifetime === lifetime ? dismissedRows.ids : null;
+    const foreign = (listed?.pane === paneId && listed.lifetime === lifetime ? listed.messages : []).filter((message) =>
+      !ownIds.has(message.id) && !settled.current.ids.has(message.id) && !hidden?.has(message.id));
     return {
       pending: [...ownPending.map((message) => !message.serverOwned || pendingMessages.isOwned(owner, message.id, scope)
         ? message : { ...message, serverOwned: false, state: "uncertain" as const }), ...foreign.map((message) => ({ ...message, serverOwned: false }))],
       readOnlyIds: new Set(foreign.map((message) => message.id)),
     };
-  }, [listed, paneId, ownPending, owner, scope]);
+  }, [listed, paneId, lifetime, ownPending, owner, scope, dismissedRows]);
   const paneRef = useRef(paneId); paneRef.current = paneId;
   const socketRef = useRef<HomeSocket | null>(socket); socketRef.current = socket;
   const scopeRef = useRef(session?.scope ?? null); scopeRef.current = session?.scope ?? null;
@@ -62,7 +65,8 @@ export function useHomeChat(socket: HomeSocket | null, paneId: string | null, li
   const currentTranscript = transcript?.pane === paneId && transcript.lifetime === lifetime ? transcript : null;
   const turns = currentTranscript?.turns ?? NO_TURNS;
   const historyId = currentTranscript?.historyId;
-  const unavailable = currentTranscript?.unavailable ?? false;
+  const transcriptStatus = currentTranscript?.status;
+  const [connection, setConnection] = useState<"connecting" | "connected" | "disconnected">(socket?.connected ? "connected" : "connecting");
   const [error, setError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [ready, setReady] = useState(false);
@@ -96,7 +100,7 @@ export function useHomeChat(socket: HomeSocket | null, paneId: string | null, li
     drafts.set(paneId, restored);
     if (paneRef.current === paneId) { setText(restored); setSent(false); }
   }, [paneId]);
-  const actOnPending = usePendingActions({
+  const pendingAction = usePendingActions({
     answering: null, dropSecondEscape: () => {}, ended: paneId === null,
     heldByOpenQueue: false, heldRef, secretRef, observeRef, draftHeldForRef,
     paneId, paneRef, pendingScopeRef: scopeRef, queueOwner: paneId === null ? null : owner,
@@ -114,15 +118,28 @@ export function useHomeChat(socket: HomeSocket | null, paneId: string | null, li
       }) ?? null;
     },
   });
-  useEffect(() => { setListed(null); setText(paneId ? drafts.get(paneId) ?? "" : ""); setTranscript(null); setUnread(false); setError(null); setAttachmentNote(null); setDismissed(null); setSent(false); }, [paneId, lifetime]);
+  const actOnPending: typeof pendingAction = async (id, action) => {
+    if (paneId && action === "dismiss" && readOnlyIds.has(id) && pending.some((row) => row.id === id && row.state === "uncertain")) {
+      setDismissedRows((previous) => ({
+        pane: paneId, lifetime, ids: new Set([...(previous?.pane === paneId && previous.lifetime === lifetime ? previous.ids : []), id]),
+      }));
+      return;
+    }
+    await pendingAction(id, action);
+  };
+  useEffect(() => { setListed(null); setDismissedRows(null); setText(paneId ? drafts.get(paneId) ?? "" : ""); setTranscript(null); setUnread(false); setError(null); setAttachmentNote(null); setDismissed(null); setSent(false); }, [paneId, lifetime]);
   useEffect(() => { if (chatVisible) setUnread(false); }, [chatVisible]);
   useEffect(() => {
     const current = ++generation.current;
     paneRef.current = paneId; socketRef.current = socket;
-    setReady(false); lock.current = false; setSending(false);
+    setReady(false); setConnection(socket?.connected ? "connected" : "connecting"); lock.current = false; setSending(false);
     if (!socket || !paneId) return () => { paneRef.current = null; socketRef.current = null; };
     modes.current = { tail: "", bracketed: false };
-    const refresh = () => { scopeRef.current = session?.scope ?? null; setReady(socket.connected && socket.canInput(paneId) && socket.canQueueMessages()); };
+    const refresh = () => {
+      scopeRef.current = session?.scope ?? null;
+      if (socket.connected) setConnection("connected");
+      setReady(socket.connected && socket.canInput(paneId) && socket.canQueueMessages());
+    };
     const off = socket.on((message) => {
       if (message.type === "pending-messages" && message.pane_id === paneId) {
         for (const removal of message.removed ?? []) {
@@ -138,7 +155,7 @@ export function useHomeChat(socket: HomeSocket | null, paneId: string | null, li
       }
       refresh();
     });
-    const lost = socket.onDisconnect(() => { setReady(false); modes.current = { tail: "", bracketed: false }; });
+    const lost = socket.onDisconnect(() => { setConnection("disconnected"); setReady(false); modes.current = { tail: "", bracketed: false }; });
     socket.attach(paneId, 80, 24, true);
     socket.watchConversation(paneId, true);
     refresh();
@@ -169,20 +186,20 @@ export function useHomeChat(socket: HomeSocket | null, paneId: string | null, li
           const revision = transcriptRevision(answer.history_id, answer.turns);
           if (previous !== null && revision !== previous && !shown.current) setUnread(true);
           previous = revision;
-          setTranscript({ pane: paneId, lifetime, historyId: answer.history_id, turns: answer.turns, unavailable: false });
+          setTranscript({ pane: paneId, lifetime, historyId: answer.history_id, turns: answer.turns, status: "available" });
         };
         const waitsForQueue = available && socket?.connected === true && ownIds().length > 0;
         if (response === null) {
           setTranscript((shown) => shown?.pane === paneId && shown.lifetime === lifetime
-            ? { ...shown, unavailable: true }
-            : { pane: paneId, lifetime, turns: NO_TURNS, unavailable: true });
+            ? { ...shown, status: "request_failed" }
+            : { pane: paneId, lifetime, turns: NO_TURNS, status: "request_failed" });
         } else if (!available) {
           previous = null;
           deferred = null;
-          setTranscript({ pane: paneId, lifetime, turns: NO_TURNS, unavailable: true });
+          setTranscript({ pane: paneId, lifetime, turns: NO_TURNS, status: "unavailable" });
         } else if (waitsForQueue) {
           setTranscript((shown) => shown?.pane === paneId && shown.lifetime === lifetime && shown.historyId === response.history_id
-            ? { ...shown, unavailable: false }
+            ? { ...shown, status: "available" }
             : null);
         } else {
           publish(response);
@@ -192,7 +209,7 @@ export function useHomeChat(socket: HomeSocket | null, paneId: string | null, li
         // receipt check for messages this connection owns.
         const queue = await withChatReadDeadline((signal) => fetchPanePending(paneId, signal), POLL_MS, abort.signal).catch(() => null);
         if (!current()) return;
-        if (queue?.pane_id === paneId) setListed({ pane: paneId, messages: queue.messages });
+        if (queue?.pane_id === paneId) setListed({ pane: paneId, lifetime, messages: queue.messages });
         if (!waitsForQueue) return;
         const queueIds = queue?.pane_id === paneId ? new Set(queue.messages.map((message) => message.id)) : null;
         // Only this live connection can still supply an own receipt. Give it at most two
@@ -293,7 +310,7 @@ export function useHomeChat(socket: HomeSocket | null, paneId: string | null, li
       return false;
     } finally { if (current === generation.current) { lock.current = false; setSending(false); } }
   }, [socket, paneId, draft, revision, setDraft, attachments, session]);
-  return { connected: socket?.connected ?? false, pending, readOnlyIds, actOnPending, queueUnsaved: pendingMessages.isUnsaved(owner), pendingBusy: (id: string) => pendingMessages.isBusy(owner, id), attachments, attachmentNote, addFiles, removeFile, draft, setDraft, turns, historyId, unavailable, error, sending, ready, unread, approval, decideApproval, sendApproval, send, sent };
+  return { connected: connection === "connected", disconnected: connection === "disconnected", pending, readOnlyIds, actOnPending, queueUnsaved: pendingMessages.isUnsaved(owner), pendingBusy: (id: string) => pendingMessages.isBusy(owner, id), attachments, attachmentNote, addFiles, removeFile, draft, setDraft, turns, historyId, transcriptStatus, error, sending, ready, unread, approval, decideApproval, sendApproval, send, sent };
 }
 
 function transcriptRevision(historyId: string | undefined, turns: readonly ConversationTurn[]): string {

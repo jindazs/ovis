@@ -92,7 +92,7 @@ beforeEach(() => {
         }
         const own = request.method === "pane.process_info" && request.params?.pane_id === root && processReads.length > 0 ? processReads.shift() : undefined;
         const result = request.method === "pane.get" ? { pane: { pane_id: root, cwd: root, ...(title === null ? {} : { terminal_title: title, terminal_title_stripped: title }), ...(reportedSession === null ? {} : { agent_session: reportedSession }) } }
-          : request.method === "agent.get" ? { agent: { ...agentFolders, ...(title === null ? {} : { terminal_title: title, terminal_title_stripped: title }), ...(reportedSession === null ? {} : { agent_session: reportedSession }) } }
+          : request.method === "agent.get" ? { agent: { terminal_id: root, agent_status: "working", ...agentFolders, ...(title === null ? {} : { terminal_title: title, terminal_title_stripped: title }), ...(reportedSession === null ? {} : { agent_session: reportedSession }) } }
           : request.method === "pane.process_info" ? (own === null ? {} : { process_info: { ...(shellPid === undefined || request.params?.pane_id !== root ? {} : { shell_pid: shellPid }), foreground_processes: own ?? foregrounds.get(request.params?.pane_id ?? "") ?? foreground } })
           : request.method === "pane.read" ? { read: { text: peerScreen ?? screen } }
           : request.method === "session.snapshot" ? { snapshot: { panes: [{ pane_id: root, workspace_id: root, tab_id: root, terminal_id: root, agent: "codex", agent_status: "working", cwd: root, focused: false, revision: 0 }], workspaces: [], tabs: [], layouts: [], agents: [] } }
@@ -3718,9 +3718,22 @@ describe("a Codex pane whose last answer is shorter than 64 letters and digits b
     "  ← for agents · ? for shortcuts",
   ].join("\n");
 
-  heldIt("binds a Codex 0.180 daemon's completed chat beside its internal writer lock", async () => {
+  heldIt("binds a Codex 0.180 daemon's chat across a streaming turn beside its internal writer lock", async () => {
     foreground = live;
+    path = join(home, "sessions", `rollout-2026-01-01T10-00-00-${thread}.jsonl`);
+    const store = new Database(join(home, "state_5.sqlite"));
+    store.query("UPDATE threads SET rollout_path = ? WHERE id = ?").run(path, thread);
+    store.close();
     const internal = "01a0c7a1-56d9-7e20-9f08-ffffffffffff";
+    let recent = folderThread(otherThread, turn("p1", "Check the separate sample.", "The other workspace sample contains seven synthetic widgets and keeps its own independent conversation history."), 4);
+    const canonicalRecent = join(home, "sessions", `rollout-2026-01-01T10-01-00-${otherThread}.jsonl`);
+    fs.renameSync(recent, canonicalRecent);
+    recent = canonicalRecent;
+    const competingStore = new Database(join(home, "state_5.sqlite"));
+    competingStore.query("UPDATE threads SET rollout_path = ? WHERE id = ?").run(recent, otherThread);
+    competingStore.close();
+    const third = "01a0c7a1-56d9-7e20-9f08-fffffffffff2";
+    folderThread(third, turn("p2", "Check the third sample.", "The third synthetic conversation records an independent set of measurements across all of its experimental trials."), 5);
     const registry = join(root, "loaded.json");
     const control = join(home, "app-server-control");
     const locks = join(home, "thread-writer-locks");
@@ -3731,12 +3744,13 @@ describe("a Codex pane whose last answer is shorter than 64 letters and digits b
     const daemonDirectory = mkdtempSync(join(fs.realpathSync("/tmp"), "ovis-daemon-"));
     const socket = join(daemonDirectory, createHash("sha256").update(advertised).digest("hex"));
     symlinkSync(socket, advertised);
-    writeFileSync(registry, JSON.stringify([thread]));
+    writeFileSync(registry, JSON.stringify([thread, otherThread, third]));
     const fixture = join(root, "daemon.ts");
     writeFileSync(fixture, `
       import { readFileSync } from "node:fs";
       Bun.serve({
         unix: process.argv[2],
+        idleTimeout: 0,
         fetch(request, server) { if (!server.upgrade(request)) return new Response(null, { status: 400 }); },
         websocket: {
           message(ws, data) {
@@ -3757,11 +3771,14 @@ describe("a Codex pane whose last answer is shorter than 64 letters and digits b
       "    fcntl.flock(fd, fcntl.LOCK_EX)",
       "    os.set_inheritable(fd, True)",
       "os.execv(sys.argv[1], sys.argv[1:5])",
-    ].join("\n"), process.execPath, fixture, socket, registry, join(locks, `${thread}.lock`), join(locks, `${internal}.lock`)], { stdout: "pipe" });
+    ].join("\n"), process.execPath, fixture, socket, registry, ...[thread, otherThread, third, internal].map((id) => join(locks, `${id}.lock`))], { stdout: "pipe" });
     children.push(child);
     const listThreads = daemonThreads.daemonLoadedCodexThreads;
     const daemonRoot = spyOn(daemonThreads, "daemonLoadedCodexThreads")
       .mockImplementation((home, pids, limit) => listThreads(home, pids, limit, () => daemonDirectory));
+    const nativePeer = daemonThreads.sharedCodexPeer;
+    const sharedPeer = spyOn(daemonThreads, "sharedCodexPeer")
+      .mockImplementation((home, tui, worker) => nativePeer(home, tui, worker, () => daemonDirectory));
     try {
       expect(await firstLine(child.stdout)).toBe("READY\n");
       const completed = (turnId: string, prompt: string, reply: string): RolloutRecord[] => [
@@ -3788,7 +3805,54 @@ describe("a Codex pane whose last answer is shorter than 64 letters and digits b
       // When the server actually lists the rowless thread as loaded, it may show the reply.
       writeFileSync(registry, JSON.stringify([thread, internal]));
       expect(await resolve()).toBeNull();
+      writeFileSync(registry, JSON.stringify([thread, otherThread, third]));
+      const connect = async () => {
+        const tui = Bun.spawn(["python3", "-c", [
+          "import socket, sys",
+          "peer = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)",
+          "peer.connect(sys.argv[1])",
+          "print('READY', flush=True)",
+          "sys.stdin.read()",
+        ].join("\n"), socket], { stdin: "pipe", stdout: "pipe" });
+        children.push(tui);
+        expect(await firstLine(tui.stdout)).toBe("READY\n");
+        foreground = [{ pid: tui.pid, argv: ["codex"] }];
+        expect(await nativePeer(home, tui.pid, child.pid, () => daemonDirectory)).not.toBeNull();
+      };
+      await connect();
+      const completedAnswer = "The selected fixture has a durable reference in sample guide and its experiment demonstrates a reliable measured improvement.";
+      const knownScreen = "• The selected fixture has a durable reference in sample guide and its experiment demonstrates a reliable measured improvement.";
+      const complete = completed("t3", "Explain the selected fixture.", completedAnswer);
+      appendFileSync(path, jsonl(complete, records.length + completed("t2", "Reply with the word done.", "done").length));
+      screen = knownScreen;
+      expect(codexModule.matchCodexTranscript(screen, [{ path, text: fs.readFileSync(path, "utf8") }])).toBe(path);
+      expect(await resolve()).toBe(path);
+      const initial = await conversationModule.paneConversation(root, home);
+      const prompt = "Measure the effect of the new filter on this synthetic sample.";
+      appendFileSync(path, jsonl(completed("t4", prompt, "unused").slice(0, 3), records.length + 2 * complete.length));
+      screen = `› ${prompt}\n\n• I am comparing the partial results in sample guide, and\n\n› Draft for the next turn\n\n  GPT-6 low · /tmp/proj`;
+      expect(codexModule.matchCodexTranscript(screen, [path, recent].map((file) => ({ path: file, text: fs.readFileSync(file, "utf8") })))).toBeNull();
+      expect(await resolve()).toBe(path);
+      const running = await conversationModule.paneConversation(root, home);
+      expect(running.history_id).toBe(initial.history_id);
+      expect(running.turns.length).toBeGreaterThan(initial.turns.length);
+
+      screen = "• The other workspace sample contains seven synthetic widgets and keeps its own independent conversation history.";
+      expect(await resolve()).toBe(recent);
+      expect((await conversationModule.paneConversation(root, home)).history_id).not.toBe(initial.history_id);
+
+      screen = knownScreen;
+      expect(await resolve()).toBe(path);
+      screen = `› ${prompt}\n\n• I am comparing the partial results in sample guide, and\n\n› Draft for the next turn\n\n  GPT-6 low · /tmp/proj`;
+      const competing = fs.readFileSync(recent);
+      appendFileSync(recent, jsonl(completed("competing", prompt, "unused").slice(0, 3)));
+      expect(await resolve()).toBeNull();
+      writeFileSync(recent, competing);
+      expect(await resolve()).toBe(path);
+      await connect();
+      expect(await resolve()).toBeNull();
     } finally {
+      sharedPeer.mockRestore();
       daemonRoot.mockRestore();
       child.kill();
       await child.exited;

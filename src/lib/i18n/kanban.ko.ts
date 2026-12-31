@@ -84,6 +84,8 @@ export const KANBAN_KO: Record<string, string> = {
   "Please hold ({request})": "보류해 주세요 ({request})",
   "Message dispatcher": "디스패처에게 메시지 보내기",
   "Could not read dispatcher chat": "디스패처 채팅을 읽지 못했습니다",
+  "Dispatcher transcript unavailable": "디스패처 대화 기록을 사용할 수 없습니다",
+  "Delivery unconfirmed": "전송 확인 안 됨",
   "Not sent. Your draft is kept.": "전송하지 못했습니다. 초안은 유지됩니다.",
   "expires unknown": "만료일 알 수 없음",
   "expires {date}": "만료 {date}",

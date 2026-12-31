@@ -126,7 +126,7 @@ export function HomeChat({ shown, dispatcher, paneId, chat, inputRef, onChoose, 
             const images = turn.role === "user" && paneId ? userMessageImages(machineId, paneId, turn.parts, text, t).images : [];
             return <article key={`${index}:${turn.ts}`} className={`home-turn is-${turn.role}`}><span className="home-turn-role">{turn.role === "user" ? t("You") : t("Dispatcher")}</span>{text.trim() && <Markdown>{text}</Markdown>}{images.length > 0 && <div className="home-message-images">{images.map((image, imageIndex) => <ExternalLink key={`${imageIndex}:${image.src}`} href={image.src} kind="ovis"><img src={image.src} alt={image.name} loading="lazy" /></ExternalLink>)}</div>}</article>;
           })}
-          {chat.pending.length > 0 && <PendingMessages messages={chat.pending} readOnlyIds={chat.readOnlyIds}
+          {chat.pending.length > 0 && <PendingMessages messages={chat.pending} readOnlyIds={chat.readOnlyIds} reviewUnconfirmed
             active={shown} focusRoot=".home-chat" connected={chat.connected} blocked={!chat.ready || chat.sending}
             unsaved={chat.queueUnsaved} isBusy={chat.pendingBusy}
             onSendNow={(id) => chat.actOnPending(id, "steer")}
@@ -136,7 +136,9 @@ export function HomeChat({ shown, dispatcher, paneId, chat, inputRef, onChoose, 
       </div>
       {away && (chat.turns.length > 0 || chat.pending.length > 0) && <button type="button" className="btn home-jump-latest" aria-label={t("Jump to latest")} onClick={() => { follows.current = true; setAway(false); toBottom(); }}><ArrowDown aria-hidden="true" />{t("Jump to latest")}</button>}
     </div>
-    {chat.unavailable && <div className="home-chat-notice" role="status">{t("Could not read dispatcher chat")}
+    {paneId && chat.disconnected && <p className="home-chat-notice" role="status">{t("Disconnected")}</p>}
+    {(chat.transcriptStatus === "request_failed" || chat.transcriptStatus === "unavailable") && <div className="home-chat-notice" role="status">
+      {chat.transcriptStatus === "request_failed" ? t("Could not read dispatcher chat") : t("Dispatcher transcript unavailable")}
       {onOpenTerminal && <button type="button" className="btn btn-ghost" onClick={onOpenTerminal}>{t("Terminal")}</button>}
     </div>}
     {chat.error && <p className="home-chat-notice" role="alert">{chat.error}</p>}

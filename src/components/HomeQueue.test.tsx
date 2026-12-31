@@ -158,9 +158,24 @@ it("retains an uncertain saved own copy after disconnect without automatically s
   await f.disconnect();
   expect(f.chat().pending[0]!.state).toBe("uncertain");
   expect(f.page.container.querySelectorAll(".pending-message-send").length).toBe(0);
-  expect(f.page.container.textContent).toContain("Not confirmed");
+  expect(f.page.container.textContent).toContain("Delivery unconfirmed");
+  expect(f.page.container.textContent).toContain("Disconnected");
   expect(f.socket.submit).not.toHaveBeenCalled();
   expect(f.socket.pendingAction).not.toHaveBeenCalled();
+});
+
+it("keeps a foreign uncertain copy neutral and dismisses it without a server action", async () => {
+  const f = await setup();
+  const message = { ...f.row("foreign-uncertain", "synthetic unconfirmed copy"), state: "uncertain" as const };
+  await f.foreign([message]);
+  expect(f.page.container.textContent).toContain("Delivery unconfirmed");
+  expect(f.page.container.querySelector(".pending-message-send")).toBeNull();
+  expect(f.page.one('button[aria-label="Copy message"]')).toBeDefined();
+  await act(async () => { f.page.one<HTMLButtonElement>('button[aria-label="Discard saved copy"]').click(); });
+  await f.foreign([message]);
+  expect(f.page.container.querySelector(".pending-message-bubble")).toBeNull();
+  expect(f.socket.pendingAction).not.toHaveBeenCalled();
+  expect(f.socket.submit).not.toHaveBeenCalled();
 });
 
 it("keeps own queue display when an older bridge has no list endpoint", async () => {

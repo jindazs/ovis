@@ -88,16 +88,16 @@ describe("Home chat transcript identity", () => {
     expect(view.log.textContent).toContain("First");
     await view.turn({ source: "scrollback", turns: conversation("Unverified").turns, unavailable: "not_found" });
     expect(view.log.querySelector(".home-turn")).toBeNull();
-    expect(view.page.container.textContent).toContain("Could not read dispatcher chat");
+    expect(view.page.container.textContent).toContain("Dispatcher transcript unavailable");
     const open = [...view.page.container.querySelectorAll("button")].find((button) => button.textContent === "Terminal");
     expect(open).toBeDefined();
     await act(async () => { open!.click(); });
     expect(view.openTerminal).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps the previous history with a notice on request failure and clears the notice on recovery", async () => {
+  it.each([401, 503, "timeout"])("keeps the previous history on %s and clears the notice on recovery", async (failure) => {
     const view = await setup();
-    view.read.mockRejectedValue(new Error("offline"));
+    view.read.mockRejectedValue(typeof failure === "number" ? new api.ApiError("/api/pane/conversation", failure, "fixture", "fixture") : new DOMException("fixture", "TimeoutError"));
     await view.refresh();
     expect(view.log.textContent).toContain("First");
     expect(view.page.container.textContent).toContain("Could not read dispatcher chat");

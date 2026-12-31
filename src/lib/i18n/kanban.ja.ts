@@ -84,6 +84,8 @@ export const KANBAN_JA: Record<string, string> = {
   "Please hold ({request})": "保留します（{request}）",
   "Message dispatcher": "ディスパッチャーにメッセージ",
   "Could not read dispatcher chat": "ディスパッチャーの会話を読み込めませんでした",
+  "Dispatcher transcript unavailable": "ディスパッチャーの会話記録を表示できません",
+  "Delivery unconfirmed": "配信未確認",
   "Not sent. Your draft is kept.": "送信されていません。下書きは保持されています。",
   "expires unknown": "期限 不明",
   "expires {date}": "期限 {date}",

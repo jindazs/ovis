@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { controlSocketTarget, DaemonConnection } from "./codex-daemon.ts";
 import { processStartIdentity } from "./process-start.ts";
-import { descriptorTargets, socketInodes } from "./unix-peer.ts";
+import { descriptorTargets, socketInodes, unixSocketTable } from "./unix-peer.ts";
 
 /** Which writer processes own the canonical daemon socket. A socket path or PID file alone does not name its owner. */
 async function socketOwners(path: string, pids: readonly number[]): Promise<number[]> {
@@ -56,4 +56,44 @@ export async function daemonLoadedCodexThreads(home: string, pids: readonly numb
     return after.length === 1 && after[0] === pid && processStartIdentity(pid) === birth ? { pid, ids } : null;
   } catch { return null; }
   finally { connection?.close(); }
+}
+
+/** A client's particular connection to the worker owning the store's canonical control socket.
+ * A shared worker can have several clients, so the listener alone never binds a pane. */
+export async function sharedCodexPeer(home: string, tui: number, worker: number, daemonRoot?: () => string): Promise<string | null> {
+  const birth = processStartIdentity(worker);
+  if (birth === null || worker === tui) return null;
+  try {
+    const path = await controlSocketTarget(home, daemonRoot);
+    let peers: string[] = [];
+    if (process.platform === "darwin") {
+      const child = Bun.spawn(["/usr/sbin/lsof", "-nPbw", "-a", "-U", "-p", `${tui},${worker}`], {
+        stdout: "pipe", stderr: "ignore", timeout: 3000,
+      });
+      const output = await new Response(child.stdout).text();
+      if (await child.exited !== 0) return null;
+      const connected = new Map<string, string>();
+      const named = new Set<string>();
+      for (const line of output.split("\n")) {
+        const match = /^\S+\s+(\d+)\s+\S+\s+(\d+)[urw]\s+unix\s+(0x[0-9a-f]+)\s+\S+\s+(.*)$/.exec(line);
+        if (match === null) continue;
+        const [, pid, fd, address, name] = match;
+        if (Number(pid) === tui && /^->0x[0-9a-f]+$/.test(name!)) connected.set(name!.slice(2), `${fd}:${address}`);
+        if (Number(pid) === worker && name === path) named.add(address!);
+      }
+      peers = [...named].flatMap((address) => connected.has(address) ? [`${connected.get(address)}:${address}`] : []);
+    } else if (process.platform === "linux") {
+      const table = await unixSocketTable();
+      const workerFiles = descriptorTargets(worker), tuiFiles = descriptorTargets(tui);
+      if (table === null || workerFiles === null || tuiFiles === null) return null;
+      const workerSockets = socketInodes(workerFiles);
+      peers = [...socketInodes(tuiFiles)].flatMap((inode) => {
+        const other = table.peers.get(inode);
+        return other !== undefined && workerSockets.has(other) && table.names.get(other) === path ? [`${inode}:${other}`] : [];
+      });
+    }
+    return peers.length === 1 && processStartIdentity(worker) === birth ? `${worker}:${birth}:${peers[0]}` : null;
+  } catch {
+    return null;
+  }
 }
