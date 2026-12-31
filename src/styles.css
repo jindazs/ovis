@@ -2381,7 +2381,7 @@ button {
     box-shadow: inset 0 0 0 var(--hairline) var(--divider);
   }
 
-  .view-switch .lens-label {
+  .view-switch .lens-option svg {
     display: none;
   }
 
@@ -2870,6 +2870,10 @@ button {
   border-radius: var(--radius-pill);
   background: var(--accent);
   pointer-events: none;
+}
+
+.header-more-dot.is-board-waiting {
+  display: none;
 }
 
 .header-more-dot.is-waiting[data-count]::after {
@@ -3815,10 +3819,49 @@ button {
     height: var(--touch-target-header);
   }
 
+  .app-header .lens-toggle.is-outlined {
+    flex: 0 0 auto;
+    width: auto;
+    gap: var(--space-1);
+    padding-inline: var(--space-2);
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    white-space: nowrap;
+  }
+
+  .app-header .lens-toggle.is-outlined svg {
+    flex: none;
+    width: var(--icon-size-sm);
+    height: var(--icon-size-sm);
+  }
+
+  .lens-current {
+    color: var(--text-strong);
+    font-weight: var(--fw-selected);
+  }
+
   .app-header .header-text-button {
     justify-content: center;
     min-width: var(--touch-target-header);
     height: var(--touch-target-header);
+  }
+}
+
+/* Home and Work board are also in More. On the smallest pane headers their shortcuts
+   give the title room beside the labelled mode control. */
+@media (max-width: 419px) {
+  .app-header:has(> .lens-toggle.is-outlined) .header-home-shortcut {
+    display: none;
+  }
+}
+
+@media (max-width: 359px) {
+  .app-header:has(> .lens-toggle.is-outlined) .header-board-shortcut {
+    display: none;
+  }
+
+  .app-header:has(> .lens-toggle.is-outlined) .header-more-dot.is-board-waiting {
+    display: block;
   }
 }
 

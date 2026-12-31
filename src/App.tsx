@@ -878,6 +878,7 @@ export function App() {
   const paletteKeys = keyboardLikely ? formatKeys(shortcutDisplayKeys("palette", settings.shortcutOverrides)).join("+") : "";
   // finished work not yet closed, or an agent waiting on the user
   const kanbanWaiting = (kanban.cards ?? []).some((card) => card.column === "done" || needsUser(cardAttention(card, localSnapshot)));
+  const workBoardLabel = t(kanbanWaiting ? "Work board · cards wait for you" : "Work board");
   const shortcutTitle = (label: string, id: "palette" | "toggle-sidebar" | "toggle-view" | "settings"): string => {
     const keys = formatKeys(shortcutDisplayKeys(id, settings.shortcutOverrides));
     return keys.length === 0 ? label : `${label} (${keys.join("+")})`;
@@ -927,7 +928,7 @@ export function App() {
   const openWorkspaces = () => { home.leave(); if (inMode) leaveMode(); setDrawerOpen(true); };
   const moreItems: RowMenuItem[] = [
     { id: "home", label: t("Home"), icon: Home, run: showHome },
-    { id: "work-board", label: t("Work board"), icon: SquareKanban, run: () => { home.leave(); kanban.setOpen(true); } },
+    { id: "work-board", label: workBoardLabel, icon: SquareKanban, run: () => { home.leave(); kanban.setOpen(true); } },
     { id: "workspaces", label: t("Workspaces"), icon: PanelsTopLeft, run: openWorkspaces },
     // a phone's way to another PC (relay step 1): the hosted app's Add a PC, or the phone app's own screens
     // on a phone only, as the approved flow draws it: a desktop adds a PC from Settings → Devices and PCs
@@ -1036,10 +1037,10 @@ export function App() {
   const railWaiting = railNext !== null ? { count: waitingTargets(waitingRosters, railFrom), open: () => openThread(railNext.machineId, railNext.paneId) } : null;
   const moreButton = (round: boolean): ReactNode => (
     <>
-      <button type="button" className={`icon-button${round ? " inbox-round" : ""}`} aria-label={t("Home")} title={t("Home")} onClick={showHome}><Home /></button>
+      <button type="button" className={`icon-button header-home-shortcut${round ? " inbox-round" : ""}`} aria-label={t("Home")} title={t("Home")} onClick={showHome}><Home /></button>
       {locked === false && auth?.role !== "watch" && (
-        <span className="header-more">
-          <button type="button" className={`icon-button ${round ? "inbox-round " : ""}header-board-button`} aria-label={kanbanWaiting ? t("Work board · cards wait for you") : t("Work board")} title={kanbanWaiting ? t("Work board · cards wait for you") : t("Work board")} onClick={() => kanban.setOpen(true)}>
+        <span className="header-more header-board-shortcut">
+          <button type="button" className={`icon-button ${round ? "inbox-round " : ""}header-board-button`} aria-label={workBoardLabel} title={workBoardLabel} onClick={() => kanban.setOpen(true)}>
             <SquareKanban />
           </button>
           {kanbanWaiting && <span className="header-more-dot" aria-hidden="true" />}
@@ -1057,7 +1058,8 @@ export function App() {
         >
           <Ellipsis />
         </button>
-        {waitingDot ? <span className="header-more-dot is-waiting" data-count={moreWaiting} aria-hidden="true" /> : alertsOffDot && !round && <span className="header-more-dot" aria-hidden="true" />}
+        {waitingDot ? <span className="header-more-dot is-waiting" data-count={moreWaiting} aria-hidden="true" />
+          : !round && (alertsOffDot || kanbanWaiting) && <span className={`header-more-dot${alertsOffDot ? "" : " is-board-waiting"}`} aria-hidden="true" />}
       </span>
     </>
   );

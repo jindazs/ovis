@@ -1,4 +1,4 @@
-import { MessageCircle, Monitor, SquareTerminal } from "lucide-react";
+import { ArrowRight, MessageCircle, Monitor } from "lucide-react";
 import type { PaneView } from "../lib/actions.ts";
 import { useT } from "../lib/i18n.ts";
 
@@ -15,7 +15,6 @@ export function LensToggle({ view, peek, terminalAttach, title, onToggle, thread
   const shown: PaneView = peek ? "terminal" : view;
   const toTerminal = shown === "chat";
   const label = thread ? t(toTerminal ? "Show the terminal" : "Show the chat") : t(toTerminal ? "Switch to terminal" : "Switch to chat");
-  const TerminalGlyph = thread ? Monitor : SquareTerminal;
   // a Windows PC's live terminal is not there yet: the button says so, as the wide switch's pill does
   const soon = toTerminal && !terminalAttach;
   return (
@@ -23,7 +22,11 @@ export function LensToggle({ view, peek, terminalAttach, title, onToggle, thread
       aria-label={soon ? `${label} · ${t("soon")}` : label}
       title={soon ? t("Live terminal: coming to Windows PCs once herdr can attach there") : title(label)}
       onClick={onToggle}>
-      {toTerminal ? <TerminalGlyph aria-hidden="true" /> : <MessageCircle aria-hidden="true" />}
+      {thread ? (toTerminal ? <Monitor aria-hidden="true" /> : <MessageCircle aria-hidden="true" />) : <>
+        <span className="lens-current">{t(toTerminal ? "Chat" : "Terminal")}</span>
+        <ArrowRight aria-hidden="true" />
+        <span>{t(toTerminal ? "Terminal" : "Chat")}</span>
+      </>}
     </button>
   );
 }

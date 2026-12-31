@@ -28,6 +28,16 @@ it("is one button named for the lens a press opens", () => {
   expect(draw("terminal")).toContain('aria-label="Switch to chat"');
 });
 
+it("shows the current and target mode in the standard phone header", () => {
+  for (const [view, current, target] of [["chat", "Chat", "Terminal"], ["terminal", "Terminal", "Chat"]] as const) {
+    const markup = draw(view);
+    expect(markup).toContain(`<span class="lens-current">${current}</span>`);
+    expect(markup).toContain(`<span>${target}</span></button>`);
+  }
+  expect(draw("chat", true)).toContain('<span class="lens-current">Terminal</span>');
+  expect(draw("chat", false, true, { thread: true })).not.toContain("lens-current");
+});
+
 it("takes a terminal peek over the chat for the terminal: a press goes back to the chat", () => {
   const peek = draw("chat", true);
   expect(peek).toContain('data-view="terminal"');

@@ -55,6 +55,11 @@ export async function checkHeaderLensSwitch(browser: Browser, origin: string, ev
             const before = await toggle.getAttribute("data-view");
             const after = before === "chat" ? "terminal" : "chat";
             assert.equal(await toggle.getAttribute("aria-label"), `Switch to ${after}`, `${size.label}: the button names the lens a press opens`);
+            const current = toggle.locator(".lens-current");
+            const target = toggle.locator("span").last();
+            assert.ok(await current.isVisible() && await target.isVisible(), `${size.label}: both modes are visible`);
+            assert.equal(await current.textContent(), before === "chat" ? "Chat" : "Terminal");
+            assert.equal(await target.textContent(), after === "chat" ? "Chat" : "Terminal");
             await toggle.tap();
             await page.locator(`.app-header .lens-toggle[data-view="${after}"]`).waitFor();
             assert.equal(await toggle.getAttribute("aria-label"), `Switch to ${before}`, `${size.label}: after a press the button names the lens it left`);
