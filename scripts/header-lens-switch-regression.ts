@@ -23,11 +23,16 @@ export async function checkHeaderLensSwitch(browser: Browser, origin: string, ev
       { label: "unfolded 720x870", width: 720, height: 870, inset: 0 },
       { label: "landscape 740x360", width: 740, height: 360, inset: 0 },
       { label: "compact density 412x915", width: 412, height: 915, inset: 0, density: "compact" },
-    ] as Array<{ label: string; width: number; height: number; inset: number; density?: string }>) {
+      { label: "row tabs 320x780", width: 320, height: 780, inset: 0 },
+      { label: "row tabs 390x844", width: 390, height: 844, inset: 0 },
+      { label: "header tabs 320x780", width: 320, height: 780, inset: 0, headerTabs: true },
+      { label: "header tabs 390x844", width: 390, height: 844, inset: 0, headerTabs: true },
+    ] as Array<{ label: string; width: number; height: number; inset: number; density?: string; headerTabs?: boolean }>) {
       await withBrowserPage(browser, {
         viewport: { width: size.width, height: size.height },
         contextOptions: { isMobile: true, hasTouch: true, deviceScaleFactor: 2 },
         settings: { language: "en", ...(size.density ? { density: size.density } : {}) },
+        storage: size.headerTabs ? { "ovis:phone-tabs": JSON.stringify("header") } : undefined,
         preserveSettings: true,
         url: `${origin}/?pane=${encodeURIComponent(created.root_pane.pane_id)}`,
         beforeGoto: async (page, context) => {
@@ -50,16 +55,22 @@ export async function checkHeaderLensSwitch(browser: Browser, origin: string, ev
           assert.equal(placed.track, false, `${size.label}: a phone draws no two-option track`);
           assert.equal(placed.counts, false, `${size.label}: a phone's header counts no running or finished sessions`);
           assert.ok(placed.button.width >= TOUCH_TARGET - 0.5 && placed.button.height >= TOUCH_TARGET - 0.5, `${size.label}: the lens button is a finger's ${TOUCH_TARGET}px (${JSON.stringify(placed.button)})`);
+          if (size.headerTabs) {
+            assert.equal(placed.button.width, TOUCH_TARGET, `${size.label}: the lens uses exactly one touch target of header width`);
+            await page.locator(".app-header .header-tabs-sheet").waitFor();
+          }
           assert.ok(placed.button.top >= bar.top - 0.5 && placed.button.bottom <= bar.bottom + 0.5, `${size.label}: the lens button stays inside the bar`);
           for (let press = 0; press < 2; press++) {
             const before = await toggle.getAttribute("data-view");
             const after = before === "chat" ? "terminal" : "chat";
             assert.equal(await toggle.getAttribute("aria-label"), `Switch to ${after}`, `${size.label}: the button names the lens a press opens`);
             const current = toggle.locator(".lens-current");
-            const target = toggle.locator("span").last();
+            const target = size.headerTabs ? toggle.locator("svg") : toggle.locator("span").last();
             assert.ok(await current.isVisible() && await target.isVisible(), `${size.label}: both modes are visible`);
             assert.equal(await current.textContent(), before === "chat" ? "Chat" : "Terminal");
-            assert.equal(await target.textContent(), after === "chat" ? "Chat" : "Terminal");
+            if (size.headerTabs) assert.ok(await target.evaluate((icon, className) => icon.classList.contains(className),
+              after === "chat" ? "lucide-message-circle" : "lucide-square-terminal"));
+            else assert.equal(await target.textContent(), after === "chat" ? "Chat" : "Terminal");
             await toggle.tap();
             await page.locator(`.app-header .lens-toggle[data-view="${after}"]`).waitFor();
             assert.equal(await toggle.getAttribute("aria-label"), `Switch to ${before}`, `${size.label}: after a press the button names the lens it left`);

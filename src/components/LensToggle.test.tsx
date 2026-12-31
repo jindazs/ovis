@@ -6,7 +6,7 @@ import type { PaneView } from "../lib/actions.ts";
 import { SettingsProvider } from "../lib/settings.ts";
 import { LensToggle } from "./LensToggle.tsx";
 
-function draw(view: PaneView, peek = false, terminalAttach = true, mode: { thread?: boolean; round?: boolean } = {}): string {
+function draw(view: PaneView, peek = false, terminalAttach = true, mode: { thread?: boolean; round?: boolean; compact?: boolean } = {}): string {
   const saved = Object.getOwnPropertyDescriptor(navigator, "languages");
   Object.defineProperty(navigator, "languages", { configurable: true, value: ["en"] });
   try {
@@ -36,6 +36,17 @@ it("shows the current and target mode in the standard phone header", () => {
   }
   expect(draw("chat", true)).toContain('<span class="lens-current">Terminal</span>');
   expect(draw("chat", false, true, { thread: true })).not.toContain("lens-current");
+});
+
+it("uses the target icon and a visible current mode caption beside phone header tabs", () => {
+  const chat = draw("chat", false, true, { compact: true });
+  expect(chat).toContain("lucide-square-terminal");
+  expect(chat).toContain('<span class="lens-current">Chat</span></button>');
+  expect(chat).toContain('title="Switch to terminal (Ctrl+Shift+J)"');
+  const terminal = draw("chat", true, true, { compact: true });
+  expect(terminal).toContain("lucide-message-circle");
+  expect(terminal).toContain('<span class="lens-current">Terminal</span></button>');
+  expect(terminal).toContain('aria-label="Switch to chat"');
 });
 
 it("takes a terminal peek over the chat for the terminal: a press goes back to the chat", () => {

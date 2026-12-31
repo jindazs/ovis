@@ -1205,7 +1205,7 @@ export function App() {
           <><Brand /><span className="machine-context-name">{machineTitle(selectedMachine, selectedMachineId)}</span></>
         )}
         {!home.shown && selectedPane && (isSheetWidth || inMode) && !inbox.shown && (
-          <LensToggle view={view} peek={terminalPeek !== null} terminalAttach={terminalAttach} thread={inMode}
+          <LensToggle view={view} peek={terminalPeek !== null} terminalAttach={terminalAttach} thread={inMode} compact={phoneTabRow && stripInHeader}
             title={(label) => shortcutTitle(label, "toggle-view")} onToggle={() => actions.toggleView("header")} />
         )}
         {!home.shown && selectedPane && !isSheetWidth && !inMode && (

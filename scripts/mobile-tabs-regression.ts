@@ -32,15 +32,20 @@ async function assertShell(page: Page, label: string, rowRoom = 60): Promise<voi
   const row = await box(page, ".app-header .header-tabs .tab-strip");
   assert.ok(row.width >= rowRoom, `${label}: the tabs keep their room in the header (${row.width}px)`);
   assert.equal(await page.locator(".pane-slot .tab-strip").count(), 0, `${label}: no tab row under the header`);
-  const small = await page.locator('.app-header .header-tabs [role="tab"], .app-header .header-tabs-sheet').evaluateAll((nodes) => nodes
-    .map((node) => node.getBoundingClientRect()).filter((rect) => rect.width > 0 && (rect.width < 44 || rect.height < 44)).length);
-  assert.equal(small, 0, `${label}: each tab in the header and its chevron is a touch target`);
-  await page.waitForFunction(() => {
-    const strip = document.querySelector(".header-tabs .tab-strip")?.getBoundingClientRect();
-    const open = document.querySelector(".header-tabs .tab-strip-item.is-active")?.getBoundingClientRect();
-    return !!strip && !!open && open.left >= strip.left - 1 && open.right <= strip.right + 1;
-  }, null, { timeout: 5_000 }).catch((cause) => { throw new Error(`${label}: the open tab is in the header's row`, { cause }); });
   assert.equal(await page.locator(".app-header .header-tabs-sheet").isVisible(), true, `${label}: the chevron opens the tabs`);
+  const chevron = await box(page, ".app-header .header-tabs-sheet");
+  assert.ok(chevron.width >= 44 && chevron.height >= 44, `${label}: the chevron is a touch target`);
+  // When the strip is narrower than one touch target, the chevron provides the tab list.
+  if (row.width >= 44) {
+    const small = await page.locator('.app-header .header-tabs [role="tab"]').evaluateAll((nodes) => nodes
+      .map((node) => node.getBoundingClientRect()).filter((rect) => rect.width > 0 && (rect.width < 44 || rect.height < 44)).length);
+    assert.equal(small, 0, `${label}: each tab in the header is a touch target`);
+    await page.waitForFunction(() => {
+      const strip = document.querySelector(".header-tabs .tab-strip")?.getBoundingClientRect();
+      const open = document.querySelector(".header-tabs .tab-strip-item.is-active")?.getBoundingClientRect();
+      return !!strip && !!open && open.left >= strip.left - 1 && open.right <= strip.right + 1;
+    }, null, { timeout: 5_000 }).catch((cause) => { throw new Error(`${label}: the open tab is in the header's row`, { cause }); });
+  }
   assert.ok((await box(page, ".app-header")).height <= 56, `${label}: the header is one row`);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, `${label}: nothing overflows sideways`);
 }
@@ -86,7 +91,7 @@ async function activeTabInView(page: Page, label: string): Promise<void> {
 }
 
 async function checkPhoneRow(browser: Browser, origin: string, first: string, second: string, panes: string[]): Promise<void> {
-  for (const width of [360, 390]) {
+  for (const width of [320, 360, 390]) {
     await withBrowserPage(browser, {
       viewport: { width, height: 780 },
       contextOptions: { isMobile: true, hasTouch: true },
@@ -135,17 +140,24 @@ async function checkPhoneRow(browser: Browser, origin: string, first: string, se
       await paneMenu.locator(`.row-sheet-item[data-item=${JSON.stringify(`pane:${other}`)}]`).tap();
       await page.locator(`.pane-slot [data-layout-pane=${JSON.stringify(other)}]`).waitFor({ state: "visible" });
       assert.equal(await typingIn(), other, `${label}: a pick from the list, made while typing, gives the typing to the picked pane`);
-      await page.locator('.pane-slot .tab-strip [role="tab"]', { hasText: "deploy" }).tap();
+      const deploy = page.locator('.pane-slot .tab-strip [role="tab"]', { hasText: "deploy" });
+      await deploy.tap();
       await page.locator(`[data-layout-pane=${JSON.stringify(panes[2])}]`).waitFor({ state: "visible" });
       await activeTabInView(page, `${label}, after a tap on a tab further on`);
+      // The separate row uses the browser's contextmenu event for a touch hold.
+      const target = (await deploy.boundingBox())!;
+      await deploy.dispatchEvent("contextmenu", { clientX: target.x + target.width / 2, clientY: target.y + target.height / 2 });
+      const deployMenu = page.getByRole("dialog", { name: "deploy", exact: true });
+      await deployMenu.waitFor();
+      await cancelSheet(page, deployMenu);
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, `${label}: nothing overflows sideways`);
     });
   }
 }
 
-async function checkHeaderLongPress(browser: Browser, origin: string, first: string, second: string): Promise<void> {
+async function checkHeaderLongPress(browser: Browser, origin: string, first: string, second: string, width: number): Promise<void> {
   await withBrowserPage(browser, {
-    viewport: { width: 360, height: 780 },
+    viewport: { width, height: 780 },
     contextOptions: { isMobile: true, hasTouch: true },
     language: "en",
     storage: { "ovis:phone-tabs": JSON.stringify("header") },
@@ -159,17 +171,25 @@ async function checkHeaderLongPress(browser: Browser, origin: string, first: str
     await secondTab.waitFor();
     const selected = (): Promise<string | null> => row.locator('[role="tab"][aria-selected="true"] .tab-strip-label').textContent();
     assert.equal(await selected(), "split shell", "the first tab is open, named for the one pane of its split in view");
-    const point = async (): Promise<{ x: number; y: number }> => {
-      const tab = (await secondTab.boundingBox())!;
+    const point = async (target: Locator): Promise<{ x: number; y: number }> => {
+      // The header can show only part of one tab. Bring the intended tab into the
+      // scroller before a raw touch, which cannot scroll its target into view itself.
+      await target.scrollIntoViewIfNeeded();
+      const tab = (await target.boundingBox())!;
       const strip = (await row.boundingBox())!;
-      return { x: Math.min(tab.x + tab.width / 2, strip.x + strip.width - 24), y: tab.y + tab.height / 2 };
+      const left = Math.max(tab.x, strip.x);
+      const right = Math.min(tab.x + tab.width, strip.x + strip.width);
+      assert.ok(right > left, "the tab has a pressable area in the strip");
+      const at = { x: (left + right) / 2, y: tab.y + tab.height / 2 };
+      assert.ok(await target.evaluate((button, at) => button.contains(document.elementFromPoint(at.x, at.y)), at), "the press hits the intended tab");
+      return at;
     };
     const cdp = await context.newCDPSession(page);
     const touch = (type: "touchStart" | "touchMove" | "touchEnd", at?: { x: number; y: number }) =>
       cdp.send("Input.dispatchTouchEvent", { type, touchPoints: at ? [{ x: at.x, y: at.y }] : [] });
     const menu = page.getByRole("dialog", { name: "second", exact: true });
 
-    const at = await point();
+    const at = await point(secondTab);
     await touch("touchStart", at);
     await page.clock.runFor(600);
     await menu.waitFor();
@@ -179,13 +199,11 @@ async function checkHeaderLongPress(browser: Browser, origin: string, first: str
     await menu.waitFor({ state: "detached" });
 
     await secondTab.tap();
-    await row.locator('[role="tab"][aria-selected="true"] .tab-strip-label', { hasText: "second" }).waitFor();
+    await row.getByRole("tab", { name: "second", exact: true, selected: true }).waitFor();
 
     // Last: under the page's clock the press's own events can leave the next tap unanswered, which a real clock does not
     const tab1 = row.getByRole("tab", { name: /^Tab 1/ });
-    const box1 = (await tab1.boundingBox())!;
-    const strip1 = (await row.boundingBox())!;
-    const from = { x: Math.min(Math.max(box1.x + box1.width / 2, strip1.x + 12), strip1.x + strip1.width - 24), y: box1.y + box1.height / 2 };
+    const from = await point(tab1);
     await touch("touchStart", from);
     await touch("touchMove", { x: from.x, y: from.y + 20 });
     await page.clock.runFor(600);
@@ -203,8 +221,7 @@ async function checkHeaderLongPress(browser: Browser, origin: string, first: str
     const open = row.locator('[role="tab"][aria-selected="true"]');
     const paneMenu = page.getByRole("dialog", { name: "Tab 1", exact: true });
     const listed = (): Promise<number> => paneMenu.locator('.row-sheet-item[data-item^="pane:"]').count();
-    const openBox = (await open.boundingBox())!;
-    await touch("touchStart", { x: openBox.x + openBox.width / 2, y: openBox.y + openBox.height / 2 });
+    await touch("touchStart", await point(open));
     await page.clock.runFor(600);
     await paneMenu.waitFor();
     await touch("touchEnd");
@@ -238,7 +255,23 @@ export async function checkMobileTabs(browser: Browser, origin: string): Promise
     await herdrRpc("pane.report_agent", { pane_id: first, source: "manual", agent: "claude", state: "idle" });
 
     await checkPhoneRow(browser, origin, first, second, panes);
-    await checkHeaderLongPress(browser, origin, first, second);
+    await checkHeaderLongPress(browser, origin, first, second, 360);
+    await checkHeaderLongPress(browser, origin, first, second, 390);
+    await withBrowserPage(browser, {
+      viewport: { width: 320, height: 780 },
+      contextOptions: { isMobile: true, hasTouch: true },
+      language: "en",
+      storage: { "ovis:phone-tabs": JSON.stringify("header") },
+      url: `${origin}/?pane=${encodeURIComponent(first)}`,
+      waitForLive: true,
+      checkErrors: true,
+    }, async ({ page }) => {
+      // At the narrowest width the chevron can use all of the space for tabs.
+      await pickTab(page, "second");
+      await page.locator(`[data-layout-pane=${JSON.stringify(panes[0])}]`).waitFor({ state: "visible" });
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      await saveEvidence(page, evidence, "mobile-tabs-header-sheet-320.png");
+    });
     await withBrowserPage(browser, {
       viewport: { width: 390, height: 844 },
       contextOptions: { isMobile: true, hasTouch: true },
@@ -292,12 +325,12 @@ export async function checkMobileTabs(browser: Browser, origin: string): Promise
       const row = await tabs.locator('.row-sheet-item[aria-current="true"]').boundingBox();
       const close = await tabs.locator(".row-sheet-aside").first().boundingBox();
       assert.ok(row && close && row.height >= 44 && close.width >= 44 && close.height >= 44, "a tab and its Close are touch targets");
-      assert.equal(await page.evaluate(() => document.activeElement?.classList.contains("row-sheet-item")), true, "the list takes the focus");
+      await tabs.locator(".row-sheet-item:focus").waitFor();
       await page.keyboard.press("ArrowDown");
       assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("aria-label")), "Close Tab 1", "the arrows reach each tab's Close after it");
       await screenshot("tabs");
       await cancelSheet(page, tabs);
-      assert.equal(await page.evaluate(() => document.activeElement?.classList.contains("header-tabs-sheet")), true, "the focus goes back to the chevron");
+      await page.locator(".header-tabs-sheet:focus").waitFor();
 
       await page.locator(".header-more-button").tap();
       const more = page.getByRole("dialog", { name: "More", exact: true });

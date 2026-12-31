@@ -3847,20 +3847,33 @@ button {
   }
 }
 
-/* Home and Work board are also in More. On the smallest pane headers their shortcuts
-   give the title room beside the labelled mode control. */
+.app-header.has-phone-tabs .lens-toggle.is-outlined {
+  flex-direction: column;
+  width: var(--touch-target-header);
+  gap: var(--space-half);
+  padding: 0;
+  line-height: 1;
+}
+
+.app-header.has-phone-tabs .lens-current {
+  color: var(--accent);
+  font-size: min(var(--fs-2xs), 10px);
+}
+
+/* Home and Work board are also in More. On the smallest pane headers without tabs
+   their shortcuts give the title room beside the labelled mode control. */
 @media (max-width: 419px) {
-  .app-header:has(> .lens-toggle.is-outlined) .header-home-shortcut {
+  .app-header:not(.has-phone-tabs):has(> .lens-toggle.is-outlined) .header-home-shortcut {
     display: none;
   }
 }
 
 @media (max-width: 359px) {
-  .app-header:has(> .lens-toggle.is-outlined) .header-board-shortcut {
+  .app-header:not(.has-phone-tabs):has(> .lens-toggle.is-outlined) .header-board-shortcut {
     display: none;
   }
 
-  .app-header:has(> .lens-toggle.is-outlined) .header-more-dot.is-board-waiting {
+  .app-header:not(.has-phone-tabs):has(> .lens-toggle.is-outlined) .header-more-dot.is-board-waiting {
     display: block;
   }
 }

@@ -226,6 +226,7 @@ const BASE: Record<string, string> = {
   "Live terminal: coming to Windows PCs once herdr can attach there": "ライブターミナル: herdr が Windows でアタッチに対応したら使えます",
   "soon": "近日",
   "Terminal": "ターミナル",
+  "Terminal|short": "端末",
   "herdr {version} · protocol {protocol}": "herdr {version} · プロトコル {protocol}",
   "herdr-core {version} · protocol {protocol}": "herdr-core {version} · プロトコル {protocol}",
   "live": "接続中",
