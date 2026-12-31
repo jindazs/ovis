@@ -6,6 +6,7 @@ import { appendFileSync, closeSync, mkdirSync, mkdtempSync, openSync, rmSync, st
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { asCodexTitle, codexOpenRollout, codexTranscriptPath, limitCodexHistoryForTests } from "./codex.ts";
+import * as daemonThreads from "./codex-daemon-threads.ts";
 import * as codexModule from "./codex.ts";
 import * as conversationModule from "./conversation.ts";
 import * as processStart from "./process-start.ts";
@@ -3726,8 +3727,8 @@ describe("a Codex pane whose last answer is shorter than 64 letters and digits b
     mkdirSync(control);
     mkdirSync(locks);
     const advertised = join(fs.realpathSync(control), "app-server-control.sock");
-    const daemonDirectory = join(fs.realpathSync("/tmp"), `codex-daemon-${process.geteuid!()}`);
-    mkdirSync(daemonDirectory, { recursive: true, mode: 0o700 });
+    // Keep the 64-byte rendezvous name below the Unix socket path limit even with a long TMPDIR.
+    const daemonDirectory = mkdtempSync(join(fs.realpathSync("/tmp"), "ovis-daemon-"));
     const socket = join(daemonDirectory, createHash("sha256").update(advertised).digest("hex"));
     symlinkSync(socket, advertised);
     writeFileSync(registry, JSON.stringify([thread]));
@@ -3758,6 +3759,9 @@ describe("a Codex pane whose last answer is shorter than 64 letters and digits b
       "os.execv(sys.argv[1], sys.argv[1:5])",
     ].join("\n"), process.execPath, fixture, socket, registry, join(locks, `${thread}.lock`), join(locks, `${internal}.lock`)], { stdout: "pipe" });
     children.push(child);
+    const listThreads = daemonThreads.daemonLoadedCodexThreads;
+    const daemonRoot = spyOn(daemonThreads, "daemonLoadedCodexThreads")
+      .mockImplementation((home, pids, limit) => listThreads(home, pids, limit, () => daemonDirectory));
     try {
       expect(await firstLine(child.stdout)).toBe("READY\n");
       const completed = (turnId: string, prompt: string, reply: string): RolloutRecord[] => [
@@ -3785,9 +3789,10 @@ describe("a Codex pane whose last answer is shorter than 64 letters and digits b
       writeFileSync(registry, JSON.stringify([thread, internal]));
       expect(await resolve()).toBeNull();
     } finally {
+      daemonRoot.mockRestore();
       child.kill();
       await child.exited;
-      rmSync(socket, { force: true });
+      rmSync(daemonDirectory, { recursive: true, force: true });
     }
   });
 

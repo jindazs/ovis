@@ -23,7 +23,7 @@ import { FOOTER } from "./codex-steering.ts";
 import { codexStartScreenUnused } from "./start-screen.ts";
 import { servedConversations } from "./approvals/codex.ts";
 import { codexAppServerSocket, type CodexConversationMode, isCodexExecutable, optionValue } from "./codex-executable.ts";
-import { daemonLoadedCodexThreads } from "./codex-daemon.ts";
+import { daemonLoadedCodexThreads } from "./codex-daemon-threads.ts";
 import { tmuxCodexProcess, tmuxWrapper } from "./tmux-terminal.ts";
 import { codexUnixPeer } from "./codex-unix-peer.ts";
 import { descriptorTargets, sameDescriptors, socketInodes } from "./unix-peer.ts";
@@ -2263,8 +2263,9 @@ async function heldThreadIds(home: string): Promise<Map<string, WriterLock> | nu
     held.set(id, { loadedAt, exec: exec && (prior?.exec ?? true), pids });
   };
   if (process.platform === "darwin") {
-    // no -b here (openRollouts has it): +d must stat the folder, which -b forbids (lsof 4.91)
-    const child = Bun.spawn(["/usr/sbin/lsof", "-nPw", "-Fn", "+d", folder], { stdout: "pipe", stderr: "ignore" });
+    // Writer locks are open descriptors. On macOS, -X skips mappings and other non-descriptor
+    // entries that make a system-wide scan time out under load. +d still needs to stat the folder.
+    const child = Bun.spawn(["/usr/sbin/lsof", "-XnPw", "-Fn", "+d", folder], { stdout: "pipe", stderr: "ignore" });
     let killed = false;
     const timer = setTimeout(() => { killed = true; child.kill(); }, 3000);
     const holders: { id: string; born: number; pid: string }[] = [];

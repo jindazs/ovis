@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, open, readFile, readlink, realpath } from "node:fs/promises";
+import { lstat, open, readlink, realpath } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 
 import type { SlashCommand } from "../shared/protocol.ts";
@@ -8,8 +8,6 @@ import { registerCatalogSource } from "./catalog-sources.ts";
 import type { CatalogSource } from "./catalog-sources.ts";
 import { defaultCodexHome, paneCodexProcess } from "./codex.ts";
 import { processEnviron } from "./omo.ts";
-import { processStartIdentity } from "./process-start.ts";
-import { descriptorTargets, socketInodes } from "./unix-peer.ts";
 
 /**
  * Skills and loaded thread IDs from the shared Codex app-server daemon, read-only.
@@ -82,7 +80,7 @@ const CONTROL_SOCKET = "app-server-control.sock";
  * <real /tmp>/codex-daemon-<euid>/<sha256 of the canonical advertised path>, in a directory that is
  * a user-owned 0700 directory. Anything else is not the daemon's and is never connected to.
  */
-async function controlSocketTarget(home: string, daemonRoot: () => string | Promise<string>): Promise<string> {
+export async function controlSocketTarget(home: string, daemonRoot: () => string | Promise<string> = daemonSocketDirectory): Promise<string> {
   const euid = process.geteuid?.();
   if (euid === undefined) throw new Error("no effective user id");
   const control = join(home, "app-server-control");
@@ -207,58 +205,6 @@ export class DaemonConnection {
   }
 }
 
-/** Which writer processes own the canonical daemon socket. A socket path or PID file alone does not name its owner. */
-async function socketOwners(path: string, pids: readonly number[]): Promise<number[]> {
-  if (process.platform === "darwin") {
-    const child = Bun.spawn(["/usr/sbin/lsof", "-nPbw", "-a", "-U", "-p", pids.join(","), "-Fpn"], { stdout: "pipe", stderr: "ignore", timeout: 3000 });
-    const output = await new Response(child.stdout).text();
-    if (await child.exited !== 0) return [];
-    let pid = 0;
-    const found = new Set<number>();
-    for (const line of output.split("\n")) {
-      if (line.startsWith("p")) pid = Number(line.slice(1));
-      if (line === `n${path}` && pids.includes(pid)) found.add(pid);
-    }
-    return [...found];
-  }
-  if (process.platform !== "linux") return [];
-  const sockets = await readFile("/proc/net/unix", "utf8");
-  const listeners = sockets.split("\n").flatMap((line) => {
-    const match = /^\S+:\s+\S+\s+\S+\s+(\S+)\s+0001\s+01\s+(\d+)\s+(\/.*)$/.exec(line);
-    return match?.[3] === path && (Number.parseInt(match[1]!, 16) & 0x10000) !== 0 ? [match[2]!] : [];
-  });
-  if (listeners.length !== 1) return [];
-  return pids.filter((pid) => {
-    const descriptors = descriptorTargets(pid);
-    return descriptors !== null && socketInodes(descriptors).has(listeners[0]!);
-  });
-}
-
-/**
- * An inventory can only account for locks held by the daemon that supplied it. Recheck the
- * owner after the RPC in case the daemon was replaced while the socket was being read.
- */
-export async function daemonLoadedCodexThreads(home: string, pids: readonly number[], limit: number): Promise<{ pid: number; ids: Set<string> } | null> {
-  if (pids.length === 0) return null;
-  let connection: DaemonConnection | undefined;
-  try {
-    const path = await controlSocketTarget(home, daemonSocketDirectory);
-    const [pid, other] = await socketOwners(path, pids);
-    if (pid === undefined || other !== undefined) return null;
-    const birth = processStartIdentity(pid);
-    if (birth === null) return null;
-    connection = await DaemonConnection.open(path, () => {}, () => {});
-    const result = await connection.request("thread/loaded/list", { limit });
-    if (!isObject(result) || result.nextCursor !== null || !Array.isArray(result.data) || result.data.length > limit
-      || !result.data.every((id) => typeof id === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id))) return null;
-    const ids = new Set<string>(result.data.map((id: string) => id.toLowerCase()));
-    if (ids.size !== result.data.length) return null;
-    const after = await socketOwners(path, pids);
-    return after.length === 1 && after[0] === pid && processStartIdentity(pid) === birth ? { pid, ids } : null;
-  } catch { return null; }
-  finally { connection?.close(); }
-}
-
 const daemonSocketDirectory = async () => join(await realpath("/tmp"), `codex-daemon-${process.geteuid?.() ?? 0}`);
 
 export interface CodexDaemonOptions {
@@ -338,7 +284,7 @@ export function createCodexDaemonSource(options: CodexDaemonOptions = {}): Codex
     connecting = (async () => {
       stopped(own);
       // never start one: only a socket that is already there, where Codex puts it, is used
-      const path = await controlSocketTarget(home(), options.daemonRoot ?? daemonSocketDirectory);
+      const path = await controlSocketTarget(home(), options.daemonRoot);
       stopped(own);
       const started = DaemonConnection.start(path, () => cache.clear(), () => { if (connection === started) connection = null; cache.clear(); });
       const terminate = (): void => started.close();
