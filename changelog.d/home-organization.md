@@ -1,3 +1,4 @@
 ### Added
-- Home can show open Organization delegations, their assignees and stages, and whether herdr
-  confirms that each run is active. Set `organization.db_path` in `projects.json` to enable it.
+- Home can show open Organization delegations with their assignees, stages and panes. A run
+  appears under Working only when herdr finds its matching foreground wrapper process.
+  Set `organization.db_path` in `projects.json` to enable it.

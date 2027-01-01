@@ -24,7 +24,7 @@ import type { PendingMessage, SessionSnapshot, UsageReport } from "../shared/pro
 import { MAX_LABEL_CHARS } from "../shared/labels.ts";
 import { agentFault, agentLaunch, type AgentPayload } from "./agent-launch.ts";
 import { imageType } from "./codex-images.ts";
-import { agentPrompt, paneRead, paneSendKeys, paneSplit, sessionSnapshot, worktreeCreate, worktreeList, worktreeRemove } from "./herdr/client.ts";
+import { agentPrompt, paneProcessInfo, paneRead, paneSendKeys, paneSplit, sessionSnapshot, worktreeCreate, worktreeList, worktreeRemove } from "./herdr/client.ts";
 import { kanbanDashboard } from "./kanban-dashboard.ts";
 import { leadInstructions } from "./kanban-continue.ts";
 import { badRequest, conflictResponse, errorResponse, isJsonObject, jsonResponse, readJsonObject, setRequestRoute } from "./http.ts";
@@ -508,6 +508,7 @@ export interface KanbanDeps {
   worktreeCreate: typeof worktreeCreate;
   worktreeList: typeof worktreeList;
   worktreeRemove: typeof worktreeRemove;
+  paneProcessInfo?: typeof paneProcessInfo;
   /** the session as pages see it: a pane at rest while its turn's subagents run says `background_wait` */
   sessionSnapshot: () => Promise<Pick<SessionSnapshot, "workspaces"> & Partial<Pick<SessionSnapshot, "panes">>>;
   agentLaunch: (paneId: string, agent: AgentPayload, launched: (pid: number) => void) => ReturnType<typeof agentLaunch>;
@@ -1041,6 +1042,7 @@ export function kanbanDeps(options: { queueFirstMessage: KanbanDeps["queueFirstM
     worktreeCreate,
     worktreeList,
     worktreeRemove,
+    paneProcessInfo,
     sessionSnapshot: options.sessionSnapshot ?? (() => sessionSnapshot()),
     agentLaunch: (paneId, agent, launched) => agentLaunch(paneId, agent, launched, options.shellAgents),
     queueFirstMessage: options.queueFirstMessage,

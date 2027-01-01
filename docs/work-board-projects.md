@@ -30,7 +30,10 @@ Missing paths stay visible but receive no git or service probes.
 
 Home can also show open Organization delegations separately from project and card counts.
 Set `organization.db_path` to the local SQLite file in the same `projects.json` to enable
-read-only checks against herdr. Omit the key to hide the section. There is no default path.
+read-only checks against herdr. Home confirms a run only when its pane has a foreground
+`work_sessions.py` process with that run’s exact `work-sessions/<run ID>` path in its arguments.
+If the run log says a run is active but this evidence is missing, Home puts it under
+**Needs check / stopped**. Omit the key to hide the section. There is no default path.
 
 Put this optional `projects.json` in Ovis's state directory (`OVIS_STATE_DIR` when configured):
 

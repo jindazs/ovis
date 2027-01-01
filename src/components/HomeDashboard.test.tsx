@@ -422,10 +422,11 @@ describe("Organization delegations on Home", () => {
     const base = { message_id: 367, project: "<b>RawPrep</b>", assignee: "<b>Alice</b>", phase: "fallback",
       stage: "fallback", pane_id: "fake:p25", state: "running", run_state: "running", started_at: start.toISOString(), finished_at: null };
     data.organization = { status: "ok", checked_at: 1000, rows: [
-      { ...base, group: "working", liveness: "unconfirmed" },
+      { ...base, group: "needs_check", liveness: "unconfirmed" },
       { ...base, message_id: 368, started_at: start.getTime(), group: "working", liveness: "confirmed" },
       { ...base, message_id: 369, started_at: null, group: "waiting", liveness: "waiting" },
       { ...base, message_id: 370, started_at: start.getTime() / 1000, group: "needs_check", liveness: "pane_missing" },
+      { ...base, message_id: 372, started_at: null, group: "working", liveness: "unconfirmed" }, // older server
       { ...base, message_id: 371, started_at: "invalid", group: "needs_check", liveness: "herdr_unavailable" },
     ] };
     const { page } = await mount(data);
@@ -440,10 +441,16 @@ describe("Organization delegations on Home", () => {
       expect(time.getAttribute("datetime")).toBe(start.toISOString());
       expect(time.textContent).toBe(`Started ${start.toLocaleString("en")}`);
     }
+    const groups = section.querySelectorAll("ul");
+    expect(groups[0]!.querySelectorAll("li")).toHaveLength(1);
+    expect(groups[0]!.textContent).toContain("#368");
+    expect(groups[2]!.textContent).toContain("#367");
+    expect(groups[2]!.textContent).toContain("#372");
+    expect(groups[2]!.textContent).toContain("not confirmed live");
     expect(section.querySelectorAll(".is-live")).toHaveLength(1);
     expect(page.one(".home-answers-bar").textContent).toContain("17 · 1 projects");
     await click("In progress 0");
-    expect(page.one(".home-organization").querySelectorAll("li")).toHaveLength(5);
+    expect(page.one(".home-organization").querySelectorAll("li")).toHaveLength(6);
   });
 
   it("distinguishes hidden, empty and unavailable sources including a first failed read", async () => {

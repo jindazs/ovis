@@ -181,7 +181,8 @@ function HomeOrganization({ source }: { source: OrganizationStatus | undefined }
       </span>
     </header>
     {source.status === "ok" && (source.rows.length === 0 ? <p>{t("No delegated work")}</p> : groups.map(([group, title]) => {
-      const rows = source.rows.filter((row) => row.group === group);
+      // Older servers grouped unconfirmed runs under Working.
+      const rows = source.rows.filter((row) => (row.liveness === "unconfirmed" ? "needs_check" : row.group) === group);
       return rows.length > 0 && <div key={group}>
         <h3>{title}</h3>
         <ul>{rows.map((row) => <li key={row.message_id}>
