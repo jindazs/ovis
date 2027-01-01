@@ -414,3 +414,55 @@ describe("Home checks, instructions and follow-ups", () => {
     expect(page.window.document.documentElement.dataset.theme).toBe(theme);
   });
 });
+
+describe("Organization delegations on Home", () => {
+  it("keeps all groups separate from project filters and renders names as plain text", async () => {
+    const data = dashboard();
+    const start = new Date("2026-12-30T09:15:00Z");
+    const base = { message_id: 367, project: "<b>RawPrep</b>", assignee: "<b>Alice</b>", phase: "fallback",
+      stage: "fallback", pane_id: "fake:p25", state: "running", run_state: "running", started_at: start.toISOString(), finished_at: null };
+    data.organization = { status: "ok", checked_at: 1000, rows: [
+      { ...base, group: "working", liveness: "unconfirmed" },
+      { ...base, message_id: 368, started_at: start.getTime(), group: "working", liveness: "confirmed" },
+      { ...base, message_id: 369, started_at: null, group: "waiting", liveness: "waiting" },
+      { ...base, message_id: 370, started_at: start.getTime() / 1000, group: "needs_check", liveness: "pane_missing" },
+      { ...base, message_id: 371, started_at: "invalid", group: "needs_check", liveness: "herdr_unavailable" },
+    ] };
+    const { page } = await mount(data);
+    const section = page.one(".home-organization");
+    expect([...section.querySelectorAll("h3")].map((item) => item.textContent)).toEqual(["Working", "Preparing / waiting", "Needs check / stopped"]);
+    expect(section.querySelector("b")).toBeNull();
+    for (const text of ["#367 <b>RawPrep</b>", "<b>Alice</b>", "fallback", "fake:p25", "not confirmed live", "Pane missing", "Cannot check", "Last checked"])
+      expect(section.textContent).toContain(text);
+    const starts = section.querySelectorAll("li time");
+    expect(starts).toHaveLength(3);
+    for (const time of starts) {
+      expect(time.getAttribute("datetime")).toBe(start.toISOString());
+      expect(time.textContent).toBe(`Started ${start.toLocaleString("en")}`);
+    }
+    expect(section.querySelectorAll(".is-live")).toHaveLength(1);
+    expect(page.one(".home-answers-bar").textContent).toContain("17 · 1 projects");
+    await click("In progress 0");
+    expect(page.one(".home-organization").querySelectorAll("li")).toHaveLength(5);
+  });
+
+  it("distinguishes hidden, empty and unavailable sources including a first failed read", async () => {
+    const data = dashboard([]);
+    const { page, view } = await mount(data);
+    expect(page.container.querySelector(".home-organization")).toBeNull();
+    data.organization = { status: "unconfigured" };
+    await page.render(view());
+    expect(page.container.querySelector(".home-organization")).toBeNull();
+    data.organization = { status: "ok", checked_at: 1000, rows: [] };
+    await page.render(view());
+    expect(page.one(".home-organization").textContent).toContain("No delegated work");
+    for (const last_ok_at of [null, 1000]) {
+      data.organization = { status: "unavailable", reason: "busy", last_ok_at };
+      await page.render(view());
+      const section = page.one(".home-organization");
+      expect(section.textContent).toContain("Cannot check");
+      expect(section.textContent).not.toContain("No delegated work");
+      expect(section.querySelector("time")?.getAttribute("datetime") ?? null).toBe(last_ok_at === null ? null : new Date(last_ok_at).toISOString());
+    }
+  });
+});

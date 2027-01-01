@@ -402,7 +402,21 @@ export interface KanbanDashboardProject {
   card_ids: string[]; git: KanbanProjectGit | null; services: KanbanServiceStatus[];
 }
 
+export interface OrganizationDelegation {
+  message_id: number; project: string; state: string; phase: string | null;
+  assignee: string | null; stage: string | null; pane_id: string | null;
+  run_state: string | null; started_at: string | number | null; finished_at: string | number | null;
+  group: "working" | "waiting" | "needs_check";
+  liveness: "confirmed" | "unconfirmed" | "pane_missing" | "herdr_unavailable" | "waiting" | "attention" | "blocked";
+}
+
+export type OrganizationStatus =
+  | { status: "unconfigured" }
+  | { status: "ok"; checked_at: number; rows: OrganizationDelegation[] }
+  | { status: "unavailable"; reason: "missing_file" | "busy" | "schema_mismatch" | "read_error"; last_ok_at: number | null };
+
 export interface KanbanDashboard {
+  organization?: OrganizationStatus;
   attention?: KanbanAttention;
   check?: KanbanCheck;
   dispatcher: DispatcherInfo;

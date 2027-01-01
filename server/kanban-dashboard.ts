@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { open, realpath, stat } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { MAX_PROGRESS_BYTES, type KanbanAgentState, type KanbanCard, type KanbanDashboard, type KanbanDashboardState, type KanbanGitState, type KanbanProgressFile } from "../shared/kanban.ts";
+import { organizationPath, organizationStatus } from "./kanban-organization.ts";
 import { mapCards } from "./kanban-concurrency.ts";
 import { findDispatcher } from "./dispatcher.ts";
 import { readProjectConfig, projectDashboard, type ProjectOptions } from "./kanban-projects.ts";
@@ -47,6 +48,7 @@ async function gitState(card: KanbanCard, deps: KanbanDeps): Promise<KanbanGitSt
 export async function kanbanDashboard(cards: KanbanCard[], deps: KanbanDeps, options: ProjectOptions = {}): Promise<KanbanDashboard> {
   const now = deps.now();
   const { snapshot, config, dispatcher } = await dashboardContext(deps, options);
+  const organization = organizationStatus(organizationPath(options.stateDir), snapshot.panes, deps.now());
   const entries = await mapCards(cards.filter((card) => card.column === "parking" || card.column === "active" || card.column === "done" || (card.column === "closed" && card.closed_at !== null && card.closed_at >= now - 30 * 86_400_000)), async (card) => {
     const panes = [card.pane_id, card.implementer_pane_id].map((id) => snapshot.panes?.find((pane) => pane.pane_id === id));
     const agent = (kind: string | null, id: string | null, index: number): KanbanAgentState | null => kind ? { agent: kind, pane_id: id, status: panes[index]?.background_wait ? "waiting" : panes[index]?.agent_status ?? null } : null;
@@ -60,7 +62,7 @@ export async function kanbanDashboard(cards: KanbanCard[], deps: KanbanDeps, opt
     const started = card.started_at ?? card.created_at;
     return { card, state, lead: agent(card.agent, card.pane_id, 0), implementer: agent(card.implementer_agent, card.implementer_pane_id, 1), progress, git, started_at: started, elapsed_ms: (card.closed_at ?? now) - started, updated_at: Math.max(card.updated_at, progress?.modified_at ?? 0, git?.last_commit_at ?? 0) };
   });
-  return { dispatcher, entries, generated_at: now,
+  return { dispatcher, entries, generated_at: now, organization,
     ...await projectDashboard(cards, entries, snapshot.workspaces, deps, options, config) };
 }
 

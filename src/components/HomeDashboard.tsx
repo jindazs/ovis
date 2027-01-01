@@ -1,5 +1,5 @@
 import { Check, ChevronDown, ChevronRight, Circle, CircleCheck, CirclePause, ClipboardCheck, FileText, Maximize2, MessageCircleQuestion, OctagonAlert, RefreshCw, ShieldCheck } from "lucide-react";
-import type { KanbanDashboard, KanbanDashboardEntry, KanbanUserAsk } from "../../shared/kanban.ts";
+import type { KanbanDashboard, KanbanDashboardEntry, KanbanUserAsk, OrganizationStatus } from "../../shared/kanban.ts";
 import { useEffect, useRef, useState } from "react";
 import { buildHomeRows, HOME_PARKED_SHOWN, type HomeMark, type HomeRow } from "../lib/home.ts";
 import { filterHomeRows, homeNeedsCheck, openHomeAsks, prioritizeAsks, retainHomeOrder, sortHomeAskRows, type HomeFilter } from "../lib/home-asks.ts";
@@ -142,6 +142,7 @@ export function HomeDashboard({ dashboard, error, sending, canSend, paneId = nul
       {dashboard.attention.projects.map((project) => <button type="button" className="btn" key={project.project} onClick={() => { setFilter("all"); window.requestAnimationFrame(() => scroll(Array.from(host.current?.querySelectorAll<HTMLElement>("[data-project-key]") ?? []).find((element) => rows.find((row) => row.project.key === element.dataset.projectKey)?.project.name === project.project) ?? null)); }}>{project.project} · {project.count}</button>)}
       {dashboard.attention.count > 0 && <button type="button" className="btn" disabled={!rows.some((row) => openHomeAsks(row).length)} onClick={nextAsk}>{t("Next →")}</button>}
     </div>}
+    <HomeOrganization source={dashboard?.organization} />
     {dashboard && <div className="home-project-filters">{filters.map(([value, text]) => <button type="button" className="btn" key={value} aria-pressed={selectedFilter === value} onClick={() => setFilter(value)}>{text}</button>)}</div>}
     {error && <p role="alert">{error}</p>}
     {!dashboard && !error && <p>{t("Loading…")}</p>}
@@ -149,5 +150,47 @@ export function HomeDashboard({ dashboard, error, sending, canSend, paneId = nul
     {active.length > 0 && grid(active)}
     {idle.length > 0 && <details className="home-idle"><summary>{t("No activity for 30+ days ({n})", { n: idle.length })}</summary>{grid(idle)}</details>}
     {dashboard && rows.length === 0 && <p>{t("No projects yet")}</p>}
+  </section>;
+}
+
+function HomeOrganization({ source }: { source: OrganizationStatus | undefined }) {
+  const t = useT(), locale = useLocale();
+  if (!source || source.status === "unconfigured") return null;
+  const runStart = (value: string | number | null) => {
+    if (value === null) return null;
+    // Organization may store Unix seconds or milliseconds alongside ISO timestamps.
+    const started = new Date(typeof value === "number" && value < 10_000_000_000 ? value * 1000 : value);
+    if (!Number.isFinite(started.getTime())) return null;
+    return <time dateTime={started.toISOString()}>{t("Started {when}", { when: started.toLocaleString(locale) })}</time>;
+  };
+  const checked = source.status === "ok" ? source.checked_at : source.last_ok_at;
+  const groups = [
+    ["working", t("Working|home")],
+    ["waiting", t("Preparing / waiting")],
+    ["needs_check", t("Needs check / stopped")],
+  ] as const;
+  const labels = {
+    confirmed: t("Confirmed live"), unconfirmed: t("Running per the run log · not confirmed live"),
+    pane_missing: t("Pane missing"), herdr_unavailable: t("Cannot check|home"),
+    blocked: t("Blocked|home"), attention: t("Stopped|home"), waiting: null,
+  };
+  return <section className="home-organization" aria-label={t("Organization")}>
+    <header className="home-pane-head"><h2>{t("Organization")}</h2>
+      <span>{source.status === "unavailable" && t("Cannot check|home")}{source.status === "unavailable" && checked !== null && " · "}
+        {checked !== null && <time dateTime={new Date(checked).toISOString()}>{t("Last checked {when}|home", { when: new Date(checked).toLocaleString(locale) })}</time>}
+      </span>
+    </header>
+    {source.status === "ok" && (source.rows.length === 0 ? <p>{t("No delegated work")}</p> : groups.map(([group, title]) => {
+      const rows = source.rows.filter((row) => row.group === group);
+      return rows.length > 0 && <div key={group}>
+        <h3>{title}</h3>
+        <ul>{rows.map((row) => <li key={row.message_id}>
+          <strong>#{row.message_id} {row.project}</strong>
+          <span>{row.assignee ?? "—"}</span><span>{row.stage ?? row.phase ?? "—"}</span><code>{row.pane_id ?? "—"}</code>
+          {runStart(row.started_at)}
+          {labels[row.liveness] && <span className={row.liveness === "confirmed" ? "is-live" : "is-warning"}>{labels[row.liveness]}</span>}
+        </li>)}</ul>
+      </div>;
+    }))}
   </section>;
 }

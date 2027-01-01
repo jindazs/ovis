@@ -189,3 +189,11 @@ button.home-ask-heading { cursor: pointer; padding-block: var(--space-1); }
 .home-followups time { white-space: nowrap; }
 .home-followups .is-due { color: var(--status-working); }
 .home-followup-due { padding-inline: var(--space-1); border-radius: var(--radius-sm); background: var(--status-working-tint); font-size: var(--fs-xs); font-weight: var(--fw-semibold); }
+
+.home-organization { margin-block: var(--space-2); padding: 0 var(--space-3) var(--space-2); background: var(--bg-panel); border: var(--hairline) solid var(--border); border-radius: var(--radius-md); overflow-wrap: anywhere; font-size: var(--fs-sm); }
+.home-organization h3, .home-organization p { font-size: inherit; margin: var(--space-1) 0; }
+.home-organization ul { list-style: none; margin: 0; padding: 0; }
+.home-organization li { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-3); padding-block: var(--space-1); border-top: var(--hairline) solid var(--border); }
+.home-organization code, .home-organization p { color: var(--text-dim); }
+.home-organization .is-live { color: var(--status-working); }
+.home-organization .is-warning { color: var(--status-blocked); }

@@ -2,6 +2,7 @@ import { expect, it } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { organizationFixture } from "./kanban-organization.fixture.ts";
 import { appBuild } from "./app-revision.ts";
 import { createServer } from "./index.ts";
 import { accountReadAllowed, accountRouteAction } from "./account/account-row-rights.ts";
@@ -23,7 +24,20 @@ it("serves the board through dispatch with Bearer authentication and registers i
     expect(card).toMatchObject({ title: "Dispatch fixture", column: "parking" });
     const board = await fetch(`${origin}/api/kanban`, { headers });
     expect(await board.json()).toMatchObject({ cards: [{ id: card.id }] });
-    expect((await fetch(`${origin}/api/kanban/dashboard`, { headers })).status).toBe(200);
+    const fixture = organizationFixture(stateDir);
+    fixture.db.close();
+    const dashboard = await fetch(`${origin}/api/kanban/dashboard`, { headers });
+    expect(dashboard.status).toBe(200);
+    const body = await dashboard.text();
+    expect(JSON.parse(body).organization.rows[0]).toMatchObject({ project: "FixtureProject", assignee: "Alice" });
+    for (const secret of ["private-body", "private-subject", "private-options", "private-surname", fixture.path]) expect(body).not.toContain(secret);
+    for (const path of ["/api/kanban/dashboard", "/api/auth", "/"]) {
+      const response = await fetch(origin + path);
+      if (path === "/api/kanban/dashboard") expect(response.status).toBe(401);
+      const text = await response.text();
+      expect(text).not.toContain("FixtureProject");
+      expect(text).not.toContain('"organization":');
+    }
     for (const action of ["cards", "update", "image", "image/delete", "delete", "start", "close"]) {
       const path = `/api/kanban/${action}`;
       expect(dispatchMutationRegistered("POST", path)).toBe(true);

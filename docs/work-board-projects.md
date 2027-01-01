@@ -28,10 +28,15 @@ configuration. Linked worktree workspaces do not add separate projects. Real pat
 symlinked checkouts. Configured names take precedence over workspace labels and directory names.
 Missing paths stay visible but receive no git or service probes.
 
+Home can also show open Organization delegations separately from project and card counts.
+Set `organization.db_path` to the local SQLite file in the same `projects.json` to enable
+read-only checks against herdr. Omit the key to hide the section. There is no default path.
+
 Put this optional `projects.json` in Ovis's state directory (`OVIS_STATE_DIR` when configured):
 
 ```json
 {
+  "organization": { "db_path": "~/projects/organization/data/organization.sqlite3" },
   "dispatch_config": "~/projects/kanban-dispatch/kd.config.json",
   "projects": {
     "ovis": {
